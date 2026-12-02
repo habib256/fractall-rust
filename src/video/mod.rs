@@ -78,6 +78,8 @@ impl Default for ImageSection {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct FractalSection {
+    pub density: crate::fractal::density_params::DensityParams,
+    pub density_presentation: crate::fractal::density_params::DensityPresentation,
     /// Id du type (3 = Mandelbrot, cf. `FractalType::from_id`).
     pub r#type: u8,
     /// Plafond d'itérations à la keyframe 0.
@@ -102,6 +104,7 @@ pub struct FractalSection {
 impl Default for FractalSection {
     fn default() -> Self {
         Self {
+            density: Default::default(), density_presentation: Default::default(),
             r#type: 3,
             iterations: 1000,
             iterations_growth: 0.0,
@@ -271,7 +274,7 @@ pub(crate) fn render_dimensions(m: &Manifest) -> Result<(u32, u32), String> {
     if m.image.width == 0 || m.image.height == 0 {
         return Err("image.width/height must be > 0".into());
     }
-    let ss = m.image.supersample.max(1);
+    let ss = if matches!(m.fractal.r#type,16|24|33) {1} else {m.image.supersample.max(1)};
     let w = m
         .image
         .width
@@ -310,6 +313,10 @@ pub fn keyframe_params(m: &Manifest, k: u32) -> Result<FractalParams, String> {
         (None, None) => {}
         _ => return Err("fractal.julia_re/julia_im must both be finite numbers".into()),
     }
+    p.density=m.fractal.density.clone();
+    p.density_presentation=m.fractal.density_presentation.clone();
+    p.density.validate()?;
+    p.density_presentation.validate(if ftype==FractalType::Nebulabrot {3} else {1})?;
     if let Some(power) = m.fractal.multibrot_power {
         if !power.is_finite() || power <= 0.0 {
             return Err(format!("invalid fractal.multibrot_power: {power}"));
@@ -380,6 +387,7 @@ pub fn map_fingerprint(params: &FractalParams) -> String {
     // empreinte. Une liste blanche oubliée coûterait le recalcul de toutes les
     // keyframes d'un projet — des heures — pour un changement de palette.
     p.color = ColorParams::default();
+    p.density_presentation = Default::default();
     serde_json::to_string(&p).unwrap_or_default()
 }
 
@@ -558,7 +566,8 @@ pub fn render_project_with_progress_ordered(
         let path = keyframe_path(project, k);
         if path.exists() {
             if let Ok(existing) = load_fmap(&path) {
-                if map_fingerprint(&existing.params) == map_fingerprint(&params) {
+                if map_fingerprint(&existing.params) == map_fingerprint(&params)
+                    && (!crate::fractal::density::is_density(params.fractal_type) || existing.density.is_some()) {
                     skipped += 1;
                     progress(KeyframeEvent::Skipped { k, n });
                     continue;
@@ -573,6 +582,7 @@ pub fn render_project_with_progress_ordered(
             return Ok(RenderOutcome::Cancelled { rendered, skipped });
         };
         let map = FractalMap {
+            density: out.density,
             params,
             iterations: out.iterations,
             zs: out.zs,

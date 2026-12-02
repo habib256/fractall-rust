@@ -163,6 +163,10 @@ pub fn colorize_output(
     params: &FractalParams,
     out: &crate::render::output::RenderOutput,
 ) -> Result<Vec<u8>, String> {
+    if let Some(density) = &out.density {
+        if (density.width,density.height)!=(params.width,params.height) {return Err("density output dimensions mismatch".into());}
+        return density.colorize(params);
+    }
     validate_color_buffers(params, out)?;
     Ok(colorize_buffers(
         params,
@@ -233,6 +237,7 @@ impl AaAccumulator {
         params: &FractalParams,
         sample: &crate::render::RenderOutput,
     ) -> Result<(), String> {
+        if sample.density.is_some() {return Err("generic AA is disabled for densities; use the deposit filter and orbit budget".into());}
         let samples = self.samples.checked_add(1).ok_or("too many AA samples")?;
         match &mut self.sums {
             SampleSums::Rgb(sums) => {

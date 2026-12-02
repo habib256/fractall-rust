@@ -1143,6 +1143,10 @@ impl Default for EngineParams {
 /// Cela permet des zooms profonds (> 1e15) sans perte de précision f64.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FractalParams {
+    #[serde(default)]
+    pub density: super::density_params::DensityParams,
+    #[serde(default)]
+    pub density_presentation: super::density_params::DensityPresentation,
     pub width: u32,
     pub height: u32,
 
@@ -1596,6 +1600,7 @@ mod serde_tests {
     #[test]
     fn params_serialization_surface_is_exhaustive() {
         const KEYS: &[&str] = &[
+            "density", "density_presentation",
             // FractalParams, champs propres
             "bailout", "center_x", "center_x_hp", "center_y", "center_y_hp",
             "fractal_type", "height", "iteration_max", "plane_transform",

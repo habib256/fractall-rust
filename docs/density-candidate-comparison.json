@@ -1,0 +1,59 @@
+{
+  "note": "Earlier paired full-batch prototype comparison, 200000 proposals, 48x36, cap120. Used to reject local Nebulabrot; not a statistical-quality dataset.",
+  "global_candidates": {
+    "Buddhabrot": {
+      "atomic_seconds": [
+        0.010903863,
+        0.009874358,
+        0.009145975,
+        0.009535618,
+        0.009192098
+      ],
+      "histograms_exact": true,
+      "median_speedup": 1.036717310132665,
+      "selected_backend_seconds": [
+        0.009445551,
+        0.009166097,
+        0.009197896,
+        0.009225024,
+        0.009134361
+      ]
+    },
+    "Nebulabrot": {
+      "atomic_seconds": [
+        0.01315441,
+        0.011901113,
+        0.013508475,
+        0.012195189,
+        0.013678038
+      ],
+      "histograms_exact": true,
+      "median_speedup": 0.3731471865170584,
+      "selected_backend_seconds": [
+        0.035197199,
+        0.036870036,
+        0.034861334,
+        0.035252604,
+        0.036858242
+      ]
+    },
+    "AntiBuddhabrot": {
+      "atomic_seconds": [
+        0.028501798,
+        0.029189214,
+        0.026951234,
+        0.029766539,
+        0.027466534
+      ],
+      "histograms_exact": true,
+      "median_speedup": 1.1323828592047422,
+      "selected_backend_seconds": [
+        0.025875533,
+        0.02575886,
+        0.024042282,
+        0.024279331,
+        0.025169754
+      ]
+    }
+  }
+}

@@ -1,4 +1,8 @@
-//! Rendus de densité : Buddhabrot, Nebulabrot et Anti-Buddhabrot.
+//! Legacy density adapters and reference tests.
+//!
+//! Production GUI, CLI and video renders use `density::DensitySession` and
+//! raw `RenderOutput::density`. The tuple adapters here preserve the old API;
+//! their display encoding must not be used for new accumulation or checkpoints.
 //!
 //! Ces trois types partagent le même moteur d'échantillonnage
 //! ([`super::density`]) — tirage des `c` sur le domaine canonique, itération de
@@ -37,22 +41,20 @@ fn sample_budget(pixels: usize, per_pixel: &[usize; 3], cap: usize) -> usize {
     (pixels * rate).max(1000).min(cap)
 }
 
-fn escape_time_budget(pixels: usize) -> usize {
+pub(crate) fn escape_time_budget(pixels: usize) -> usize {
     sample_budget(pixels, &[20, 10, 5], 50_000_000)
 }
 
-fn nebula_budget(pixels: usize) -> usize {
+pub(crate) fn nebula_budget(pixels: usize) -> usize {
     sample_budget(pixels, &[15, 8, 4], 30_000_000)
 }
 
-/// Orbites qui s'échappent, avec l'abandon anticipé historique du Buddhabrot :
-/// une orbite encore blottie autour de zéro à mi-parcours ne s'échappera pas.
+/// Orbites qui s'échappent avant le plafond (sans heuristique de proximité).
 fn buddhabrot_spec(params: &FractalParams) -> OrbitSpec {
     let iter_max = params.iteration_max;
     OrbitSpec {
         iter_max,
         bailout_sq: params.bailout * params.bailout,
-        early_exit_at: Some(if iter_max < 50 { iter_max / 2 } else { 50 }),
         nan_counts_as_escape: false,
         keep_escaped: true,
     }
@@ -64,7 +66,6 @@ fn antibuddhabrot_spec(params: &FractalParams) -> OrbitSpec {
     OrbitSpec {
         iter_max: params.iteration_max,
         bailout_sq: params.bailout * params.bailout,
-        early_exit_at: None,
         nan_counts_as_escape: true,
         keep_escaped: false,
     }
@@ -74,7 +75,6 @@ fn nebulabrot_spec(params: &FractalParams) -> OrbitSpec {
     OrbitSpec {
         iter_max: NEBULA_ITER_B,
         bailout_sq: params.bailout * params.bailout,
-        early_exit_at: None,
         nan_counts_as_escape: false,
         keep_escaped: true,
     }

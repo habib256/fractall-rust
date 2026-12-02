@@ -16,6 +16,12 @@ Fractall is a high-performance fractal explorer written in Rust, featuring GPU r
   <em>Mandelbrot set revealing infinite complexity</em>
 </p>
 
+## Progressive orbit densities
+
+Buddhabrot, Nebulabrot and Anti-Buddhabrot support pause/resume, refinement,
+`.fdensity` checkpoints, raw histogram recoloring, configurable orbit thresholds
+and bilinear deposition. See [density controls, CLI and file formats](docs/density.md).
+
 ## Quick start
 
 ```bash

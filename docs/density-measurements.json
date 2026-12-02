@@ -1,0 +1,1517 @@
+{
+  "peak_memory": "VmHWM:\t  241596 kB",
+  "scenes": [
+    {
+      "backend_comparison": {
+        "atomic_seconds": [
+          0.093854763,
+          0.094213227,
+          0.105625437,
+          0.09317259,
+          0.097386272
+        ],
+        "histograms_exact": true,
+        "median_speedup": 0.9907091260597009,
+        "proposal_budget": 2000000,
+        "selected_backend_seconds": [
+          0.09351477,
+          0.095678277,
+          0.095096759,
+          0.094714959,
+          0.095417913
+        ]
+      },
+      "budget": 200000,
+      "coverage": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "equal_time_comparison": [
+        {
+          "metropolis_l2_vs_reference": 0.0028712110785606452,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.0009581649319923036,
+          "uniform_proposals": 1070080,
+          "uniform_seconds": 0.054207446
+        },
+        {
+          "metropolis_l2_vs_reference": 0.002869775489231235,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.0009820659941441345,
+          "uniform_proposals": 1117184,
+          "uniform_seconds": 0.055935152
+        },
+        {
+          "metropolis_l2_vs_reference": 0.0028070930191158266,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.0010482069730726404,
+          "uniform_proposals": 1104896,
+          "uniform_seconds": 0.05557644
+        },
+        {
+          "metropolis_l2_vs_reference": 0.0027628243088559786,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.0009953039559499673,
+          "uniform_proposals": 1110016,
+          "uniform_seconds": 0.05587228
+        },
+        {
+          "metropolis_l2_vs_reference": 0.002766916266010361,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.0010917023467421608,
+          "uniform_proposals": 1096704,
+          "uniform_seconds": 0.055559387
+        }
+      ],
+      "family": "Buddhabrot",
+      "first_batch_seconds": [
+        0.000190033,
+        0.000178536,
+        0.000194219,
+        0.000166011,
+        0.000161663
+      ],
+      "kernel_profile": {
+        "atomic_deposit_seconds": 0.003886606,
+        "colorization_seconds": 0.000187236,
+        "grouped_orbit_seconds": 0.023708841,
+        "grouped_trajectories_equal": true,
+        "local_deposit_and_merge_seconds": 0.002273869,
+        "local_extra_bytes": 506880,
+        "local_histograms_equal": true,
+        "local_total_speedup": 1.0775259655792033,
+        "orbit_and_projection_seconds": 0.018528671,
+        "projection_only_seconds": 0.000647047,
+        "warmup_plus_one_proposal_seconds": 0.001429646
+      },
+      "metropolis_seed_variation": [
+        0.003858992092975157,
+        0.003933116638585881,
+        0.003828867461309179,
+        0.003925092047662803
+      ],
+      "normalized_l2_vs_uniform": [
+        0.0028712110785606452,
+        0.002869775489231235,
+        0.0028070930191158266,
+        0.0027628243088559786,
+        0.002766916266010361
+      ],
+      "seconds": [
+        0.054166379,
+        0.055916817,
+        0.055555757,
+        0.05585774,
+        0.055552942
+      ],
+      "uniform_nonempty": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "uniform_seed_variation": [
+        0.0010160320762517656,
+        0.0010720770349994459,
+        0.0010356149141339493,
+        0.0011155609949453362
+      ],
+      "zoom": 1.0
+    },
+    {
+      "backend_comparison": {
+        "atomic_seconds": [
+          0.107738539,
+          0.107000407,
+          0.223362251,
+          0.109778249,
+          0.106842563
+        ],
+        "histograms_exact": true,
+        "median_speedup": 1.013037329728273,
+        "proposal_budget": 2000000,
+        "selected_backend_seconds": [
+          0.106351993,
+          0.105713314,
+          0.153837717,
+          0.121824879,
+          0.103947538
+        ]
+      },
+      "budget": 200000,
+      "coverage": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "equal_time_comparison": [
+        {
+          "metropolis_l2_vs_reference": 0.005559052367510347,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.004961548274172398,
+          "uniform_proposals": 1497088,
+          "uniform_seconds": 0.06378263
+        },
+        {
+          "metropolis_l2_vs_reference": 0.005661905192503322,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.005007899701659225,
+          "uniform_proposals": 1466368,
+          "uniform_seconds": 0.061989331
+        },
+        {
+          "metropolis_l2_vs_reference": 0.005799502090673411,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.005275116832604204,
+          "uniform_proposals": 1346560,
+          "uniform_seconds": 0.059403538
+        },
+        {
+          "metropolis_l2_vs_reference": 0.0057279870647970405,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.005143447230680073,
+          "uniform_proposals": 1442816,
+          "uniform_seconds": 0.060641152
+        },
+        {
+          "metropolis_l2_vs_reference": 0.005836055954289801,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.005450671641473775,
+          "uniform_proposals": 1207296,
+          "uniform_seconds": 0.06942915
+        }
+      ],
+      "family": "Buddhabrot",
+      "first_batch_seconds": [
+        0.000152515,
+        0.00015879,
+        0.000192184,
+        0.000162499,
+        0.00022827
+      ],
+      "kernel_profile": {
+        "atomic_deposit_seconds": 0.001825186,
+        "colorization_seconds": 0.000167438,
+        "grouped_orbit_seconds": 0.012310419,
+        "grouped_trajectories_equal": true,
+        "local_deposit_and_merge_seconds": 0.001713698,
+        "local_extra_bytes": 506880,
+        "local_histograms_equal": true,
+        "local_total_speedup": 1.0116126123836477,
+        "orbit_and_projection_seconds": 0.007886898,
+        "projection_only_seconds": 0.000494421,
+        "warmup_plus_one_proposal_seconds": 0.003353868
+      },
+      "metropolis_seed_variation": [
+        0.005486030907893598,
+        0.00544410813973948,
+        0.005521006488721657,
+        0.005473532141782939
+      ],
+      "normalized_l2_vs_uniform": [
+        0.005559052367510347,
+        0.005661905192503322,
+        0.005799502090673411,
+        0.0057279870647970405,
+        0.005836055954289801
+      ],
+      "seconds": [
+        0.063745988,
+        0.061970388,
+        0.059363361,
+        0.060602445,
+        0.069402083
+      ],
+      "uniform_nonempty": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "uniform_seed_variation": [
+        0.0056156171353211465,
+        0.005776961672621213,
+        0.005763915081842903,
+        0.005819275397708628
+      ],
+      "zoom": 8.0
+    },
+    {
+      "backend_comparison": {
+        "atomic_seconds": [
+          0.098793477,
+          0.102866373,
+          0.101586132,
+          0.101478962,
+          0.10219588
+        ],
+        "histograms_exact": true,
+        "median_speedup": 1.0086107201163,
+        "proposal_budget": 2000000,
+        "selected_backend_seconds": [
+          0.10063943,
+          0.10071887,
+          0.100944427,
+          0.100033903,
+          0.102842803
+        ]
+      },
+      "budget": 200000,
+      "coverage": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "equal_time_comparison": [
+        {
+          "metropolis_l2_vs_reference": 0.022480035452633756,
+          "uniform_coverage": 0.9259259259259259,
+          "uniform_l2_vs_reference": 0.02514733719409189,
+          "uniform_proposals": 1523712,
+          "uniform_seconds": 0.07697176
+        },
+        {
+          "metropolis_l2_vs_reference": 0.0240602240896712,
+          "uniform_coverage": 0.9375,
+          "uniform_l2_vs_reference": 0.02487002506277542,
+          "uniform_proposals": 1546240,
+          "uniform_seconds": 0.078783315
+        },
+        {
+          "metropolis_l2_vs_reference": 0.020634027310196593,
+          "uniform_coverage": 0.9091435185185185,
+          "uniform_l2_vs_reference": 0.024522582744588493,
+          "uniform_proposals": 1449984,
+          "uniform_seconds": 0.074963145
+        },
+        {
+          "metropolis_l2_vs_reference": 0.022247007591907418,
+          "uniform_coverage": 0.9247685185185185,
+          "uniform_l2_vs_reference": 0.025027177074837894,
+          "uniform_proposals": 1458176,
+          "uniform_seconds": 0.074918424
+        },
+        {
+          "metropolis_l2_vs_reference": 0.021591243644231005,
+          "uniform_coverage": 0.9484953703703703,
+          "uniform_l2_vs_reference": 0.024134794974810345,
+          "uniform_proposals": 1591296,
+          "uniform_seconds": 0.081692141
+        }
+      ],
+      "family": "Buddhabrot",
+      "first_batch_seconds": [
+        0.000194914,
+        0.000203242,
+        0.000220768,
+        0.000196572,
+        0.000195505
+      ],
+      "kernel_profile": {
+        "atomic_deposit_seconds": 0.001742185,
+        "colorization_seconds": 0.000139666,
+        "grouped_orbit_seconds": 0.010896898,
+        "grouped_trajectories_equal": true,
+        "local_deposit_and_merge_seconds": 0.001679626,
+        "local_extra_bytes": 506880,
+        "local_histograms_equal": true,
+        "local_total_speedup": 1.006102700253906,
+        "orbit_and_projection_seconds": 0.00857141,
+        "projection_only_seconds": 0.000761435,
+        "warmup_plus_one_proposal_seconds": 0.004707312
+      },
+      "metropolis_seed_variation": [
+        0.014093947264251259,
+        0.011000207392753479,
+        0.01242319639535227,
+        0.01150861026498526
+      ],
+      "normalized_l2_vs_uniform": [
+        0.022480035452633756,
+        0.0240602240896712,
+        0.020634027310196593,
+        0.022247007591907418,
+        0.021591243644231005
+      ],
+      "seconds": [
+        0.076947535,
+        0.07877409,
+        0.074945059,
+        0.074869214,
+        0.081657452
+      ],
+      "uniform_nonempty": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "uniform_seed_variation": [
+        0.028609135622995375,
+        0.028495614758743466,
+        0.02833437432380987,
+        0.029006703457615607
+      ],
+      "zoom": 40.0
+    },
+    {
+      "backend_comparison": {
+        "atomic_seconds": [
+          0.099352405,
+          0.101944225,
+          0.10020894,
+          0.102472892,
+          0.101396442
+        ],
+        "histograms_exact": true,
+        "median_speedup": 1.005131465400466,
+        "proposal_budget": 2000000,
+        "selected_backend_seconds": [
+          0.100846859,
+          0.100625195,
+          0.101968598,
+          0.101998403,
+          0.100878786
+        ]
+      },
+      "budget": 200000,
+      "coverage": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "equal_time_comparison": [
+        {
+          "metropolis_l2_vs_reference": 0.154707964888901,
+          "uniform_coverage": 0.041087962962962965,
+          "uniform_l2_vs_reference": 0.19663401348816467,
+          "uniform_proposals": 1343488,
+          "uniform_seconds": 0.068600796
+        },
+        {
+          "metropolis_l2_vs_reference": 0.16799177943991336,
+          "uniform_coverage": 0.046875,
+          "uniform_l2_vs_reference": 0.20091572464583277,
+          "uniform_proposals": 1461248,
+          "uniform_seconds": 0.074808017
+        },
+        {
+          "metropolis_l2_vs_reference": 0.13271965042934458,
+          "uniform_coverage": 0.05150462962962963,
+          "uniform_l2_vs_reference": 0.16990378490850877,
+          "uniform_proposals": 1736704,
+          "uniform_seconds": 0.089076336
+        },
+        {
+          "metropolis_l2_vs_reference": 0.1756241834300275,
+          "uniform_coverage": 0.04513888888888889,
+          "uniform_l2_vs_reference": 0.20458560944282275,
+          "uniform_proposals": 1532928,
+          "uniform_seconds": 0.079520045
+        },
+        {
+          "metropolis_l2_vs_reference": 0.12996856357897538,
+          "uniform_coverage": 0.03935185185185185,
+          "uniform_l2_vs_reference": 0.17650697577949453,
+          "uniform_proposals": 1504256,
+          "uniform_seconds": 0.076483433
+        }
+      ],
+      "family": "Buddhabrot",
+      "first_batch_seconds": [
+        0.000192231,
+        0.000200584,
+        0.000202726,
+        0.000199095,
+        0.000198586
+      ],
+      "kernel_profile": {
+        "atomic_deposit_seconds": 0.001868669,
+        "colorization_seconds": 0.000129532,
+        "grouped_orbit_seconds": 0.012548492,
+        "grouped_trajectories_equal": true,
+        "local_deposit_and_merge_seconds": 0.002016977,
+        "local_extra_bytes": 506880,
+        "local_histograms_equal": true,
+        "local_total_speedup": 0.9857567538444606,
+        "orbit_and_projection_seconds": 0.008395537,
+        "projection_only_seconds": 0.000474367,
+        "warmup_plus_one_proposal_seconds": 0.006370642
+      },
+      "metropolis_seed_variation": [
+        0.016702422752130613,
+        0.020539774320804446,
+        0.01584922404480117,
+        0.015875744060893666
+      ],
+      "normalized_l2_vs_uniform": [
+        0.154707964888901,
+        0.16799177943991336,
+        0.13271965042934458,
+        0.1756241834300275,
+        0.12996856357897538
+      ],
+      "seconds": [
+        0.068551023,
+        0.074773889,
+        0.089060481,
+        0.079518076,
+        0.076444895
+      ],
+      "uniform_nonempty": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "uniform_seed_variation": [
+        0.2301340315422028,
+        0.20125910285211002,
+        0.2358818430961548,
+        0.19987380375228955
+      ],
+      "zoom": 300.0
+    },
+    {
+      "backend_comparison": {
+        "atomic_seconds": [
+          0.15523716,
+          0.157948855,
+          0.157484001,
+          0.157481032,
+          0.159807924
+        ],
+        "histograms_exact": true,
+        "median_speedup": 0.9919122032617576,
+        "proposal_budget": 2000000,
+        "selected_backend_seconds": [
+          0.158768085,
+          0.158603475,
+          0.158240082,
+          0.158920797,
+          0.158837263
+        ]
+      },
+      "budget": 200000,
+      "coverage": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "equal_time_comparison": [
+        {
+          "metropolis_l2_vs_reference": 0.00533418150681057,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.0018531961622891726,
+          "uniform_proposals": 818176,
+          "uniform_seconds": 0.072303544
+        },
+        {
+          "metropolis_l2_vs_reference": 0.00537064499131716,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.0018840502680212013,
+          "uniform_proposals": 836608,
+          "uniform_seconds": 0.074400433
+        },
+        {
+          "metropolis_l2_vs_reference": 0.005327265679823562,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.0018748802496739397,
+          "uniform_proposals": 839680,
+          "uniform_seconds": 0.074485252
+        },
+        {
+          "metropolis_l2_vs_reference": 0.005191891043959088,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.0019279936123587286,
+          "uniform_proposals": 821248,
+          "uniform_seconds": 0.072434816
+        },
+        {
+          "metropolis_l2_vs_reference": 0.00525547574398319,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.0019750610438524644,
+          "uniform_proposals": 861184,
+          "uniform_seconds": 0.076058916
+        }
+      ],
+      "family": "Nebulabrot",
+      "first_batch_seconds": [
+        0.000201774,
+        0.000202901,
+        0.000268616,
+        0.00020864,
+        0.000201958
+      ],
+      "kernel_profile": {
+        "atomic_deposit_seconds": 0.006357569,
+        "colorization_seconds": 0.000210474,
+        "grouped_orbit_seconds": 0.010987318,
+        "grouped_trajectories_equal": true,
+        "local_deposit_and_merge_seconds": 0.002039415,
+        "local_extra_bytes": 1419264,
+        "local_histograms_equal": true,
+        "local_total_speedup": 1.406816064648097,
+        "orbit_and_projection_seconds": 0.008575097,
+        "projection_only_seconds": 0.000854981,
+        "warmup_plus_one_proposal_seconds": 0.001413816
+      },
+      "metropolis_seed_variation": [
+        0.007226327309397026,
+        0.007403153167644721,
+        0.007197783808720408,
+        0.007363792778462618
+      ],
+      "normalized_l2_vs_uniform": [
+        0.00533418150681057,
+        0.00537064499131716,
+        0.005327265679823562,
+        0.005191891043959088,
+        0.00525547574398319
+      ],
+      "seconds": [
+        0.072216021,
+        0.074313782,
+        0.074401165,
+        0.072393047,
+        0.07601415
+      ],
+      "uniform_nonempty": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "uniform_seed_variation": [
+        0.0018706364654119511,
+        0.001890257026788119,
+        0.0018483115485584923,
+        0.0019647880959337647
+      ],
+      "zoom": 1.0
+    },
+    {
+      "backend_comparison": {
+        "atomic_seconds": [
+          0.11251724,
+          0.115503493,
+          0.115117989,
+          0.115639491,
+          0.120579198
+        ],
+        "histograms_exact": true,
+        "median_speedup": 1.0073852801005883,
+        "proposal_budget": 2000000,
+        "selected_backend_seconds": [
+          0.116871587,
+          0.114207942,
+          0.114168325,
+          0.114656721,
+          0.122524585
+        ]
+      },
+      "budget": 200000,
+      "coverage": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "equal_time_comparison": [
+        {
+          "metropolis_l2_vs_reference": 0.012391380882033124,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.011176693825398884,
+          "uniform_proposals": 1182720,
+          "uniform_seconds": 0.074494009
+        },
+        {
+          "metropolis_l2_vs_reference": 0.01246806595879221,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.011228070106114785,
+          "uniform_proposals": 1183744,
+          "uniform_seconds": 0.075246004
+        },
+        {
+          "metropolis_l2_vs_reference": 0.01291022651427545,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.011354937412952197,
+          "uniform_proposals": 1219584,
+          "uniform_seconds": 0.07673242
+        },
+        {
+          "metropolis_l2_vs_reference": 0.01241789022735363,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.011289750668943823,
+          "uniform_proposals": 1221632,
+          "uniform_seconds": 0.076390653
+        },
+        {
+          "metropolis_l2_vs_reference": 0.013062534789634175,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.0116265110569789,
+          "uniform_proposals": 1220608,
+          "uniform_seconds": 0.07621677
+        }
+      ],
+      "family": "Nebulabrot",
+      "first_batch_seconds": [
+        0.000213337,
+        0.000212681,
+        0.000231967,
+        0.000206491,
+        0.000202727
+      ],
+      "kernel_profile": {
+        "atomic_deposit_seconds": 0.001801056,
+        "colorization_seconds": 0.000208742,
+        "grouped_orbit_seconds": 0.010843854,
+        "grouped_trajectories_equal": true,
+        "local_deposit_and_merge_seconds": 0.001763338,
+        "local_extra_bytes": 1419264,
+        "local_histograms_equal": true,
+        "local_total_speedup": 1.0035937707085107,
+        "orbit_and_projection_seconds": 0.008732045,
+        "projection_only_seconds": 0.00112774,
+        "warmup_plus_one_proposal_seconds": 0.003032186
+      },
+      "metropolis_seed_variation": [
+        0.012372701400537013,
+        0.012537266415012401,
+        0.012474786984007996,
+        0.012814280161682621
+      ],
+      "normalized_l2_vs_uniform": [
+        0.012391380882033124,
+        0.01246806595879221,
+        0.01291022651427545,
+        0.01241789022735363,
+        0.013062534789634175
+      ],
+      "seconds": [
+        0.074448391,
+        0.075213567,
+        0.076719402,
+        0.076350036,
+        0.076156523
+      ],
+      "uniform_nonempty": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "uniform_seed_variation": [
+        0.012308089283051691,
+        0.012337166766495773,
+        0.012258029664323546,
+        0.012429583671939252
+      ],
+      "zoom": 8.0
+    },
+    {
+      "backend_comparison": {
+        "atomic_seconds": [
+          0.10947409,
+          0.110776723,
+          0.115990972,
+          0.112232269,
+          0.113497887
+        ],
+        "histograms_exact": true,
+        "median_speedup": 1.0025594898671673,
+        "proposal_budget": 2000000,
+        "selected_backend_seconds": [
+          0.110813022,
+          0.110066398,
+          0.113300757,
+          0.112093355,
+          0.111945745
+        ]
+      },
+      "budget": 200000,
+      "coverage": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "equal_time_comparison": [
+        {
+          "metropolis_l2_vs_reference": 0.04641017260659432,
+          "uniform_coverage": 0.8059413580246914,
+          "uniform_l2_vs_reference": 0.05387548287228819,
+          "uniform_proposals": 1358848,
+          "uniform_seconds": 0.077932697
+        },
+        {
+          "metropolis_l2_vs_reference": 0.04999883918244753,
+          "uniform_coverage": 0.8009259259259259,
+          "uniform_l2_vs_reference": 0.054750897021510314,
+          "uniform_proposals": 1356800,
+          "uniform_seconds": 0.081306816
+        },
+        {
+          "metropolis_l2_vs_reference": 0.04420127417331259,
+          "uniform_coverage": 0.7721836419753086,
+          "uniform_l2_vs_reference": 0.05370329132712213,
+          "uniform_proposals": 1257472,
+          "uniform_seconds": 0.078069462
+        },
+        {
+          "metropolis_l2_vs_reference": 0.047326217160352034,
+          "uniform_coverage": 0.7835648148148148,
+          "uniform_l2_vs_reference": 0.056672696837604626,
+          "uniform_proposals": 1292288,
+          "uniform_seconds": 0.078794482
+        },
+        {
+          "metropolis_l2_vs_reference": 0.04525358960789972,
+          "uniform_coverage": 0.8219521604938271,
+          "uniform_l2_vs_reference": 0.05211106846346313,
+          "uniform_proposals": 1351680,
+          "uniform_seconds": 0.082291549
+        }
+      ],
+      "family": "Nebulabrot",
+      "first_batch_seconds": [
+        0.000199258,
+        0.000209007,
+        0.000209553,
+        0.00020363,
+        0.000212801
+      ],
+      "kernel_profile": {
+        "atomic_deposit_seconds": 0.001669146,
+        "colorization_seconds": 0.000177906,
+        "grouped_orbit_seconds": 0.010777006,
+        "grouped_trajectories_equal": true,
+        "local_deposit_and_merge_seconds": 0.001721308,
+        "local_extra_bytes": 1419264,
+        "local_histograms_equal": true,
+        "local_total_speedup": 0.9949624097764134,
+        "orbit_and_projection_seconds": 0.008633246,
+        "projection_only_seconds": 0.000902165,
+        "warmup_plus_one_proposal_seconds": 0.004940107
+      },
+      "metropolis_seed_variation": [
+        0.026554554790328967,
+        0.019968576856004457,
+        0.022487489075408196,
+        0.021506822224105465
+      ],
+      "normalized_l2_vs_uniform": [
+        0.04641017260659432,
+        0.04999883918244753,
+        0.04420127417331259,
+        0.047326217160352034,
+        0.04525358960789972
+      ],
+      "seconds": [
+        0.077865118,
+        0.08125867,
+        0.078028148,
+        0.078758604,
+        0.082278921
+      ],
+      "uniform_nonempty": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "uniform_seed_variation": [
+        0.06163957500236222,
+        0.061427173229709794,
+        0.06112338943101981,
+        0.06152993389339381
+      ],
+      "zoom": 40.0
+    },
+    {
+      "backend_comparison": {
+        "atomic_seconds": [
+          0.107227048,
+          0.110381671,
+          0.109712124,
+          0.111359449,
+          0.109812972
+        ],
+        "histograms_exact": true,
+        "median_speedup": 1.0042721886796118,
+        "proposal_budget": 2000000,
+        "selected_backend_seconds": [
+          0.113559858,
+          0.108660276,
+          0.109345826,
+          0.108582694,
+          0.112818882
+        ]
+      },
+      "budget": 200000,
+      "coverage": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "equal_time_comparison": [
+        {
+          "metropolis_l2_vs_reference": 0.32094022215728424,
+          "uniform_coverage": 0.031057098765432098,
+          "uniform_l2_vs_reference": 0.4066009877092865,
+          "uniform_proposals": 1275904,
+          "uniform_seconds": 0.070896771
+        },
+        {
+          "metropolis_l2_vs_reference": 0.41885773968690887,
+          "uniform_coverage": 0.030671296296296297,
+          "uniform_l2_vs_reference": 0.4908245443321404,
+          "uniform_proposals": 1320960,
+          "uniform_seconds": 0.078335491
+        },
+        {
+          "metropolis_l2_vs_reference": 0.2840976147774054,
+          "uniform_coverage": 0.036458333333333336,
+          "uniform_l2_vs_reference": 0.3676370917148273,
+          "uniform_proposals": 1523712,
+          "uniform_seconds": 0.088541678
+        },
+        {
+          "metropolis_l2_vs_reference": 0.3674469727562817,
+          "uniform_coverage": 0.027584876543209878,
+          "uniform_l2_vs_reference": 0.4504530920813844,
+          "uniform_proposals": 1350656,
+          "uniform_seconds": 0.079444785
+        },
+        {
+          "metropolis_l2_vs_reference": 0.2930885868815904,
+          "uniform_coverage": 0.02700617283950617,
+          "uniform_l2_vs_reference": 0.39672335110261553,
+          "uniform_proposals": 1318912,
+          "uniform_seconds": 0.078081062
+        }
+      ],
+      "family": "Nebulabrot",
+      "first_batch_seconds": [
+        0.000194567,
+        0.000205197,
+        0.000203582,
+        0.000200967,
+        0.000202205
+      ],
+      "kernel_profile": {
+        "atomic_deposit_seconds": 0.001703136,
+        "colorization_seconds": 0.000158647,
+        "grouped_orbit_seconds": 0.010714676,
+        "grouped_trajectories_equal": true,
+        "local_deposit_and_merge_seconds": 0.001719736,
+        "local_extra_bytes": 1419264,
+        "local_histograms_equal": true,
+        "local_total_speedup": 0.9984464516206317,
+        "orbit_and_projection_seconds": 0.00896548,
+        "projection_only_seconds": 0.001056052,
+        "warmup_plus_one_proposal_seconds": 0.006199114
+      },
+      "metropolis_seed_variation": [
+        0.023641867124181374,
+        0.028394709595234588,
+        0.021425215952934,
+        0.02330225109810105
+      ],
+      "normalized_l2_vs_uniform": [
+        0.32094022215728424,
+        0.41885773968690887,
+        0.2840976147774054,
+        0.3674469727562817,
+        0.2930885868815904
+      ],
+      "seconds": [
+        0.070886505,
+        0.078278039,
+        0.088538319,
+        0.079395253,
+        0.07806947
+      ],
+      "uniform_nonempty": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "uniform_seed_variation": [
+        0.5304836009954003,
+        0.4297640581444153,
+        0.4909903047247215,
+        0.4344502689881874
+      ],
+      "zoom": 300.0
+    },
+    {
+      "backend_comparison": {
+        "atomic_seconds": [
+          0.331238047,
+          0.339632439,
+          0.339244139,
+          0.33248014,
+          0.337405693
+        ],
+        "histograms_exact": true,
+        "median_speedup": 1.1823430929635108,
+        "proposal_budget": 2000000,
+        "selected_backend_seconds": [
+          0.287315653,
+          0.280256385,
+          0.286176811,
+          0.278575572,
+          0.285370376
+        ]
+      },
+      "budget": 200000,
+      "coverage": [
+        0.3871527777777778,
+        0.39641203703703703,
+        0.38599537037037035,
+        0.38483796296296297,
+        0.3871527777777778
+      ],
+      "equal_time_comparison": [
+        {
+          "metropolis_l2_vs_reference": 0.00542220671792115,
+          "uniform_coverage": 0.5104166666666666,
+          "uniform_l2_vs_reference": 0.0031160997898517697,
+          "uniform_proposals": 1936384,
+          "uniform_seconds": 0.274157715
+        },
+        {
+          "metropolis_l2_vs_reference": 0.00509585451483086,
+          "uniform_coverage": 0.4855324074074074,
+          "uniform_l2_vs_reference": 0.003325809026208058,
+          "uniform_proposals": 1857536,
+          "uniform_seconds": 0.257902522
+        },
+        {
+          "metropolis_l2_vs_reference": 0.0044290247403087945,
+          "uniform_coverage": 0.4965277777777778,
+          "uniform_l2_vs_reference": 0.0031418704814038206,
+          "uniform_proposals": 1826816,
+          "uniform_seconds": 0.25617889
+        },
+        {
+          "metropolis_l2_vs_reference": 0.006058352330963986,
+          "uniform_coverage": 0.49074074074074076,
+          "uniform_l2_vs_reference": 0.003415198895851651,
+          "uniform_proposals": 1867776,
+          "uniform_seconds": 0.260900708
+        },
+        {
+          "metropolis_l2_vs_reference": 0.004970521620374217,
+          "uniform_coverage": 0.4988425925925926,
+          "uniform_l2_vs_reference": 0.0032779493325853625,
+          "uniform_proposals": 1880064,
+          "uniform_seconds": 0.266788145
+        }
+      ],
+      "family": "AntiBuddhabrot",
+      "first_batch_seconds": [
+        0.000293852,
+        0.000288635,
+        0.000288306,
+        0.000290185,
+        0.000291683
+      ],
+      "kernel_profile": {
+        "atomic_deposit_seconds": 0.048449339,
+        "colorization_seconds": 0.000141979,
+        "grouped_orbit_seconds": 0.010660031,
+        "grouped_trajectories_equal": true,
+        "local_deposit_and_merge_seconds": 0.004707313,
+        "local_extra_bytes": 506880,
+        "local_histograms_equal": true,
+        "local_total_speedup": 4.239210463098259,
+        "orbit_and_projection_seconds": 0.008796603,
+        "projection_only_seconds": 0.002515997,
+        "warmup_plus_one_proposal_seconds": 0.002072112
+      },
+      "metropolis_seed_variation": [
+        0.005833524041405284,
+        0.005545616328480488,
+        0.0063599413947792996,
+        0.005688029946743524
+      ],
+      "normalized_l2_vs_uniform": [
+        0.00542220671792115,
+        0.00509585451483086,
+        0.0044290247403087945,
+        0.006058352330963986,
+        0.004970521620374217
+      ],
+      "seconds": [
+        0.274050863,
+        0.257776643,
+        0.256143742,
+        0.260811102,
+        0.266779207
+      ],
+      "uniform_nonempty": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "uniform_seed_variation": [
+        0.0036616790166655523,
+        0.003793059291902578,
+        0.003310900258178319,
+        0.004045443629370432
+      ],
+      "zoom": 1.0
+    },
+    {
+      "backend_comparison": {
+        "atomic_seconds": [
+          0.129963408,
+          0.132078647,
+          0.132730944,
+          0.132695308,
+          0.13322166
+        ],
+        "histograms_exact": true,
+        "median_speedup": 0.9970965505521331,
+        "proposal_budget": 2000000,
+        "selected_backend_seconds": [
+          0.133081704,
+          0.133109975,
+          0.133045085,
+          0.131566248,
+          0.133904167
+        ]
+      },
+      "budget": 200000,
+      "coverage": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "equal_time_comparison": [
+        {
+          "metropolis_l2_vs_reference": 0.008784281256032622,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.00995507285562844,
+          "uniform_proposals": 2001920,
+          "uniform_seconds": 0.134787471
+        },
+        {
+          "metropolis_l2_vs_reference": 0.009255580579198917,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.010154619073684416,
+          "uniform_proposals": 2114560,
+          "uniform_seconds": 0.144259981
+        },
+        {
+          "metropolis_l2_vs_reference": 0.008737365172524747,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.009871328946976827,
+          "uniform_proposals": 2097152,
+          "uniform_seconds": 0.143013851
+        },
+        {
+          "metropolis_l2_vs_reference": 0.01014843987172565,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.009627552275610367,
+          "uniform_proposals": 2051072,
+          "uniform_seconds": 0.142885408
+        },
+        {
+          "metropolis_l2_vs_reference": 0.008806948420842663,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.009198177562993412,
+          "uniform_proposals": 2088960,
+          "uniform_seconds": 0.143845461
+        }
+      ],
+      "family": "AntiBuddhabrot",
+      "first_batch_seconds": [
+        0.000274375,
+        0.000299009,
+        0.00030202,
+        0.000307798,
+        0.000296777
+      ],
+      "kernel_profile": {
+        "atomic_deposit_seconds": 0.003451164,
+        "colorization_seconds": 0.00014173,
+        "grouped_orbit_seconds": 0.012412571,
+        "grouped_trajectories_equal": true,
+        "local_deposit_and_merge_seconds": 0.003392188,
+        "local_extra_bytes": 506880,
+        "local_histograms_equal": true,
+        "local_total_speedup": 1.0048093977667811,
+        "orbit_and_projection_seconds": 0.00887047,
+        "projection_only_seconds": 0.002512012,
+        "warmup_plus_one_proposal_seconds": 0.005132588
+      },
+      "metropolis_seed_variation": [
+        0.0050842168182591565,
+        0.004684540930947495,
+        0.007497036106401691,
+        0.0052533311866895735
+      ],
+      "normalized_l2_vs_uniform": [
+        0.008784281256032622,
+        0.009255580579198917,
+        0.008737365172524747,
+        0.01014843987172565,
+        0.008806948420842663
+      ],
+      "seconds": [
+        0.134735192,
+        0.144241791,
+        0.143008336,
+        0.142839746,
+        0.143786242
+      ],
+      "uniform_nonempty": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "uniform_seed_variation": [
+        0.012019969352512963,
+        0.011469754520573987,
+        0.011414722651240664,
+        0.010881266041769219
+      ],
+      "zoom": 8.0
+    },
+    {
+      "backend_comparison": {
+        "atomic_seconds": [
+          0.132190555,
+          0.13661888,
+          0.138541242,
+          0.140805277,
+          0.136932804
+        ],
+        "histograms_exact": true,
+        "median_speedup": 1.0046954260278846,
+        "proposal_budget": 2000000,
+        "selected_backend_seconds": [
+          0.138465294,
+          0.135358267,
+          0.136292851,
+          0.136011194,
+          0.136545502
+        ]
+      },
+      "budget": 200000,
+      "coverage": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "equal_time_comparison": [
+        {
+          "metropolis_l2_vs_reference": 0.041248767575794945,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.046519124808186554,
+          "uniform_proposals": 2258944,
+          "uniform_seconds": 0.156264827
+        },
+        {
+          "metropolis_l2_vs_reference": 0.04014598584645175,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.045873006865168604,
+          "uniform_proposals": 2276352,
+          "uniform_seconds": 0.158651687
+        },
+        {
+          "metropolis_l2_vs_reference": 0.04029940209168516,
+          "uniform_coverage": 0.9988425925925926,
+          "uniform_l2_vs_reference": 0.04582780604713008,
+          "uniform_proposals": 2272256,
+          "uniform_seconds": 0.160243206
+        },
+        {
+          "metropolis_l2_vs_reference": 0.03951706660929996,
+          "uniform_coverage": 0.9994212962962963,
+          "uniform_l2_vs_reference": 0.045414367637013835,
+          "uniform_proposals": 2223104,
+          "uniform_seconds": 0.15819211
+        },
+        {
+          "metropolis_l2_vs_reference": 0.03857613896114778,
+          "uniform_coverage": 1.0,
+          "uniform_l2_vs_reference": 0.04458419486471577,
+          "uniform_proposals": 2286592,
+          "uniform_seconds": 0.161099639
+        }
+      ],
+      "family": "AntiBuddhabrot",
+      "first_batch_seconds": [
+        0.000296236,
+        0.00031516,
+        0.000311452,
+        0.000309435,
+        0.000300801
+      ],
+      "kernel_profile": {
+        "atomic_deposit_seconds": 0.004158282,
+        "colorization_seconds": 0.000141982,
+        "grouped_orbit_seconds": 0.010456333,
+        "grouped_trajectories_equal": true,
+        "local_deposit_and_merge_seconds": 0.003447476,
+        "local_extra_bytes": 506880,
+        "local_histograms_equal": true,
+        "local_total_speedup": 1.0574696445522787,
+        "orbit_and_projection_seconds": 0.008920897,
+        "projection_only_seconds": 0.002992151,
+        "warmup_plus_one_proposal_seconds": 0.008390195
+      },
+      "metropolis_seed_variation": [
+        0.0049377388295626665,
+        0.005098513224175057,
+        0.005550301422179516,
+        0.005061988263269577
+      ],
+      "normalized_l2_vs_uniform": [
+        0.041248767575794945,
+        0.04014598584645175,
+        0.04029940209168516,
+        0.03951706660929996,
+        0.03857613896114778
+      ],
+      "seconds": [
+        0.156230967,
+        0.158604963,
+        0.160237288,
+        0.158168804,
+        0.161071196
+      ],
+      "uniform_nonempty": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "uniform_seed_variation": [
+        0.05568498076135263,
+        0.0574200398143991,
+        0.0566642800363589,
+        0.05432109086410977
+      ],
+      "zoom": 40.0
+    },
+    {
+      "backend_comparison": {
+        "atomic_seconds": [
+          0.136138983,
+          0.138135246,
+          0.138822034,
+          0.138661022,
+          0.138021418
+        ],
+        "histograms_exact": true,
+        "median_speedup": 0.9981673525407362,
+        "proposal_budget": 2000000,
+        "selected_backend_seconds": [
+          0.139085267,
+          0.137423215,
+          0.138388864,
+          0.136089818,
+          0.139453394
+        ]
+      },
+      "budget": 200000,
+      "coverage": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "equal_time_comparison": [
+        {
+          "metropolis_l2_vs_reference": 0.20098065091652847,
+          "uniform_coverage": 0.1707175925925926,
+          "uniform_l2_vs_reference": 0.24430748727644588,
+          "uniform_proposals": 2211840,
+          "uniform_seconds": 0.15810926
+        },
+        {
+          "metropolis_l2_vs_reference": 0.2341981374814389,
+          "uniform_coverage": 0.19444444444444445,
+          "uniform_l2_vs_reference": 0.2648494136699468,
+          "uniform_proposals": 2317312,
+          "uniform_seconds": 0.163650172
+        },
+        {
+          "metropolis_l2_vs_reference": 0.23533249975940554,
+          "uniform_coverage": 0.1568287037037037,
+          "uniform_l2_vs_reference": 0.2735808353573915,
+          "uniform_proposals": 2278400,
+          "uniform_seconds": 0.164071261
+        },
+        {
+          "metropolis_l2_vs_reference": 0.21580357016468554,
+          "uniform_coverage": 0.2019675925925926,
+          "uniform_l2_vs_reference": 0.25045514595354085,
+          "uniform_proposals": 2315264,
+          "uniform_seconds": 0.163500384
+        },
+        {
+          "metropolis_l2_vs_reference": 0.23850612945306907,
+          "uniform_coverage": 0.19560185185185186,
+          "uniform_l2_vs_reference": 0.2690201320767406,
+          "uniform_proposals": 2371584,
+          "uniform_seconds": 0.166051105
+        }
+      ],
+      "family": "AntiBuddhabrot",
+      "first_batch_seconds": [
+        0.000299929,
+        0.000306447,
+        0.000328076,
+        0.00029991,
+        0.000302956
+      ],
+      "kernel_profile": {
+        "atomic_deposit_seconds": 0.003373234,
+        "colorization_seconds": 0.000127267,
+        "grouped_orbit_seconds": 0.010870054,
+        "grouped_trajectories_equal": true,
+        "local_deposit_and_merge_seconds": 0.003339068,
+        "local_extra_bytes": 506880,
+        "local_histograms_equal": true,
+        "local_total_speedup": 1.0025321972069197,
+        "orbit_and_projection_seconds": 0.010153562,
+        "projection_only_seconds": 0.002520921,
+        "warmup_plus_one_proposal_seconds": 0.012497569
+      },
+      "metropolis_seed_variation": [
+        0.013669480806206953,
+        0.013548620599639752,
+        0.013606416519708056,
+        0.012648314550076629
+      ],
+      "normalized_l2_vs_uniform": [
+        0.20098065091652847,
+        0.2341981374814389,
+        0.23533249975940554,
+        0.21580357016468554,
+        0.23850612945306907
+      ],
+      "seconds": [
+        0.158031261,
+        0.163591309,
+        0.164045849,
+        0.163428545,
+        0.166000253
+      ],
+      "uniform_nonempty": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "uniform_seed_variation": [
+        0.30879220790360645,
+        0.3074212238402953,
+        0.2953674887527111,
+        0.31267928380046567
+      ],
+      "zoom": 300.0
+    },
+    {
+      "coverage": 252,
+      "f64_coverage": 1,
+      "f64_mpc_normalized_l2": 0.9904154173752594,
+      "family": "Buddhabrot",
+      "first_batch_seconds": 0.007658076,
+      "mpc": true,
+      "note": "MPC precision is not evidence of statistical convergence",
+      "seconds": 1.361863724,
+      "seed": 0,
+      "zoom": 1e+20
+    },
+    {
+      "coverage": 247,
+      "f64_coverage": 0,
+      "f64_mpc_normalized_l2": 0.08029220621521276,
+      "family": "Buddhabrot",
+      "first_batch_seconds": 0.009406107,
+      "mpc": true,
+      "note": "MPC precision is not evidence of statistical convergence",
+      "seconds": 1.4650864860000001,
+      "seed": 1,
+      "zoom": 1e+20
+    },
+    {
+      "coverage": 241,
+      "f64_coverage": 1,
+      "f64_mpc_normalized_l2": 1.0022291134270553,
+      "family": "Buddhabrot",
+      "first_batch_seconds": 0.008486006,
+      "mpc": true,
+      "note": "MPC precision is not evidence of statistical convergence",
+      "seconds": 1.5150174280000002,
+      "seed": 2,
+      "zoom": 1e+20
+    },
+    {
+      "coverage": 254,
+      "f64_coverage": 0,
+      "f64_mpc_normalized_l2": 0.07731513833159956,
+      "family": "Buddhabrot",
+      "first_batch_seconds": 0.008928932,
+      "mpc": true,
+      "note": "MPC precision is not evidence of statistical convergence",
+      "seconds": 1.178031743,
+      "seed": 3,
+      "zoom": 1e+20
+    },
+    {
+      "coverage": 253,
+      "f64_coverage": 0,
+      "f64_mpc_normalized_l2": 0.07823478614206926,
+      "family": "Buddhabrot",
+      "first_batch_seconds": 0.009001573,
+      "mpc": true,
+      "note": "MPC precision is not evidence of statistical convergence",
+      "seconds": 1.429046584,
+      "seed": 4,
+      "zoom": 1e+20
+    }
+  ]
+}

@@ -20,6 +20,8 @@ use crate::fractal::types::{FractalParams, FractalType};
 /// Résultat complet d'un rendu escape-time (dispatcher unique CLI ↔ GUI).
 #[derive(Debug, Clone, Default)]
 pub struct RenderOutput {
+    /// Raw orbit-density planes. When present, iteration and z channels are empty.
+    pub density: Option<crate::fractal::density::DensityOutput>,
     /// Compte d'itération par pixel (row-major).
     pub iterations: Vec<u32>,
     /// z final par pixel (smooth iteration, biomorphs, …).
@@ -38,6 +40,7 @@ impl RenderOutput {
     /// produisent pas).
     pub fn without_extras(iterations: Vec<u32>, zs: Vec<Complex64>) -> Self {
         Self {
+            density: None,
             iterations,
             zs,
             orbits: Vec::new(),

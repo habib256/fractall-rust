@@ -31,6 +31,30 @@ use io::png::save_png_rgb_with_metadata;
     author = "Arnaud Verhille and contributors"
 )]
 struct Cli {
+    /// Number of additional measured orbit proposals.
+    #[arg(long)]
+    density_samples: Option<u64>,
+    /// Stop at a batch boundary after this many seconds.
+    #[arg(long)]
+    density_seconds: Option<f64>,
+    #[arg(long)]
+    density_seed: Option<u64>,
+    /// Restore a complete CPU density calculation.
+    #[arg(long)]
+    from_density: Option<PathBuf>,
+    #[arg(long)]
+    save_density: Option<PathBuf>,
+    /// Serializable calculation settings (also emitted by Copy CLI).
+    #[arg(long)]
+    density_settings: Option<String>,
+    /// Serializable exposure settings, separate from orbit parameters.
+    #[arg(long)]
+    density_presentation: Option<String>,
+    #[arg(long, allow_hyphen_values=true)]
+    density_exposure: Option<f64>,
+    #[arg(long)]
+    density_gamma: Option<f64>,
+
     /// Fractal type (3=Mandelbrot, 4=Julia, 5=JuliaSin, ..., 23=Multibrot).
     /// Optional with --toml (default: 3 = Mandelbrot, rust-fractal-core /
     /// toml/ corpus format) and with --from-png (the PNG's type is kept).
@@ -642,8 +666,10 @@ fn run_from_map(cli: &Cli, map_path: &std::path::Path, output_path: &std::path::
         eprintln!("Error: cannot recolour from this map — {e}");
         std::process::exit(1);
     }
-    let buffer =
-        io::png::colorize_to_rgb_with_extras(&params, &map.iterations, &map.zs, distances, &[]);
+    if let Err(e)=apply_density_presentation(cli,&mut params) {eprintln!("{e}");std::process::exit(1);}
+    let buffer = if let Some(density)=&map.density {
+        match density.colorize(&params) {Ok(rgb)=>rgb,Err(e)=>{eprintln!("{e}");std::process::exit(1);}}
+    } else { io::png::colorize_to_rgb_with_extras(&params, &map.iterations, &map.zs, distances, &[]) };
     if let Err(e) = save_png_rgb_with_metadata(
         &params,
         &buffer,
@@ -1047,7 +1073,12 @@ fn resolve_params(cli: &Cli) -> Result<Resolved, CliError> {
     // enregistré dans les métadonnées ; l'offset sous-pixel de chaque sample
     // est appliqué dans la boucle d'accumulation. Le nombre de samples n'est
     // PAS persisté dans le PNG : --from-png rend sans AA sauf --aa-samples.
-    let aa_samples = cli.aa_samples.unwrap_or(1).max(1);
+    if let Some(json) = &cli.density_settings { params.density = serde_json::from_str(json).map_err(|e| CliError::invalid(format!("density settings: {e}")))?; }
+    if let Some(seed) = cli.density_seed { params.density.seed=seed; }
+    if let Some(budget) = cli.density_samples { params.density.budget=budget; }
+    apply_density_presentation(cli, &mut params).map_err(CliError::invalid)?;
+    params.density.validate().map_err(CliError::invalid)?;
+    let aa_samples = if fractal::density::is_density(params.fractal_type) {1} else {cli.aa_samples.unwrap_or(1).max(1)};
     let png_jitter = (from_png && params.sampling.jitter_scale > 0.0)
         .then_some(params.sampling.jitter_scale);
     let aa_jitter_scale = cli.jitter_scale.or(png_jitter).unwrap_or(1.0);
@@ -1210,6 +1241,35 @@ fn apply_auto_iterations(
     }
 }
 
+fn apply_density_presentation(cli: &Cli, params: &mut FractalParams) -> Result<(),String> {
+    if let Some(json)=&cli.density_presentation {params.density_presentation=serde_json::from_str(json).map_err(|e| format!("density presentation: {e}"))?;}
+    if let Some(v)=cli.density_exposure {params.density_presentation.exposure=v;}
+    if let Some(v)=cli.density_gamma {params.density_presentation.gamma=v;}
+    if !params.density_presentation.gamma.is_finite() || params.density_presentation.gamma <= 0.0 || !params.density_presentation.exposure.is_finite() {return Err("invalid density exposure or gamma".into());}
+    Ok(())
+}
+fn run_density(cli:&Cli,mut session:fractal::density::DensitySession,output:&std::path::Path) -> Result<(),Box<dyn std::error::Error>> {
+    if cli.export_iterations.is_some() {return Err("density has no iteration EXR; use --output-map for raw histograms".into());}
+    let duration = match cli.density_seconds {
+        Some(v) if v.is_finite() && v > 0.0 => Some(std::time::Duration::try_from_secs_f64(v)?),
+        Some(_) => return Err("density duration must be finite and positive".into()), None=>None,
+    };
+    let budget=cli.density_samples.unwrap_or_else(|| if duration.is_some() {u64::MAX-session.output.counters.proposals} else {session.initial_budget()});
+    session.accumulate(budget,duration,&Arc::new(AtomicBool::new(false)))?;
+    if let Some(path)=&cli.save_density {io::fdensity::save(path,&session)?;}
+    if let Some(path)=&cli.output_map {
+        io::fmap::save_fmap(&io::fmap::FractalMap {params:session.params.clone(),density:Some(session.output.clone()),iterations:Vec::new(),zs:Vec::new(),distances:None},path)?;
+    }
+    let rgb=session.output.colorize(&session.params)?;
+    let mut image_params=session.params.clone();
+    image_params.density.budget=session.output.counters.proposals;
+    image_params.density.regime=if session.metropolis {fractal::density_params::DensityRegime::Metropolis} else {fractal::density_params::DensityRegime::Uniform};
+    let [cx,cy,sx,sy]=hp_strings(&image_params);
+    save_png_rgb_with_metadata(&image_params,&rgb,output,&cx,&cy,&sx,&sy)?;
+    println!("Density: {} warmup, {} measured proposals, {} useful",session.output.counters.warmup,session.output.counters.proposals,session.output.counters.useful);
+    Ok(())
+}
+
 fn main() {
     let cli = Cli::parse();
 
@@ -1223,6 +1283,27 @@ fn main() {
         eprintln!("--output is required (except with --wisdom-bench)");
         std::process::exit(2);
     };
+
+    if let Some(path) = &cli.from_density {
+        let result = (|| -> Result<(),Box<dyn std::error::Error>> {
+            use clap::CommandFactory;
+            let matches=Cli::command().get_matches();
+            for argument in Cli::command().get_arguments() {
+                let id=argument.get_id();
+                if matches.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine)
+                    && !["from_density","save_density","output","output_map","density_samples","density_seconds","density_presentation","density_exposure","density_gamma","palette","color_repeat"].contains(&id.as_str()) {
+                    return Err(format!("--from-density restores calculation settings; {id} cannot override them").into());
+                }
+            }
+            let mut session=io::fdensity::load(path)?;
+            apply_density_presentation(&cli,&mut session.params)?;
+            if let Some(p)=cli.palette {session.params.color.color_mode=p;}
+            if let Some(r)=cli.color_repeat {session.params.color.color_repeat=r.max(1);}
+            run_density(&cli,session,&output_path)
+        })();
+        if let Err(e)=result { eprintln!("Density: {e}"); std::process::exit(1); }
+        return;
+    }
 
     // Recolorisation depuis une map .fmap (G12 jalon 1) : aucun rendu, aucun
     // --type requis — tout vient de la map, sauf les overrides couleur.
@@ -1244,6 +1325,14 @@ fn main() {
             std::process::exit(e.code);
         }
     };
+
+    if fractal::density::is_density(params.fractal_type) {
+        let result = fractal::density::DensitySession::new(&params,render::density_needs_mpc(&params))
+            .map_err(|e| -> Box<dyn std::error::Error> {e.into()})
+            .and_then(|session| run_density(&cli,session,&output_path));
+        if let Err(e)=result {eprintln!("Density: {e}");std::process::exit(1);}
+        return;
+    }
 
     // Le temps de rendu rapporté inclut la sonde d'itérations automatique.
     let start_time = std::time::Instant::now();
@@ -1434,6 +1523,7 @@ fn main() {
             params_to_save.span_x_hp = Some(span_x_hp.clone());
             params_to_save.span_y_hp = Some(span_y_hp.clone());
             let map = io::fmap::FractalMap {
+                density: out.density.clone(),
                 params: params_to_save,
                 iterations: out.iterations.clone(),
                 zs: out.zs.clone(),

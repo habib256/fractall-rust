@@ -42,6 +42,7 @@ pub enum VideoJobMsg {
     /// Miniature de la keyframe `k` : canaux bruts sous-échantillonnés
     /// (l'UI colorise — recolorisation gratuite au changement de palette).
     Thumb {
+        density: Option<(crate::fractal::density::DensityOutput, crate::fractal::density_params::DensityPresentation)>,
         k: u32,
         w: u32,
         h: u32,
@@ -64,6 +65,8 @@ pub enum VideoJobMsg {
 /// Cible du zoom, extraite de la preview par l'appelant.
 #[derive(Clone, Debug)]
 pub struct TargetView {
+    pub density: crate::fractal::density_params::DensityParams,
+    pub density_presentation: crate::fractal::density_params::DensityPresentation,
     pub real: String,
     pub imag: String,
     /// Magnification manifest (= `video::zoom_from_span_x(span de la vue)`).
@@ -285,6 +288,7 @@ pub fn build_manifest(s: &StudioSettings, t: &TargetView) -> Manifest {
     m.fractal.julia_re = Some(t.seed.re);
     m.fractal.julia_im = Some(t.seed.im);
     m.fractal.multibrot_power = Some(t.multibrot_power);
+    m.fractal.density=t.density.clone();m.fractal.density_presentation=t.density_presentation.clone();
     m.fractal.iterations = s.iterations.max(1);
     m.fractal.iterations_growth = s.iterations_growth.max(0.0);
     m.color.palette = t.palette;
@@ -343,8 +347,10 @@ fn emit_thumb(
     tx: &mpsc::Sender<VideoJobMsg>,
 ) {
     if let Ok(map) = load_fmap(&keyframe_path(project, k)) {
-        let (w, h, iterations, zs) = thumb_channels(&map, THUMB_MAX_H);
+        let density=super::timeline::density_thumb(&map,THUMB_MAX_H);
+        let (w,h,iterations,zs)=if let Some((d,_))=&density {(d.width,d.height,Vec::new(),Vec::new())} else {thumb_channels(&map,THUMB_MAX_H)};
         let _ = tx.send(VideoJobMsg::Thumb {
+            density,
             k,
             w,
             h,
@@ -456,8 +462,9 @@ pub fn spawn_first_thumb(params: FractalParams, cancel: Arc<AtomicBool>) -> mpsc
             return; // annulé (clé périmée)
         };
         let (iterations, zs) = (out.iterations, out.zs);
-        if iterations.len() == (params.width * params.height) as usize {
+        if out.density.is_some() || iterations.len() == (params.width * params.height) as usize {
             let _ = tx.send(VideoJobMsg::Thumb {
+                density: out.density.map(|d| (d,params.density_presentation.clone())),
                 k: 0,
                 w: params.width,
                 h: params.height,
@@ -777,7 +784,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let s = StudioSettings { width: 32, height: 32, iterations: 50, ..StudioSettings::default() };
         let t = TargetView {
-            real: "-0.75".into(),
+            density:Default::default(),density_presentation:Default::default(),            real: "-0.75".into(),
             imag: "0.1".into(),
             zoom: "8".into(), // 3 keyframes
             type_id: 3,
@@ -877,7 +884,7 @@ mod tests {
 
     fn test_target() -> TargetView {
         TargetView {
-            real: "-0.75".into(),
+            density:Default::default(),density_presentation:Default::default(),            real: "-0.75".into(),
             imag: "0.01".into(),
             zoom: "8".into(),
             type_id: 3,

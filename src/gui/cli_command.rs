@@ -152,6 +152,10 @@ pub fn build_cli_command(params: &FractalParams, extras: CliExtras) -> CliComman
     let mut unexpressed: Vec<String> = Vec::new();
 
     a.opt("type", &t.id().to_string());
+    if crate::fractal::density::is_density(t) {
+        a.opt("density-settings", &serde_json::to_string(&params.density).expect("density settings"));
+        a.opt("density-presentation", &serde_json::to_string(&params.density_presentation).expect("density presentation"));
+    }
 
     // Formule hybride / opcodes (prioritaires sur le type pour la formule).
     if let Some(phases) = &params.formula.hybrid_phases {
@@ -365,7 +369,7 @@ pub fn build_cli_command(params: &FractalParams, extras: CliExtras) -> CliComman
     }
 
     // Anti-aliasing (état GUI).
-    if extras.aa_samples > 1 {
+    if extras.aa_samples > 1 && !crate::fractal::density::is_density(t) {
         a.opt("aa-samples", &extras.aa_samples.to_string());
         if extras.aa_jitter_scale != CLI_DEFAULT_JITTER_SCALE {
             a.opt("jitter-scale", &fmt_f64(extras.aa_jitter_scale));

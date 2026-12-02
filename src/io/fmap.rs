@@ -26,7 +26,11 @@
 //!   bytes flux zlib
 //! ```
 //!
-//! `iterations` et `zs` sont obligatoires ; `distances` est optionnel (rempli
+//! Version 2 is reserved for density maps: a u64 JSON length follows the
+//! version, then `(FractalParams, DensityOutput)` as JSON. It stores raw integer
+//! histograms, but no resumable RNG/chain state (use `.fdensity` for that).
+//!
+//! En version 1, `iterations` et `zs` sont obligatoires ; `distances` est optionnel (rempli
 //! seulement quand le rendu a produit une estimation de distance). L'AA
 //! multi-sample est hors périmètre : sa sortie est une moyenne RGB, pas des
 //! canaux itération.
@@ -52,6 +56,7 @@ const CHANNEL_DISTANCES: u8 = 2;
 
 /// Map persistée : paramètres complets + buffers bruts du dispatcher.
 pub struct FractalMap {
+    pub density: Option<crate::fractal::density::DensityOutput>,
     /// Paramètres de la vue. Les coordonnées HP doivent être renseignées par
     /// l'appelant (comme pour le PNG : `center_x_hp` etc. remplies au save).
     pub params: FractalParams,
@@ -144,6 +149,15 @@ fn write_channel(w: &mut impl Write, id: u8, raw: &[u8]) -> std::io::Result<()> 
 /// `params.width × params.height` ; une incohérence retourne `Err` plutôt que
 /// de faire paniquer un appelant de bibliothèque.
 pub fn save_fmap(map: &FractalMap, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(density) = &map.density {
+        density.validate()?;
+        if (density.width,density.height)!=(map.params.width,map.params.height) {return Err("fmap: density dimensions mismatch".into());}
+        let payload = serde_json::to_vec(&(&map.params,density))?;
+        return write_atomic(path, |f| {
+            f.write_all(MAGIC)?; f.write_all(&2u32.to_le_bytes())?;
+            f.write_all(&(payload.len() as u64).to_le_bytes())?; f.write_all(&payload)?; Ok(())
+        });
+    }
     if map.params.width == 0 || map.params.height == 0 {
         return Err("fmap: zero dimensions".into());
     }
@@ -208,6 +222,15 @@ pub fn load_fmap(path: &Path) -> Result<FractalMap, Box<dyn std::error::Error>> 
     let mut b4 = [0u8; 4];
     r.read_exact(&mut b4)?;
     let version = u32::from_le_bytes(b4);
+    if version == 2 {
+        let mut size=[0;8]; r.read_exact(&mut size)?; let size=u64::from_le_bytes(size);
+        if size > 2*1024*1024*1024 || size+16 != file_len { return Err("fmap: invalid density payload size".into()); }
+        let bytes=read_exact_vec(&mut r,size as usize)?;
+        let (params,density): (FractalParams,crate::fractal::density::DensityOutput)=serde_json::from_slice(&bytes)?;
+        density.validate()?;
+        if density.width != params.width || density.height != params.height {return Err("fmap: density dimensions mismatch".into());}
+        return Ok(FractalMap {density:Some(density),params,iterations:Vec::new(),zs:Vec::new(),distances:None});
+    }
     if version != VERSION {
         return Err(format!(
             "{}: unsupported fmap version {} (expected {})",
@@ -298,7 +321,7 @@ pub fn load_fmap(path: &Path) -> Result<FractalMap, Box<dyn std::error::Error>> 
 
     let iterations = iterations.ok_or("fmap: missing iterations channel")?;
     let zs = zs.ok_or("fmap: missing zs channel")?;
-    Ok(FractalMap { params, iterations, zs, distances })
+    Ok(FractalMap { density: None, params, iterations, zs, distances })
 }
 
 #[cfg(test)]
@@ -332,6 +355,7 @@ mod tests {
         distances[1] = f64::NAN;
 
         let map = FractalMap {
+            density: None,
             params: params.clone(),
             iterations: iterations.clone(),
             zs: zs.clone(),
@@ -368,7 +392,7 @@ mod tests {
 
         let path = tmp_path("recolor");
         save_fmap(
-            &FractalMap { params: params.clone(), iterations, zs, distances: None },
+            &FractalMap { density: None, params: params.clone(), iterations, zs, distances: None },
             &path,
         )
         .expect("save");
@@ -443,6 +467,7 @@ mod tests {
         assert!(load_fmap(&path).is_err(), "taille brute mensongère refusée");
 
         let bad_map = FractalMap {
+            density: None,
             params,
             iterations: vec![],
             zs: vec![Complex64::new(0.0, 0.0)],

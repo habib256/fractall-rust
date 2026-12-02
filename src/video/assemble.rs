@@ -252,6 +252,7 @@ pub fn colorize_keyframe(map: &FractalMap, manifest: &Manifest, palette_offset: 
     p.color.color_space = manifest.color.color_space;
     p.color.out_coloring_mode = video_outcoloring(&manifest.color.outcoloring)?;
     p.color.color_offset = palette_offset;
+    if let Some(density) = &map.density {p.density_presentation=manifest.fractal.density_presentation.clone();return density.colorize(&p);}
     // Le canal `distances` de la map (rendu avec `[fractal] distance_estimation`)
     // alimente les modes Distance*/DistanceAO/Distance3D. Vérification G5 :
     // un mode Distance sur des maps SANS canal (manifest sans
@@ -707,6 +708,7 @@ mod tests {
         params.iteration_max = 100;
         params.color.color_space = ColorSpace::Rgb;
         let map = FractalMap {
+            density: None,
             params: params.clone(),
             iterations: vec![1, 15, 80],
             zs: vec![num_complex::Complex64::new(2.0, 1.0); 3],

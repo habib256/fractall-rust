@@ -55,6 +55,10 @@ use rayon::prelude::*;
 use rug::{Complex, Float};
 
 use super::FractalParams;
+use super::density_params::{DepositFilter, DensityRegime};
+mod session;
+pub mod diagnostics;
+pub use session::*;
 
 /// Domaine canonique des `c` : la vue par défaut des types de densité.
 pub(crate) const SAMPLE_CENTER_X: f64 = -0.5;
@@ -97,6 +101,7 @@ impl Rng {
 
 /// Générateur des chaînes de Markov. Le LCG historique a des bits de poids
 /// faible trop corrélés pour les millions de tirages d'une chaîne.
+#[derive(Clone, serde::Serialize, serde::Deserialize, Debug)]
 struct ChainRng {
     state: u64,
 }
@@ -132,8 +137,6 @@ impl ChainRng {
 pub(crate) struct OrbitSpec {
     pub iter_max: u32,
     pub bailout_sq: f64,
-    /// Buddhabrot seulement : abandon anticipé des orbites encore proches de 0.
-    pub early_exit_at: Option<u32>,
     /// Anti-Buddhabrot : un débordement numérique compte comme une évasion.
     pub nan_counts_as_escape: bool,
     /// `true` = on garde les orbites qui s'échappent (Buddhabrot, Nebulabrot),
@@ -157,7 +160,7 @@ type Trajectory = Vec<(f64, f64)>;
 
 /// Destination des projections pendant la phase de mesure — `None` pendant
 /// l'amorçage, qui ne dépose rien.
-type DensitySink<'a> = Option<(&'a Density, fn(u32) -> u32)>;
+type DensitySink<'a> = Option<(&'a Density, fn(u32) -> u32, usize)>;
 
 /// Fenêtre de l'étape d'amorçage, dans le même système.
 #[derive(Clone, Copy)]
@@ -166,6 +169,7 @@ struct Window {
     max_x: f64,
     min_y: f64,
     max_y: f64,
+    filter: DepositFilter,
 }
 
 /// Ce qu'une orbite vaut pour une fenêtre.
@@ -219,8 +223,17 @@ impl Window {
             if !point.0.is_finite() || !point.1.is_finite() {
                 continue;
             }
-            if self.contains(point) {
-                score.soft += 1.0;
+            let mass = if self.filter == DepositFilter::Bilinear {
+                let (x,y) = (point.0 - 0.5, point.1 - 0.5);
+                let (ix,iy) = (x.floor(), y.floor());
+                let (fx,fy) = (x-ix,y-iy);
+                [(ix,iy,(1.0-fx)*(1.0-fy)), (ix+1.0,iy,fx*(1.0-fy)),
+                 (ix,iy+1.0,(1.0-fx)*fy), (ix+1.0,iy+1.0,fx*fy)]
+                    .iter().filter(|(x,y,_)| *x >= self.min_x && *x < self.max_x && *y >= self.min_y && *y < self.max_y)
+                    .map(|(_,_,w)| w).sum()
+            } else if self.contains(point) && point.0 < self.max_x && point.1 < self.max_y { 1.0 } else { 0.0 };
+            if mass > 0.0 {
+                score.soft += mass;
                 score.hits += 1;
             } else {
                 let spread = 1.0 + self.distance(point);
@@ -237,6 +250,7 @@ trait Sampler: Sync {
 
     /// Tirage uniforme du régime historique (deux appels au LCG).
     fn uniform_legacy(&self, rng: &mut Rng) -> Self::Point;
+    fn in_domain(&self, point: &Self::Point) -> bool;
 
     /// Tirage uniforme sur le domaine canonique pour les chaînes.
     fn uniform_chain(&self, rng: &mut ChainRng) -> Self::Point;
@@ -264,6 +278,9 @@ struct F64Sampler {
     scale_y: f64,
     /// Abandon des orbites EXACTEMENT périodiques (cf. [`F64Sampler::trace`]).
     cycle_cut: bool,
+    cancel: Arc<AtomicBool>,
+    minimum_escape: u32,
+    transient: u32,
 }
 
 impl F64Sampler {
@@ -278,6 +295,9 @@ impl F64Sampler {
             scale_x: f64::from(params.width) / span_x,
             scale_y: f64::from(params.height) / span_y,
             cycle_cut: crate::fractal::cycle::shortcut_enabled(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            minimum_escape: if params.fractal_type==crate::fractal::FractalType::Buddhabrot {params.density.minimum_escape} else {0},
+            transient: params.density.transient,
         }
     }
 
@@ -292,6 +312,7 @@ impl F64Sampler {
 
 impl Sampler for F64Sampler {
     type Point = Complex64;
+    fn in_domain(&self, p: &Complex64) -> bool { (-2.5..=1.5).contains(&p.re) && (-1.5..=1.5).contains(&p.im) }
 
     fn uniform_legacy(&self, rng: &mut Rng) -> Complex64 {
         let x = SAMPLE_CENTER_X + (rng.next_f64() - 0.5) * SAMPLE_SPAN_X;
@@ -330,13 +351,11 @@ impl Sampler for F64Sampler {
         let mut checkpoint_next = 8u32;
 
         for iter in 0..spec.iter_max {
+            if iter % 64 == 0 && self.cancel.load(Ordering::Relaxed) { out.clear(); return Trace::default(); }
             z = z * z + c;
 
             if !z.re.is_finite() || !z.im.is_finite() {
                 escaped = spec.nan_counts_as_escape;
-                break;
-            }
-            if spec.early_exit_at == Some(iter) && z.norm_sqr() < 0.25 {
                 break;
             }
 
@@ -344,7 +363,7 @@ impl Sampler for F64Sampler {
 
             if z.norm_sqr() > spec.bailout_sq {
                 escaped = true;
-                escape_iter = iter;
+                escape_iter = iter + 1;
                 break;
             }
 
@@ -360,8 +379,9 @@ impl Sampler for F64Sampler {
             }
         }
 
+        if !spec.keep_escaped { out.drain(..(self.transient as usize).min(out.len())); }
         Trace {
-            kept: escaped == spec.keep_escaped && !out.is_empty(),
+            kept: escaped == spec.keep_escaped && (!escaped || escape_iter >= self.minimum_escape) && !out.is_empty(),
             escape_iter,
         }
     }
@@ -380,6 +400,9 @@ struct MpcSampler {
     height: f64,
     bailout_sq: Float,
     prec: u32,
+    cancel: Arc<AtomicBool>,
+    minimum_escape: u32,
+    transient: u32,
 }
 
 impl MpcSampler {
@@ -401,6 +424,9 @@ impl MpcSampler {
             height: f64::from(params.height),
             bailout_sq: Float::with_val(prec, spec.bailout_sq),
             prec,
+            cancel: Arc::new(AtomicBool::new(false)),
+            minimum_escape: if params.fractal_type==crate::fractal::FractalType::Buddhabrot {params.density.minimum_escape} else {0},
+            transient: params.density.transient,
         }
     }
 
@@ -431,6 +457,7 @@ impl MpcSampler {
 
 impl Sampler for MpcSampler {
     type Point = Complex;
+    fn in_domain(&self, p: &Complex) -> bool { p.real() >= &-2.5 && p.real() <= &1.5 && p.imag() >= &-1.5 && p.imag() <= &1.5 }
 
     fn uniform_legacy(&self, rng: &mut Rng) -> Complex {
         let mut x = Float::with_val(self.prec, SAMPLE_SPAN_X);
@@ -470,6 +497,7 @@ impl Sampler for MpcSampler {
         let mut escape_iter = 0u32;
 
         for iter in 0..spec.iter_max {
+            if iter % 64 == 0 && self.cancel.load(Ordering::Relaxed) { out.clear(); return Trace::default(); }
             let mut next = z.clone();
             next *= &z;
             next += c;
@@ -481,21 +509,19 @@ impl Sampler for MpcSampler {
             }
 
             let mag2 = self.norm_sqr(&z);
-            if spec.early_exit_at == Some(iter) && mag2 < 0.25 {
-                break;
-            }
 
             out.push(self.project(&z));
 
             if mag2 > self.bailout_sq {
                 escaped = true;
-                escape_iter = iter;
+                escape_iter = iter + 1;
                 break;
             }
         }
 
+        if !spec.keep_escaped { out.drain(..(self.transient as usize).min(out.len())); }
         Trace {
-            kept: escaped == spec.keep_escaped && !out.is_empty(),
+            kept: escaped == spec.keep_escaped && (!escaped || escape_iter >= self.minimum_escape) && !out.is_empty(),
             escape_iter,
         }
     }
@@ -523,6 +549,10 @@ struct Density {
     channels: Vec<Vec<AtomicU64>>,
     width: usize,
     height: usize,
+    filter: DepositFilter,
+    overflow: AtomicBool,
+    thresholds: [u32; 3],
+    groups: Vec<Vec<AtomicU64>>,
 }
 
 impl Density {
@@ -533,16 +563,34 @@ impl Density {
                 .collect(),
             width,
             height,
+            filter: DepositFilter::Point,
+            overflow: AtomicBool::new(false),
+            thresholds: [50, 500, 5000],
+            groups: (0..4).map(|_| (0..192).map(|_|AtomicU64::new(0)).collect()).collect(),
         }
     }
 
     /// Dépose `weight` sur chaque point de la trajectoire tombant dans la
     /// fenêtre, pour chaque canal sélectionné par `mask`.
-    fn splat(&self, trajectory: &Trajectory, weight: u64, mask: u32) {
+    fn splat(&self, trajectory: &Trajectory, weight: u64, mask: u32, group: usize) {
         if weight == 0 || mask == 0 {
             return;
         }
         for point in trajectory {
+            if self.filter == DepositFilter::Bilinear {
+                let (x,y) = (point.0 - 0.5, point.1 - 0.5);
+                if !x.is_finite() || !y.is_finite() { continue; }
+                let (ix,iy) = (x.floor(), y.floor());
+                let (fx,fy) = (x-ix,y-iy);
+                let fractions = [(1.0-fx)*(1.0-fy), fx*(1.0-fy), (1.0-fx)*fy, fx*fy];
+                let mut left = weight;
+                for (i, fraction) in fractions.into_iter().enumerate() {
+                    let mass = if i == 3 { left } else { ((weight as f64 * fraction).floor() as u64).min(left) };
+                    left -= mass;
+                    self.add(ix + (i%2) as f64, iy + (i/2) as f64, mass, mask, group);
+                }
+                continue;
+            }
             // `floor`, pas une troncature : un point à gauche ou au-dessus de
             // la fenêtre (coordonnée dans `]-1, 0[`) doit être REJETÉ, pas
             // replié sur la première colonne ou la première ligne. Le path MPC
@@ -560,15 +608,33 @@ impl Density {
             if !(px >= 0.0 && px < self.width as f64 && py >= 0.0 && py < self.height as f64) {
                 continue;
             }
+            self.add_group(px,py,weight,group);
             let idx = py as usize * self.width + px as usize;
             for (channel, plane) in self.channels.iter().enumerate() {
                 if mask & (1 << channel) != 0 {
-                    plane[idx].fetch_add(weight, Ordering::Relaxed);
+                    if plane[idx].try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(weight)).is_err() {
+                        self.overflow.store(true, Ordering::Relaxed);
+                    }
                 }
             }
         }
     }
 
+    fn add(&self, x: f64, y: f64, mass: u64, mask: u32, group: usize) {
+        if !(x >= 0.0 && y >= 0.0 && x < self.width as f64 && y < self.height as f64) { return; }
+        self.add_group(x,y,mass,group);
+        let index = y as usize * self.width + x as usize;
+        for (c, plane) in self.channels.iter().enumerate() {
+            if mask & (1 << c) != 0 && plane[index].try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(mass)).is_err() {
+                self.overflow.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn add_group(&self,x:f64,y:f64,mass:u64,group:usize) {
+        let index=(y as usize*12/self.height).min(11)*16+(x as usize*16/self.width).min(15);
+        if self.groups[group][index].try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(mass)).is_err() {self.overflow.store(true,Ordering::Relaxed);}
+    }
     /// Masse par pixel, en unités « points d'orbite » : le régime uniforme y
     /// retrouve exactement ses comptes entiers.
     fn into_mass(self) -> Vec<Vec<f64>> {
@@ -591,6 +657,7 @@ fn target_window(width: usize, height: usize) -> Window {
         max_x: width as f64,
         min_y: 0.0,
         max_y: height as f64,
+        filter: DepositFilter::Point,
     }
 }
 
@@ -654,6 +721,7 @@ impl AnnealGeometry {
             max_x: center_x + half_x,
             min_y: center_y - half_y,
             max_y: center_y + half_y,
+            filter: DepositFilter::Point,
         }
     }
 
@@ -789,7 +857,8 @@ pub(crate) fn accumulate_with_mode(
     let density = Density::new(channels, width, height);
 
     let completed = if use_mpc {
-        let sampler = MpcSampler::new(params, spec);
+        let mut sampler = MpcSampler::new(params, spec);
+        sampler.cancel = cancel.clone();
         let geometry = AnnealGeometry::new(params, Some(&sampler));
         drive(
             &sampler,
@@ -803,7 +872,8 @@ pub(crate) fn accumulate_with_mode(
             mode,
         )
     } else {
-        let sampler = F64Sampler::new(params);
+        let mut sampler = F64Sampler::new(params);
+        sampler.cancel = cancel.clone();
         let geometry = AnnealGeometry::new(params, None);
         drive(
             &sampler,
@@ -818,7 +888,7 @@ pub(crate) fn accumulate_with_mode(
         )
     };
 
-    completed.then(|| density.into_mass())
+    (completed && !cancel.load(Ordering::Relaxed) && !density.overflow.load(Ordering::Relaxed)).then(|| density.into_mass())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -880,7 +950,7 @@ fn run_uniform<S: Sampler>(
             let mut trajectory = buf.borrow_mut();
             let trace = sampler.trace(&c, spec, &mut trajectory);
             if trace.kept {
-                density.splat(&trajectory, WEIGHT_SCALE, channel_mask(trace.escape_iter));
+                density.splat(&trajectory, WEIGHT_SCALE, channel_mask(trace.escape_iter), 0);
             }
         });
     });
@@ -1027,7 +1097,7 @@ fn run_metropolis<S: Sampler>(
                     rng,
                     state,
                     &mut trajectory,
-                    Some((density, channel_mask)),
+                    Some((density, channel_mask, 0)),
                     cancel,
                 );
             });
@@ -1082,7 +1152,7 @@ fn step_chain<S: Sampler>(
     proposal: &mut Trajectory,
     sink: DensitySink<'_>,
     cancel: &Arc<AtomicBool>,
-) {
+) -> (u64, u64, u64) {
     /// Fraction des propositions tirées à neuf sur tout le domaine : évite
     /// qu'une chaîne reste piégée dans un bassin isolé.
     const RESTART_RATE: f64 = 0.1;
@@ -1096,11 +1166,12 @@ fn step_chain<S: Sampler>(
     const SHRINK: f64 = 0.93;
     const SCALE_BOUNDS: (f64, f64) = (1.0e-12, 8.0);
 
+    let mut stats = (0,0,0);
     for step in 0..steps {
         // Une chaîne profonde peut occuper plusieurs secondes en MPC : elle
         // doit rester interruptible sans attendre sa fin.
         if step % 64 == 0 && cancel.load(Ordering::Relaxed) {
-            return;
+            return stats;
         }
         let scale = current.as_ref().map_or(1.0, |state| state.radius_scale);
         let restart = current.is_none() || rng.next_f64() < RESTART_RATE;
@@ -1109,7 +1180,7 @@ fn step_chain<S: Sampler>(
             _ => sampler.uniform_chain(rng),
         };
 
-        let trace = sampler.trace(&candidate, spec, proposal);
+        let trace = if sampler.in_domain(&candidate) {sampler.trace(&candidate, spec, proposal)} else {proposal.clear();Trace::default()};
         let contribution = if trace.kept {
             window.score(proposal)
         } else {
@@ -1129,7 +1200,9 @@ fn step_chain<S: Sampler>(
             }
         };
 
+        stats.0 += 1;
         if accept {
+            stats.1 += 1;
             if let Some(state) = current.as_mut() {
                 std::mem::swap(&mut state.trajectory, proposal);
                 state.point = candidate;
@@ -1160,8 +1233,9 @@ fn step_chain<S: Sampler>(
             }
         }
 
-        if let (Some((density, mask)), Some(state)) = (sink, current.as_ref()) {
+        if let (Some((density, mask, group)), Some(state)) = (sink, current.as_ref()) {
             if state.contribution.hits > 0 {
+                stats.2 += 1;
                 // Poids 1/f : chaque pas dépose au plus une unité de masse au
                 // total, ce qui corrige le biais d'échantillonnage de la
                 // chaîne. Un état qui touche la fenêtre a `soft ≥ 1`, donc un
@@ -1169,12 +1243,14 @@ fn step_chain<S: Sampler>(
                 let weight = (WEIGHT_SCALE as f64 / state.contribution.soft).round() as u64;
                 density.splat(
                     &state.trajectory,
-                    weight.min(WEIGHT_SCALE),
-                    mask(state.escape_iter),
+                    weight,
+                    if density.channels.len() == 3 { density.thresholds.iter().enumerate().fold(0, |m,(i,t)| m | if state.escape_iter <= *t { 1 << i } else { 0 }) } else { mask(state.escape_iter) },
+                    group,
                 );
             }
         }
     }
+    stats
 }
 
 thread_local! {
@@ -1188,6 +1264,36 @@ mod cycle_cut_tests {
     use crate::fractal::definitions::default_params_for_type;
     use crate::fractal::FractalType;
 
+    #[test]
+    fn proximity_to_zero_does_not_prove_an_orbit_is_bounded() {
+        let params = default_params_for_type(FractalType::Buddhabrot, 64, 48);
+        let c = Complex64::new(-0.023293804616416836, -0.7626456622642637);
+        let mut z = Complex64::default();
+        for _ in 0..51 { z = z * z + c; }
+        assert!(z.norm_sqr() < 0.25, "historical shortcut rejected this orbit");
+        let spec = OrbitSpec { iter_max: 200, bailout_sq: 16.0,
+            nan_counts_as_escape: false, keep_escaped: true };
+        let mut path = Vec::new();
+        let trace = F64Sampler::new(&params).trace(&c, &spec, &mut path);
+        assert!(trace.kept);
+        assert_eq!(trace.escape_iter, 95);
+        let sampler = MpcSampler::new(&params, &spec);
+        let trace = sampler.trace(&Complex::with_val(sampler.prec, (c.re, c.im)), &spec, &mut path);
+        assert!(trace.kept);
+        assert_eq!(trace.escape_iter, 95);
+    }
+
+    #[test]
+    fn escape_depth_is_an_iteration_count() {
+        let params = default_params_for_type(FractalType::Nebulabrot, 8, 8);
+        let spec = OrbitSpec { iter_max: 2, bailout_sq: 4.0,
+            nan_counts_as_escape: false, keep_escaped: true };
+        let mut path = Vec::new();
+        assert_eq!(F64Sampler::new(&params).trace(&Complex64::new(3.0, 0.0), &spec, &mut path).escape_iter, 1);
+        let sampler = MpcSampler::new(&params, &spec);
+        assert_eq!(sampler.trace(&Complex::with_val(sampler.prec, (3, 0)), &spec, &mut path).escape_iter, 1);
+    }
+
     /// Abandonner une orbite exactement périodique ne change l'issue d'AUCUN
     /// tirage : même verdict `kept`, même itération d'évasion, et — pour les
     /// orbites retenues, les seules dont la trajectoire est lue — mêmes
@@ -1200,18 +1306,17 @@ mod cycle_cut_tests {
         on.cycle_cut = true;
         let mut off = F64Sampler::new(&params);
         off.cycle_cut = false;
-        let spec = |iter_max: u32, early_exit_at: Option<u32>, keep_escaped: bool| OrbitSpec {
+        let spec = |iter_max: u32, keep_escaped: bool| OrbitSpec {
             iter_max,
             bailout_sq: 16.0,
-            early_exit_at,
             nan_counts_as_escape: !keep_escaped,
             keep_escaped,
         };
         let specs = [
-            spec(5000, None, true),
-            spec(2000, Some(50), true),
-            spec(7, None, true),
-            spec(3000, None, false),
+            spec(5000, true),
+            spec(2000, true),
+            spec(7, true),
+            spec(3000, false),
         ];
         let mut rng = ChainRng::new(0x5EED_CAFE);
         let mut points: Vec<Complex64> = (0..3000).map(|_| on.uniform_chain(&mut rng)).collect();
