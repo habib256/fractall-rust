@@ -13,6 +13,7 @@ use crate::fractal::xaos::XaosSourceFrame;
 
 /// Message envoyé du thread de rendu vers le GUI.
 pub enum RenderMessage {
+    Density { session: Arc<crate::fractal::density::DensitySession>, done: bool, error: Option<String> },
     /// Une passe de rendu est terminée.
     PassComplete {
         pass_index: u8,

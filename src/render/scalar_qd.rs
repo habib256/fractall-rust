@@ -652,7 +652,7 @@ mod tests {
             worst_s = worst_s.max(e / bound);
             // sinh/cosh jusqu'à |y| = 60 (et petits arguments).
             for y in [hi * 0.8, hi * 1e-5, hi * 1e-12] {
-                let y = qd_of(y, i as u32 + 7);
+                let y = qd_of(y, (i as u32).wrapping_add(7));
                 let gy = to_gmp(y);
                 let (sh, ch) = t.sinh_cosh(y).unwrap();
                 let gch = Float::with_val(P, gy.cosh_ref());

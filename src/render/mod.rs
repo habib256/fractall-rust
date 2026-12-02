@@ -20,3 +20,5 @@ pub use request::{CpuRenderPlan, GpuRenderPlan, ProgressiveReuse, RenderPlan, Re
 #[allow(unused_imports)]
 pub use escape_time::render_escape_time;
 pub use escape_time::render_request;
+
+pub use escape_time::special_view_needs_mpc as density_needs_mpc;

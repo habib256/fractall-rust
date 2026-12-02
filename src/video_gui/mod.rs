@@ -55,6 +55,7 @@ const STUDIO_TYPES: &[(u8, FractalType, &str)] = &[
     (8, FractalType::Buffalo, "Buffalo"),
     (18, FractalType::PerpendicularBurningShip, "Perp. Burning Ship"),
     (23, FractalType::Multibrot, "Multibrot"),
+    (16,FractalType::Buddhabrot,"Buddhabrot"),(24,FractalType::Nebulabrot,"Nebulabrot"),(33,FractalType::AntiBuddhabrot,"Anti-Buddhabrot"),
 ];
 
 /// Modes de colorisation sûrs pour la vidéo (colorisables depuis
@@ -125,6 +126,8 @@ struct PreviewPass {
 }
 
 pub struct VideoStudioApp {
+    density: crate::fractal::density_params::DensityParams,
+    density_presentation: crate::fractal::density_params::DensityPresentation,
     // --- Vue preview (cible du zoom) ---
     view: HpView,
     type_idx: usize,
@@ -216,7 +219,7 @@ impl VideoStudioApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         let p = default_params_for_type(FractalType::Mandelbrot, 800, 600);
         Self {
-            view: HpView::new(p.center_x, p.center_y, p.span_x),
+            density:Default::default(),density_presentation:Default::default(),            view: HpView::new(p.center_x, p.center_y, p.span_x),
             type_idx: 0,
             outcoloring_idx: 0,
             palette: p.color.color_mode,
@@ -289,6 +292,7 @@ impl VideoStudioApp {
         let mut p = default_params_for_type(ftype, w, h);
         p.seed = self.seed;
         p.formula.multibrot_power = self.multibrot_power;
+        p.density=self.density.clone();p.density_presentation=self.density_presentation.clone();
         p.color.color_space = self.color_space;
         let prec = nav::view_precision(&self.view.sx);
         let cx = Float::parse(&self.view.cx).ok().map(|v| Float::with_val(prec, v))?;
@@ -352,8 +356,23 @@ impl VideoStudioApp {
 
         let cache0 = self.orbit_cache.clone();
         std::thread::spawn(move || {
+            if crate::fractal::density::is_density(params.fractal_type) {
+                let Ok(mut session)=crate::fractal::density::DensitySession::new(&params,crate::render::density_needs_mpc(&params)) else {return;};
+                let target=session.initial_budget();let mut published=Instant::now();
+                while session.output.counters.proposals<target {
+                    if !matches!(session.advance(target-session.output.counters.proposals,&cancel),Ok(true)) {return;}
+                    if published.elapsed().as_millis()>=200 {
+                        let Ok(rgb)=session.output.colorize(&params) else {return;};
+                        if tx.send(PreviewPass {rgb,w:params.width,h:params.height,is_final:false,cache:None,version}).is_err() {return;}
+                        published=Instant::now();
+                    }
+                }
+                if let Ok(rgb)=session.output.colorize(&params) {let _=tx.send(PreviewPass {rgb,w:params.width,h:params.height,is_final:true,cache:None,version});}
+                return;
+            }
             let mut cache = cache0;
             for (div, is_final) in [(4u32, false), (1u32, true)] {
+                if div>1 && crate::fractal::density::is_density(params.fractal_type) {continue;}
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
@@ -367,9 +386,7 @@ impl VideoStudioApp {
                 cache = oc;
                 // Canaux annexes transmis : sans eux la preview des modes
                 // Distance*/OrbitTraps retombait silencieusement sur Smooth (G5).
-                let rgb = crate::io::png::colorize_to_rgb_with_extras(
-                    &p, &out.iterations, &out.zs, &out.distances, &out.orbits,
-                );
+                let Ok(rgb) = crate::io::png::colorize_output(&p,&out) else {return;};
                 let pass = PreviewPass { rgb, w: p.width, h: p.height, is_final, cache: cache.clone(), version };
                 if tx.send(pass).is_err() {
                     return;
@@ -412,6 +429,7 @@ impl VideoStudioApp {
         self.outcoloring_idx = studio_outcoloring_index(params.color.out_coloring_mode).unwrap_or(0);
         self.seed = params.seed;
         self.multibrot_power = params.formula.multibrot_power;
+        self.density=params.density.clone();self.density_presentation=params.density_presentation.clone();
         self.preview_iters = params.iteration_max;
         self.settings.iterations = params.iteration_max;
         self.orbit_cache = None;
@@ -423,6 +441,7 @@ impl VideoStudioApp {
         let zoom = zoom_from_span_x(&self.view.sx)?;
         let (type_id, _) = self.current_type();
         Ok(TargetView {
+            density:self.density.clone(),density_presentation:self.density_presentation.clone(),
             real: self.view.cx.clone(),
             imag: self.view.cy.clone(),
             zoom,
@@ -507,7 +526,7 @@ impl VideoStudioApp {
                     }
                 }
                 Ok(VideoJobMsg::Thumb {
-                    k,
+                    density,                    k,
                     w,
                     h,
                     fractal_type,
@@ -520,7 +539,7 @@ impl VideoStudioApp {
                     self.apply_thumb(
                         k as usize,
                         ThumbSlot::Channels {
-                            w,
+                            density,                            w,
                             h,
                             fractal_type,
                             color_space,
@@ -632,7 +651,7 @@ impl VideoStudioApp {
         loop {
             match rx.try_recv() {
                 Ok(VideoJobMsg::Thumb {
-                    k,
+                    density,                    k,
                     w,
                     h,
                     fractal_type,
@@ -645,7 +664,7 @@ impl VideoStudioApp {
                     self.apply_thumb(
                         k as usize,
                         ThumbSlot::Channels {
-                            w,
+                            density,                            w,
                             h,
                             fractal_type,
                             color_space,
@@ -673,7 +692,7 @@ impl VideoStudioApp {
         let Some((spawn_key, rx, cancel)) = self.first_thumb_rx.take() else { return };
         match rx.try_recv() {
             Ok(VideoJobMsg::Thumb {
-                k: 0,
+                    density,                k: 0,
                 w,
                 h,
                 fractal_type,
@@ -684,7 +703,7 @@ impl VideoStudioApp {
                 ..
             }) => {
                 let slot = ThumbSlot::Channels {
-                    w,
+                            density,                    w,
                     h,
                     fractal_type,
                     color_space,
@@ -946,7 +965,7 @@ impl VideoStudioApp {
             ThumbSlot::Empty => None,
             ThumbSlot::Rgb { rgb, w, h } => Some((rgb.clone(), *w, *h)),
             ThumbSlot::Channels {
-                w,
+                            density,                w,
                 h,
                 fractal_type,
                 color_space: _,
@@ -962,6 +981,7 @@ impl VideoStudioApp {
                 p.color.color_repeat = self.color_repeat.max(1);
                 p.color.out_coloring_mode = OutColoringMode::from_cli_name(self.current_outcoloring())
                     .unwrap_or(OutColoringMode::Smooth);
+                if let Some((output,presentation))=density {p.density_presentation=presentation.clone();return output.colorize(&p).ok().map(|rgb|(rgb,*w,*h));}
                 let mut rgb = colorize_buffers(&p, iterations, zs, &[], &[], *w, *h);
                 if self.settings.lighting {
                     crate::video::lighting::shade_rgb(
@@ -1257,6 +1277,7 @@ impl VideoStudioApp {
             ui.label("FPS");
             ui.add(egui::DragValue::new(&mut self.settings.fps).range(1..=120));
             ui.label("AA");
+            ui.add_enabled_ui(!crate::fractal::density::is_density(self.current_type().1), |ui| {
             egui::ComboBox::from_id_salt("ss")
                 .selected_text(match self.settings.supersample {
                     1 => "Off",
@@ -1268,6 +1289,7 @@ impl VideoStudioApp {
                     ui.selectable_value(&mut self.settings.supersample, 2, "2×");
                     ui.selectable_value(&mut self.settings.supersample, 3, "3×");
                 });
+            }).response.on_disabled_hover_text("Use density budget and deposit filtering instead.");
         });
         ui.add(
             egui::Slider::new(&mut self.settings.velocity, 0.05..=4.0)

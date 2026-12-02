@@ -4,11 +4,6 @@ use std::sync::Arc;
 use num_complex::Complex64;
 use rug::Float;
 
-use crate::fractal::buddhabrot::{
-    render_antibuddhabrot_cancellable, render_antibuddhabrot_mpc_cancellable,
-    render_buddhabrot_cancellable, render_buddhabrot_mpc_cancellable,
-    render_nebulabrot_cancellable, render_nebulabrot_mpc_cancellable,
-};
 use crate::fractal::gmp::{complex_from_xy, complex_to_complex64, iterate_point_mpc, MpcParams};
 use crate::fractal::iterations::{iterate_point_with_formula, standard_formula};
 use crate::fractal::lyapunov::{render_lyapunov_cancellable, render_lyapunov_mpc_cancellable};
@@ -24,7 +19,7 @@ use crate::render::output::RenderOutput;
 use crate::render::request::RenderRequest;
 use crate::render::tiles::{self, TileGrid, TileOpts, TileUpdate};
 
-fn special_view_needs_mpc(params: &FractalParams) -> bool {
+pub fn special_view_needs_mpc(params: &FractalParams) -> bool {
     params.engine.use_gmp || crate::fractal::view::f64_pixel_grid_collapses(params)
 }
 
@@ -170,6 +165,7 @@ pub fn render_request(
         )?;
         *orbit_cache = Some(cache);
         Some(RenderOutput {
+            density: None,
             iterations: res.0,
             zs: res.1,
             orbits: Vec::new(),
@@ -191,14 +187,11 @@ pub fn render_request(
             let (i, z) = render_dragon(params);
             return Some(RenderOutput::without_extras(i, z));
         }
-        FractalType::Buddhabrot => {
-            return if special_view_needs_mpc(params) {
-                render_buddhabrot_mpc_cancellable(params, cancel)
-                    .map(|(i, z)| RenderOutput::without_extras(i, z))
-            } else {
-                render_buddhabrot_cancellable(params, cancel)
-                    .map(|(i, z)| RenderOutput::without_extras(i, z))
-            };
+        FractalType::Buddhabrot | FractalType::Nebulabrot | FractalType::AntiBuddhabrot => {
+            let mut session = crate::fractal::density::DensitySession::new(params, special_view_needs_mpc(params)).ok()?;
+            session.accumulate(session.initial_budget(), None, cancel).ok()?;
+            if cancel.load(Ordering::Relaxed) { return None; }
+            return Some(RenderOutput { density: Some(session.output), ..Default::default() });
         }
         FractalType::Lyapunov => {
             use crate::fractal::AlgorithmMode;
@@ -215,24 +208,8 @@ pub fn render_request(
                     .map(|(i, z)| RenderOutput::without_extras(i, z))
             };
         }
-        FractalType::Nebulabrot => {
-            return if special_view_needs_mpc(params) {
-                render_nebulabrot_mpc_cancellable(params, cancel)
-                    .map(|(i, z)| RenderOutput::without_extras(i, z))
-            } else {
-                render_nebulabrot_cancellable(params, cancel)
-                    .map(|(i, z)| RenderOutput::without_extras(i, z))
-            };
-        }
-        FractalType::AntiBuddhabrot => {
-            return if special_view_needs_mpc(params) {
-                render_antibuddhabrot_mpc_cancellable(params, cancel)
-                    .map(|(i, z)| RenderOutput::without_extras(i, z))
-            } else {
-                render_antibuddhabrot_cancellable(params, cancel)
-                    .map(|(i, z)| RenderOutput::without_extras(i, z))
-            };
-        }
+
+
         _ => {}
     }
 
@@ -681,6 +658,7 @@ fn render_escape_time_f64_cancellable_with_reuse(
             );
         }
         Some(RenderOutput {
+            density: None,
             iterations,
             zs,
             orbits,
@@ -1025,8 +1003,12 @@ mod tests {
             p.iteration_max = 8;
             p.engine.use_gmp = false;
             let out = render_with_tiles(&p, None);
-            assert_eq!(out.iterations.len(), 12, "{fractal_type:?}");
-            assert_eq!(out.zs.len(), 12, "{fractal_type:?}");
+            if crate::fractal::density::is_density(fractal_type) {
+                assert_eq!(out.density.as_ref().unwrap().channels[0].len(),12);
+                assert!(out.iterations.is_empty() && out.zs.is_empty());
+            } else {
+                assert_eq!(out.iterations.len(),12); assert_eq!(out.zs.len(),12);
+            }
         }
     }
 

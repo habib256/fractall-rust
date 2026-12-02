@@ -32,6 +32,7 @@ pub enum ThumbSlot {
     /// d'attente (itérations plafonnées, keyframe 0 « vue pleine ») remplacé
     /// par la map réelle dès qu'elle est rendue.
     Channels {
+        density: Option<(crate::fractal::density::DensityOutput, crate::fractal::density_params::DensityPresentation)>,
         w: u32,
         h: u32,
         /// Type porté par la map source. Il ne faut pas utiliser le type
@@ -77,6 +78,21 @@ pub fn thumb_channels(map: &FractalMap, max_h: u32) -> (u32, u32, Vec<u32>, Vec<
         }
     }
     (tw as u32, th as u32, iterations, zs)
+}
+
+pub fn density_thumb(map: &FractalMap, max_h: u32) -> Option<(crate::fractal::density::DensityOutput, crate::fractal::density_params::DensityPresentation)> {
+    let source=map.density.as_ref()?;
+    let h=max_h.min(source.height).max(1);
+    let w=((source.width as f64/source.height as f64*h as f64).round() as u32).max(1);
+    let mut out=source.clone(); out.width=w;out.height=h;
+    out.channels=source.channels.iter().map(|channel| (0..w*h).map(|i| {
+        let x=(((i%w) as f64+0.5)*source.width as f64/w as f64) as u32;
+        let y=(((i/w) as f64+0.5)*source.height as f64/h as f64) as u32;
+        channel[(y.min(source.height-1)*source.width+x.min(source.width-1)) as usize]
+    }).collect()).collect();
+    let mut presentation=map.params.density_presentation.clone();
+    if presentation.locked_reference.is_none() {presentation.locked_reference=Some(source.references());}
+    Some((out,presentation))
 }
 
 /// Réduit un buffer RGB (3 octets/px) vers une miniature de hauteur ≤ `max_h`
@@ -253,7 +269,7 @@ mod tests {
     fn tiny_map(w: u32, h: u32) -> FractalMap {
         let n = (w * h) as usize;
         FractalMap {
-            params: default_params_for_type(FractalType::Mandelbrot, w, h),
+            density: None,            params: default_params_for_type(FractalType::Mandelbrot, w, h),
             iterations: (0..n as u32).collect(),
             zs: (0..n).map(|i| Complex64::new(i as f64, -(i as f64))).collect(),
             distances: None,

@@ -1,3 +1,4 @@
+mod density_ui;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -119,6 +120,13 @@ fn cpu_precision_label(params: &FractalParams, mode: AlgorithmMode) -> String {
 
 /// Application principale egui pour fractall.
 pub struct FractallApp {
+    density_session: Option<Arc<crate::fractal::density::DensitySession>>,
+    density_target: u64,
+    density_keep_resolution: bool,
+    density_references: Arc<std::sync::Mutex<Vec<f64>>>,
+    density_seconds: f64,
+    density_path: String,
+    density_error: String,
     // État fractale
     params: FractalParams,
     // G10.3 : buffers bruts partagés via Arc → la recolorisation (thread) clone
@@ -277,7 +285,7 @@ pub struct FractallApp {
     /// fenêtre courante : `(largeur, hauteur)`. Une barre qui passe à la
     /// ligne puis revient (texte « Computing… » pendant le rendu) changerait
     /// la taille de l'image, donc relancerait le rendu, à l'infini.
-    bar_heights: [(f32, f32); 3],
+    bar_heights: [(f32, f32); 4],
     /// Machine à états de la navigation continue (vitesse, ancrage, cadence).
     /// Logique PURE et testée dans `gui::nav` — cf. son en-tête pour le pourquoi.
     nav: nav::NavState,
@@ -482,6 +490,9 @@ impl FractallApp {
         let (julia_preview_tx, julia_preview_rx) = mpsc::channel();
 
         let mut app = Self {
+            density_references: Default::default(),
+            density_session: None, density_target: 0, density_keep_resolution: false, density_seconds: 0.0,
+            density_path: "calculation.fdensity".into(), density_error: String::new(),
             params: params.clone(),
             iterations: Arc::new(Vec::new()),
             zs: Arc::new(Vec::new()),
@@ -564,7 +575,7 @@ impl FractallApp {
             xaos_nav_last_tick: None,
             xaos_nav_dragging: false,
             middle_pan_active: false,
-            bar_heights: [(0.0, 0.0); 3],
+            bar_heights: [(0.0, 0.0); 4],
             nav: nav::NavState::new(),
             xaos_nav_settle: false,
             rendering_divisor: 1,
@@ -987,13 +998,13 @@ impl FractallApp {
         let render_plan = crate::fractal::wisdom::plan(&render_params);
         let will_use_perturbation = allow_intermediate
             && render_plan.algorithm == crate::fractal::wisdom::Algorithm::Perturbation;
-        let config = ProgressiveConfig::for_params_with_intermediate(
+        let config = if crate::fractal::density::is_density(render_params.fractal_type) {ProgressiveConfig::single_pass()} else {ProgressiveConfig::for_params_with_intermediate(
             render_width,
             render_height,
             render_params.engine.use_gmp,
             allow_intermediate,
             will_use_perturbation,
-        );
+        )};
 
         // Lancer le rendu progressif dans un thread séparé (multi-passes pour barre de progression)
         thread::spawn(move || {
@@ -1103,6 +1114,8 @@ impl FractallApp {
     }
 
     fn start_render_with(&mut self, refine: bool) {
+        if crate::fractal::density::is_density(self.params.fractal_type) { self.start_density(false); return; }
+        self.density_session = None;
         // Annuler tout rendu en cours
         if self.rendering {
             self.render_cancel.store(true, Ordering::Relaxed);
@@ -1550,6 +1563,7 @@ impl FractallApp {
                         // Sortie typée (G5) : les canaux annexes suivent
                         // iterations/zs jusqu'à la colorisation et l'état app.
                         let crate::render::RenderOutput {
+                            density: _,
                             iterations,
                             zs,
                             orbits,
@@ -1806,6 +1820,14 @@ impl FractallApp {
         };
 
         match msg {
+            RenderMessage::Density {session,done,error} => {
+                self.density_session = Some(session);
+                self.render_progress.pass_ready(0);
+                if done { self.rendering=false; self.last_render_time=self.render_start_time.map(|t| t.elapsed().as_secs_f64()); }
+                if let Some(e)=error {self.density_error=e;}
+                self.recolor_density(ctx);
+                ctx.request_repaint();
+            }
             RenderMessage::PassComplete {
                 pass_index,
                 scale_divisor,
@@ -2048,6 +2070,7 @@ impl FractallApp {
 
     /// Applique le redimensionnement et relance un rendu.
     fn apply_resize(&mut self, new_width: u32, new_height: u32) {
+        if self.density_keep_resolution && crate::fractal::density::is_density(self.params.fractal_type) {return;}
         // ⚠️ Spans recalculés en HP, centre INTOUCHÉ. L'ancienne version
         // travaillait en f64 puis `sync_params_to_hp()` réécrivait les 4 chaînes
         // HP (centre inclus) depuis leurs approximations 53 bits : à zoom
@@ -2089,7 +2112,7 @@ impl FractallApp {
         }
         let color_image = rgb_image_to_color_image(&img);
         self.showing_render_aa = false;
-        self.displayed_frame = aa_samples.map(|aa_samples| DisplayedFrame { image: img, params, aa_samples });
+        self.displayed_frame = aa_samples.or_else(|| crate::fractal::density::is_density(params.fractal_type).then_some(1)).map(|aa_samples| DisplayedFrame { image: img, params, aa_samples });
         self.texture_view = self.rendering_view.clone();
         self.nav_overlay_texture = None;
         self.nav_overlay_view = None;
@@ -2113,6 +2136,7 @@ impl FractallApp {
     /// Utilisé pour les changements de palette/couleur (re-colorisation nécessaire).
     /// La colorisation est faite de manière asynchrone pour ne pas bloquer l'UI.
     fn update_texture(&mut self, ctx: &Context) {
+        if self.density_session.is_some() { self.recolor_density(ctx); return; }
         if self.render_progress.passes().0 == 0 {
             return;
         }
@@ -2683,7 +2707,7 @@ impl eframe::App for FractallApp {
                 // Synchroniser params (comme R et les boutons < / >) : sinon la
                 // passe suivante / un screenshot reviennent à l'ancienne palette.
                 self.params.color.color_mode = self.palette_index;
-                if !self.iterations.is_empty() {
+                if !self.iterations.is_empty() || self.density_session.is_some() {
                     self.update_texture(ctx);
                 }
             }
@@ -2704,7 +2728,7 @@ impl eframe::App for FractallApp {
                     self.color_repeat + 1
                 };
                 self.params.color.color_repeat = self.color_repeat;
-                if !self.iterations.is_empty() {
+                if !self.iterations.is_empty() || self.density_session.is_some() {
                     self.update_texture(ctx);
                 }
             }
@@ -2995,7 +3019,19 @@ impl eframe::App for FractallApp {
                         });
                     });
 
-                    ui.separator();
+                    // Checkbox Julia mode (pour les types Mandelbrot-like avec variante Julia)
+                    if self.selected_type.has_julia_variant() {
+                        ui.separator();
+                        let old_enabled = self.julia_preview_enabled;
+                        ui.checkbox(&mut self.julia_preview_enabled, "Julia");
+                        if old_enabled && !self.julia_preview_enabled {
+                            // Nettoyer quand désactivé
+                            self.julia_preview_texture = None;
+                            self.julia_preview_last_seed = None;
+                            self.julia_preview_cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
+
 
                     // Plane (XaoS-style) uniquement pour fractales escape-time
                     let is_escape_time = !matches!(
@@ -3004,6 +3040,7 @@ impl eframe::App for FractallApp {
                     );
                     
                     if is_escape_time {
+                        ui.separator();
                         wrap_group(ui, "bar_group_3020", |ui| {
                             ui.label("Plane:");
                             let old_plane = self.params.plane_transform;
@@ -3026,97 +3063,154 @@ impl eframe::App for FractallApp {
                             }
                         });
                     }
+                });
 
-                    ui.separator();
+                ui.separator();
 
-                    // Checkbox Julia mode (pour les types Mandelbrot-like avec variante Julia)
-                    if self.selected_type.has_julia_variant() {
-                        let old_enabled = self.julia_preview_enabled;
-                        ui.checkbox(&mut self.julia_preview_enabled, "Julia");
-                        if old_enabled && !self.julia_preview_enabled {
-                            // Nettoyer quand désactivé
-                            self.julia_preview_texture = None;
-                            self.julia_preview_last_seed = None;
-                            self.julia_preview_cancel.store(true, Ordering::Relaxed);
-                        }
-                    }
-
-                    // Checkbox navigation XaoS : remplace le clic ×2 / la
-                    // sélection rectangle par un zoom continu au bouton maintenu.
-                    let old_xaos_nav = self.xaos_nav_mode;
-                    ui.checkbox(&mut self.xaos_nav_mode, "XaoS").on_hover_text(
-                        "XaoS-style navigation: hold the left button = continuous zoom in \
-                         anchored at the cursor, right button = zoom out. Replaces the ×2 click and \
-                         the rectangle selection.",
-                    );
-                    if old_xaos_nav != self.xaos_nav_mode {
-                        // Sortie/entrée du mode : abandonner tout état transitoire.
-                        self.xaos_nav_last_tick = None;
-                        self.xaos_nav_dragging = false;
-                        self.nav.reset();
-                        self.selection.cancel();
-                    }
-
-                    ui.separator();
-
-                    wrap_group(ui, "bar_group_3075", |ui| {
-                        ui.label("Iter:");
-                        let response = ui.add(
-                            egui::TextEdit::singleline(&mut self.iteration_input)
-                                .desired_width(60.0)
-                        );
-                        self.iteration_input_has_focus = response.has_focus();
-                        // Itérations automatiques (sage) : grisées pour les types
-                        // sans plafond « escape-time » (densité, Lyapunov, Newton…).
-                        let auto_applicable =
-                            crate::fractal::wisdom::auto_iterations_applicable(&self.params);
-                        let mut auto_shown = self.iter_auto && auto_applicable;
-                        let auto_response = ui
-                            .add_enabled(auto_applicable, egui::Checkbox::new(&mut auto_shown, "Auto"))
-                            .on_hover_text(
-                                "fractall adjusts the iteration limit to the view; type a number \
-                                 to set it yourself.",
-                            )
-                            .on_disabled_hover_text(
-                                "Automatic iterations do not apply to this fractal type: \
-                                 the limit is set by hand.",
-                            );
-                        if auto_response.changed() {
-                            self.iter_auto = auto_shown;
-                            self.pending_iter_shrink = None;
-                            if self.iter_auto {
-                                // Réactivation : réévaluer la dernière image terminée
-                                // (un rendu en cours sera évalué à sa fin).
-                                self.auto_grow_guard.reset();
-                                if !self.rendering {
-                                    if let Some((info, iterations)) = self.last_final_pass.clone() {
-                                        self.assess_final_pass(&info, &iterations);
-                                    }
-                                }
+                ui.horizontal_wrapped(|ui| {
+                    wrap_group(ui, "bar_group_3291", |ui| {
+                        ui.label("Palette:");
+                        if ui.button("<").clicked() {
+                            self.palette_index = if self.palette_index == 0 { 26 } else { self.palette_index - 1 };
+                            self.params.color.color_mode = self.palette_index;
+                            if !self.iterations.is_empty() || self.density_session.is_some() {
+                                self.update_texture(ctx);
                             }
                         }
-                        // Appliquer la valeur à la perte de focus ou sur Entrée
-                        if response.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            if let Ok(val) = self.iteration_input.trim().parse::<u32>() {
-                                let val = val.max(1);
-                                if val != self.params.iteration_max {
-                                    // Valeur choisie par l'utilisateur : respectée.
-                                    self.iter_auto = false;
-                                    self.pending_iter_shrink = None;
-                                    self.params.iteration_max = val;
-                                    self.iteration_input = val.to_string();
-                                    self.orbit_cache = None;
-                                    self.start_render();
-                                }
-                            } else {
-                                self.iteration_input = self.params.iteration_max.to_string();
+
+                        // Afficher la prévisualisation de la palette
+                        let palette_idx = self.palette_index as usize;
+                        if self.palette_preview_textures[palette_idx].is_none() {
+                            let preview_image = generate_palette_preview(self.palette_index, 100, 12, self.params.color.color_space);
+                            self.palette_preview_textures[palette_idx] = Some(ctx.load_texture(
+                                format!("palette_preview_{}", self.palette_index),
+                                preview_image,
+                                egui::TextureOptions::LINEAR
+                            ));
+                        }
+
+                        if let Some(ref palette_texture) = self.palette_preview_textures[palette_idx] {
+                            ui.add(egui::Image::new(palette_texture)
+                                .fit_to_exact_size(egui::Vec2::new(100.0, 12.0)));
+                        }
+
+                        if ui.button(">").clicked() {
+                            self.palette_index = (self.palette_index + 1) % 27; // 13 palettes maintenant (0-12)
+                            self.params.color.color_mode = self.palette_index;
+                            if !self.iterations.is_empty() || self.density_session.is_some() {
+                                self.update_texture(ctx);
                             }
                         }
                     });
 
                     ui.separator();
 
-                    // Section Tech (entre Iter et Render)
+                    let old_out_mode = self.out_coloring_mode;
+                    wrap_group(ui, "bar_group_3329", |ui| {
+                        ui.label("Outcoloring:");
+                        egui::ComboBox::from_id_salt("outcoloring_mode")
+                            .selected_text(self.out_coloring_mode.name())
+                            .show_ui(ui, |ui| {
+                                for mode in OutColoringMode::menu_modes() {
+                                    ui.selectable_value(&mut self.out_coloring_mode, *mode, mode.name());
+                                }
+                            });
+                    });
+                    if old_out_mode != self.out_coloring_mode {
+                        self.params.color.out_coloring_mode = self.out_coloring_mode;
+                        // Distance/OrbitTraps/Wings modes require data computed during render
+                        let needs_rerender = matches!(self.out_coloring_mode,
+                            OutColoringMode::Distance | OutColoringMode::DistanceAO | OutColoringMode::Distance3D
+                        ) && self.distances.is_empty()
+                        || matches!(self.out_coloring_mode,
+                            OutColoringMode::OrbitTraps | OutColoringMode::Wings
+                        ) && self.orbits.iter().all(|o| o.is_none());
+                        if needs_rerender {
+                            self.start_render();
+                        } else if !self.iterations.is_empty() || self.density_session.is_some() {
+                            self.update_texture(ctx);
+                        }
+                    }
+
+                    ui.separator();
+
+                    wrap_group(ui, "bar_group_3357", |ui| {
+                        ui.label("Color Repeat:");
+                        let is_density_type = matches!(
+                            self.selected_type,
+                            FractalType::Buddhabrot | FractalType::Nebulabrot | FractalType::AntiBuddhabrot
+                        );
+                        let (min_repeat, max_repeat) = if is_density_type { (1, 8) } else { (1, 120) };
+                        if is_density_type && self.color_repeat > max_repeat {
+                            self.color_repeat = max_repeat;
+                            self.params.color.color_repeat = self.color_repeat;
+                        }
+                        let old_repeat = self.color_repeat;
+                        ui.add(egui::Slider::new(&mut self.color_repeat, min_repeat..=max_repeat));
+                        if old_repeat != self.color_repeat {
+                            self.params.color.color_repeat = self.color_repeat;
+                            if !self.iterations.is_empty() || self.density_session.is_some() {
+                                self.update_texture(ctx);
+                            }
+                        }
+                    });
+
+                    ui.separator();
+
+                    // Anti-aliasing : nombre d'échantillons sous-pixel jitterés
+                    // moyennés après les passes progressives (CPU uniquement).
+                    ui.add_enabled_ui(!crate::fractal::density::is_density(self.params.fractal_type), |ui| {
+                    wrap_group(ui, "bar_group_3382", |ui| {
+                        ui.label("AA:");
+                        let prev_aa = self.aa_samples;
+                        egui::ComboBox::from_id_salt("aa_samples")
+                            .width(46.0)
+                            .selected_text(if self.aa_samples <= 1 {
+                                "Off".to_string()
+                            } else {
+                                format!("{}×", self.aa_samples)
+                            })
+                            .show_ui(ui, |ui| {
+                                for &n in &[1u32, 2, 4, 8, 16, 32] {
+                                    let label = if n == 1 { "Off".to_string() } else { format!("{n}×") };
+                                    ui.selectable_value(&mut self.aa_samples, n, label);
+                                }
+                            })
+                            .response
+                            .on_hover_text(
+                                "Anti-aliasing: averaged jittered sub-pixel samples (CPU). Off = disabled.",
+                            );
+                        if self.aa_samples != prev_aa {
+                            self.start_render();
+                        }
+
+                        let prev_jitter_scale = self.aa_jitter_scale;
+                        ui.add_enabled(
+                            self.aa_samples > 1,
+                            egui::Slider::new(&mut self.aa_jitter_scale, 0.0..=1.0)
+                                .text("filter")
+                                .fixed_decimals(2),
+                        )
+                        .on_hover_text(
+                            "AA jitter amplitude in pixels: 0 = pixel center, 1 = full tent filter.",
+                        );
+                        if self.aa_jitter_scale != prev_jitter_scale {
+                            self.start_render();
+                        }
+                    });
+                    }).response.on_disabled_hover_text("Use density budget and deposit filter for density antialiasing.");
+
+
+                });
+                ui.separator();
+
+                // Barre d'actions : rendu HQ, technique, itérations, historique, XaoS.
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("🎬 Render").clicked() {
+                        self.show_render_dialog = true;
+                    }
+
+                    // Section Tech (entre Render et Iter)
                     let supports_advanced_modes = matches!(
                         self.selected_type,
                         FractalType::Mandelbrot | FractalType::Julia | FractalType::BurningShip
@@ -3124,6 +3218,7 @@ impl eframe::App for FractallApp {
                     let is_lyapunov = self.selected_type == FractalType::Lyapunov;
 
                     if supports_advanced_modes || is_lyapunov {
+                        ui.separator();
                         let old_mode = self.params.engine.algorithm_mode;
                         let old_use_gpu = self.use_gpu;
                         wrap_group(ui, "bar_group_3142", |ui| {
@@ -3267,9 +3362,62 @@ impl eframe::App for FractallApp {
                     }
 
                     ui.separator();
-                    if ui.button("🎬 Render").clicked() {
-                        self.show_render_dialog = true;
-                    }
+
+                    wrap_group(ui, "bar_group_3075", |ui| {
+                        ui.label("Iter:");
+                        let response = ui.add(
+                            egui::TextEdit::singleline(&mut self.iteration_input)
+                                .desired_width(60.0)
+                        );
+                        self.iteration_input_has_focus = response.has_focus();
+                        // Itérations automatiques (sage) : grisées pour les types
+                        // sans plafond « escape-time » (densité, Lyapunov, Newton…).
+                        let auto_applicable =
+                            crate::fractal::wisdom::auto_iterations_applicable(&self.params);
+                        let mut auto_shown = self.iter_auto && auto_applicable;
+                        let auto_response = ui
+                            .add_enabled(auto_applicable, egui::Checkbox::new(&mut auto_shown, "Auto"))
+                            .on_hover_text(
+                                "fractall adjusts the iteration limit to the view; type a number \
+                                 to set it yourself.",
+                            )
+                            .on_disabled_hover_text(
+                                "Automatic iterations do not apply to this fractal type: \
+                                 the limit is set by hand.",
+                            );
+                        if auto_response.changed() {
+                            self.iter_auto = auto_shown;
+                            self.pending_iter_shrink = None;
+                            if self.iter_auto {
+                                // Réactivation : réévaluer la dernière image terminée
+                                // (un rendu en cours sera évalué à sa fin).
+                                self.auto_grow_guard.reset();
+                                if !self.rendering {
+                                    if let Some((info, iterations)) = self.last_final_pass.clone() {
+                                        self.assess_final_pass(&info, &iterations);
+                                    }
+                                }
+                            }
+                        }
+                        // Appliquer la valeur à la perte de focus ou sur Entrée
+                        if response.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            if let Ok(val) = self.iteration_input.trim().parse::<u32>() {
+                                let val = val.max(1);
+                                if val != self.params.iteration_max {
+                                    // Valeur choisie par l'utilisateur : respectée.
+                                    self.iter_auto = false;
+                                    self.pending_iter_shrink = None;
+                                    self.params.iteration_max = val;
+                                    self.iteration_input = val.to_string();
+                                    self.orbit_cache = None;
+                                    self.start_render();
+                                }
+                            } else {
+                                self.iteration_input = self.params.iteration_max.to_string();
+                            }
+                        }
+                    });
+
                     ui.separator();
                     // Historique de navigation (◀ retour, ▶ avance).
                     wrap_group(ui, "bar_group_2808", |ui| {
@@ -3288,145 +3436,32 @@ impl eframe::App for FractallApp {
                             self.navigate_history(true);
                         }
                     });
-                });
-                
-                ui.separator();
-                
-                ui.horizontal_wrapped(|ui| {
-                    wrap_group(ui, "bar_group_3291", |ui| {
-                        ui.label("Palette:");
-                        if ui.button("<").clicked() {
-                            self.palette_index = if self.palette_index == 0 { 26 } else { self.palette_index - 1 };
-                            self.params.color.color_mode = self.palette_index;
-                            if !self.iterations.is_empty() {
-                                self.update_texture(ctx);
-                            }
-                        }
-                    
-                        // Afficher la prévisualisation de la palette
-                        let palette_idx = self.palette_index as usize;
-                        if self.palette_preview_textures[palette_idx].is_none() {
-                            let preview_image = generate_palette_preview(self.palette_index, 100, 12, self.params.color.color_space);
-                            self.palette_preview_textures[palette_idx] = Some(ctx.load_texture(
-                                format!("palette_preview_{}", self.palette_index),
-                                preview_image,
-                                egui::TextureOptions::LINEAR
-                            ));
-                        }
-                    
-                        if let Some(ref palette_texture) = self.palette_preview_textures[palette_idx] {
-                            ui.add(egui::Image::new(palette_texture)
-                                .fit_to_exact_size(egui::Vec2::new(100.0, 12.0)));
-                        }
-                    
-                        if ui.button(">").clicked() {
-                            self.palette_index = (self.palette_index + 1) % 27; // 13 palettes maintenant (0-12)
-                            self.params.color.color_mode = self.palette_index;
-                            if !self.iterations.is_empty() {
-                                self.update_texture(ctx);
-                            }
-                        }
-                    });
-                    
+
                     ui.separator();
 
-                    let old_out_mode = self.out_coloring_mode;
-                    wrap_group(ui, "bar_group_3329", |ui| {
-                        ui.label("Outcoloring:");
-                        egui::ComboBox::from_id_salt("outcoloring_mode")
-                            .selected_text(self.out_coloring_mode.name())
-                            .show_ui(ui, |ui| {
-                                for mode in OutColoringMode::menu_modes() {
-                                    ui.selectable_value(&mut self.out_coloring_mode, *mode, mode.name());
-                                }
-                            });
-                    });
-                    if old_out_mode != self.out_coloring_mode {
-                        self.params.color.out_coloring_mode = self.out_coloring_mode;
-                        // Distance/OrbitTraps/Wings modes require data computed during render
-                        let needs_rerender = matches!(self.out_coloring_mode,
-                            OutColoringMode::Distance | OutColoringMode::DistanceAO | OutColoringMode::Distance3D
-                        ) && self.distances.is_empty()
-                        || matches!(self.out_coloring_mode,
-                            OutColoringMode::OrbitTraps | OutColoringMode::Wings
-                        ) && self.orbits.iter().all(|o| o.is_none());
-                        if needs_rerender {
-                            self.start_render();
-                        } else if !self.iterations.is_empty() {
-                            self.update_texture(ctx);
-                        }
+                    // Checkbox navigation XaoS : remplace le clic ×2 / la
+                    // sélection rectangle par un zoom continu au bouton maintenu.
+                    let old_xaos_nav = self.xaos_nav_mode;
+                    ui.checkbox(&mut self.xaos_nav_mode, "XaoS").on_hover_text(
+                        "XaoS-style navigation: hold the left button = continuous zoom in \
+                         anchored at the cursor, right button = zoom out. Replaces the ×2 click and \
+                         the rectangle selection.",
+                    );
+                    if old_xaos_nav != self.xaos_nav_mode {
+                        // Sortie/entrée du mode : abandonner tout état transitoire.
+                        self.xaos_nav_last_tick = None;
+                        self.xaos_nav_dragging = false;
+                        self.nav.reset();
+                        self.selection.cancel();
                     }
-
-                    ui.separator();
-
-                    wrap_group(ui, "bar_group_3357", |ui| {
-                        ui.label("Color Repeat:");
-                        let is_density_type = matches!(
-                            self.selected_type,
-                            FractalType::Buddhabrot | FractalType::Nebulabrot | FractalType::AntiBuddhabrot
-                        );
-                        let (min_repeat, max_repeat) = if is_density_type { (1, 8) } else { (1, 120) };
-                        if is_density_type && self.color_repeat > max_repeat {
-                            self.color_repeat = max_repeat;
-                            self.params.color.color_repeat = self.color_repeat;
-                        }
-                        let old_repeat = self.color_repeat;
-                        ui.add(egui::Slider::new(&mut self.color_repeat, min_repeat..=max_repeat));
-                        if old_repeat != self.color_repeat {
-                            self.params.color.color_repeat = self.color_repeat;
-                            if !self.iterations.is_empty() {
-                                self.update_texture(ctx);
-                            }
-                        }
-                    });
-
-                    ui.separator();
-
-                    // Anti-aliasing : nombre d'échantillons sous-pixel jitterés
-                    // moyennés après les passes progressives (CPU uniquement).
-                    wrap_group(ui, "bar_group_3382", |ui| {
-                        ui.label("AA:");
-                        let prev_aa = self.aa_samples;
-                        egui::ComboBox::from_id_salt("aa_samples")
-                            .width(46.0)
-                            .selected_text(if self.aa_samples <= 1 {
-                                "Off".to_string()
-                            } else {
-                                format!("{}×", self.aa_samples)
-                            })
-                            .show_ui(ui, |ui| {
-                                for &n in &[1u32, 2, 4, 8, 16, 32] {
-                                    let label = if n == 1 { "Off".to_string() } else { format!("{n}×") };
-                                    ui.selectable_value(&mut self.aa_samples, n, label);
-                                }
-                            })
-                            .response
-                            .on_hover_text(
-                                "Anti-aliasing: averaged jittered sub-pixel samples (CPU). Off = disabled.",
-                            );
-                        if self.aa_samples != prev_aa {
-                            self.start_render();
-                        }
-
-                        let prev_jitter_scale = self.aa_jitter_scale;
-                        ui.add_enabled(
-                            self.aa_samples > 1,
-                            egui::Slider::new(&mut self.aa_jitter_scale, 0.0..=1.0)
-                                .text("filter")
-                                .fixed_decimals(2),
-                        )
-                        .on_hover_text(
-                            "AA jitter amplitude in pixels: 0 = pixel center, 1 = full tent filter.",
-                        );
-                        if self.aa_jitter_scale != prev_jitter_scale {
-                            self.start_render();
-                        }
-                    });
-
-
                 });
         });
         sticky_bar_record(&mut self.bar_heights[0], top_response.response.rect.height());
+        if crate::fractal::density::is_density(self.params.fractal_type) {
+            let min=sticky_bar_min(&mut self.bar_heights[3],window_width);
+            let response=egui::Panel::top("density_controls").min_size(min).show(ui, |ui| self.density_controls(ui,ctx));
+            sticky_bar_record(&mut self.bar_heights[3],response.response.rect.height());
+        }
 
         // Traiter les messages du rendu HQ en cours
         if let Some(ref receiver) = self.hq_render_receiver {
@@ -3570,6 +3605,10 @@ impl eframe::App for FractallApp {
                 ui.separator();
                 if nav_active {
                     ui.label("Navigation XaoS");
+                } else if self.rendering && crate::fractal::density::is_density(self.params.fractal_type) {
+                    let count=self.density_session.as_ref().map_or(0,|s|s.output.counters.proposals);
+                    if self.density_target==u64::MAX {ui.spinner();ui.label(format!("Accumulating: {count} proposals"));}
+                    else {ui.add(egui::ProgressBar::new(count as f32/self.density_target.max(1) as f32).text(format!("Proposal budget: {count}/{}",self.density_target)).desired_width(ui.available_width()));}
                 } else if self.rendering {
                     let (current_pass, total_passes) = self.render_progress.passes();
                     let aa_suffix = match self.render_progress.aa() {

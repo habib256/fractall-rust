@@ -23,6 +23,8 @@ const ESCAPE_TIME_BAILOUT: f64 = 25.0;
 pub fn default_params_for_type(fractal_type: FractalType, width: u32, height: u32) -> FractalParams {
     // Valeurs communes
     let mut params = FractalParams {
+        density: Default::default(),
+        density_presentation: Default::default(),
         width,
         height,
         center_x: 0.0,
