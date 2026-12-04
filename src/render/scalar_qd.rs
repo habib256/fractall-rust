@@ -554,6 +554,55 @@ fn barnsley_qd_step(z: Cqd, e: f64, c: Cqd, e_c: f64) -> (Cqd, f64, f64) {
     (zn, if e2 < E_MAX_LIN { e2 } else { f64::INFINITY }, zn.abs_hi())
 }
 
+/// Racine carrée qd d'un réel ≥ 0 : racine dd puis un pas de Newton en qd
+/// (correction `(x − s²)/(2s)` à ~106 b relatifs suffit), ~2⁻²⁰⁸ relatif.
+#[inline(always)]
+fn qd_sqrt(x: Qd) -> Qd {
+    use crate::fractal::perturbation::dd::DoubleDouble as Dd;
+    if !(x.0[0] > 0.0) {
+        return Qd::ZERO;
+    }
+    let s = crate::render::scalar_reliability::dd_sqrt(Dd::new(x.0[0], x.0[1]));
+    let sq = Qd([s.hi, s.lo, 0.0, 0.0]);
+    let r = x.sub(sq.sqr());
+    let corr = Dd::new(r.0[0], r.0[1]).div(Dd::new(2.0 * s.hi, 2.0 * s.lo));
+    sq.add(Qd([corr.hi, corr.lo, 0.0, 0.0]))
+}
+
+/// Racine carrée complexe qd, branche principale (cf. `csqrt_dd`).
+#[inline(always)]
+fn csqrt_qd(z: Cqd) -> Cqd {
+    let (x, y) = (z.re, z.im);
+    if x.0[0] == 0.0 && y.0[0] == 0.0 {
+        return Cqd { re: Qd::ZERO, im: y };
+    }
+    let r = qd_sqrt(x.sqr().add(y.sqr()));
+    let t = qd_sqrt(r.add(qd_abs(x)).mul_pow2(0.5));
+    let q = qd_div(y, t.mul_pow2(2.0));
+    if x.0[0] >= 0.0 {
+        Cqd { re: t, im: q }
+    } else {
+        Cqd { re: qd_abs(q), im: if y.0[0].is_sign_negative() { t.neg() } else { t } }
+    }
+}
+
+/// Multibrot demi-entier (cf. `multibrot_dd_step`), unité [`UQ`].
+#[inline(always)]
+fn multibrot_qd_step(z: Cqd, e: f64, c: Cqd, k: u32, e_c: f64) -> (Cqd, f64, f64) {
+    let f = multibrot_qd_pow(z, k);
+    let zn = f.add(c);
+    let ki = k as i32;
+    let d = k as f64 + 0.5;
+    let a = z.abs_hi() * (1.0 + 1e-14);
+    let t = a + e;
+    let (yh, yl) = (z.im.0[0].abs(), z.im.0[1].abs());
+    let cut = yh <= e + yl && z.re.0[0] < e + z.re.0[1].abs();
+    let prop = if cut { 2.0 * t.powi(ki) * t.sqrt() } else { d * e * t.powi(ki - 1) * t.sqrt() };
+    let rho = (crate::render::scalar_reliability::MB_SQRT_ERR + 4.0 * k as f64 + 2.0) * UQ;
+    let rnd = rho * a.powi(ki) * a.sqrt() + UQ * (f.abs_hi() + c.abs_hi()) + e_c + 1e-290;
+    (zn, (prop + rnd) * (1.0 + 1e-12), zn.abs_hi())
+}
+
 /// Voies de l'étage qd.
 const QD_LANES: usize = 4;
 
@@ -608,8 +657,27 @@ pub fn qd_stage(params: &FractalParams, points: &[Cqd]) -> Option<Vec<(u32, Comp
             let trig = QdTrig::get();
             go!(true, seed, move |z: Cqd, e: f64, _: Cqd| sin_qd_step(trig, z, e, seed, 0.0))
         }
+        FractalType::Multibrot => {
+            let k = crate::render::scalar_reliability::tracked_half_power(params)?;
+            go!(false, seed, move |z: Cqd, e: f64, c: Cqd| multibrot_qd_step(z, e, c, k, UQ * c.abs_hi()))
+        }
+        FractalType::MultibrotJulia => {
+            let k = crate::render::scalar_reliability::tracked_half_power(params)?;
+            go!(true, seed, move |z: Cqd, e: f64, _: Cqd| multibrot_qd_step(z, e, seed, k, 0.0))
+        }
         _ => None,
     }
+}
+
+/// `z^k·√z` en qd (k ≥ 2), branche principale.
+#[inline(always)]
+pub(crate) fn multibrot_qd_pow(z: Cqd, k: u32) -> Cqd {
+    let s = csqrt_qd(z);
+    let mut zk = z.sqr();
+    for _ in 2..k {
+        zk = zk.mul(z);
+    }
+    s.mul(zk)
 }
 
 #[cfg(test)]
