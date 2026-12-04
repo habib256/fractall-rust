@@ -1153,6 +1153,30 @@ démontrée n'y gagne rien (0-5 %, retirée). Outils `--ignored` :
 `qd_stage_agrees_with_gmp_beyond_dd`, `qd_trig_matches_mpfr_within_bounds`,
 `sin_lanes_trig_matches_mpfr_within_bounds` ; banc `--ignored
 bench_correction_stages`.
+**Multibrot DEMI-entier suivi (2026-12-04)** — types 23 et 29, `d = k + ½`
+avec k ≥ 2 SEULEMENT (défaut 2,5 ; d = 1,5 et puissances non demi-entières :
+non suivies, `tracked_half_power`). Boucle f64 tracée bit-identique à
+`iterations::multibrot{,_julia}` (`cpow_half_int`) : multiplicateur =
+dérivée EXACTE `d·(|z| + E)^(d−1)`, majorée par convexité de `t^(d−1)`
+(`a^(d−1) + E·(d−1)·(a + 0,25)^(d−2)`, racines hors de la chaîne de `E`) ;
+**coupure** de √z (axe réel négatif) : si `B(ẑ, E)` la touche, saut borné
+par `2(|ẑ| + E)^d` (emballe la borne, sauf près de 0). Étages dd/qd
+(`csqrt_dd`/`csqrt_qd` : Newton depuis la racine f64/dd, erreur de
+`z^k·√z` vérifiée contre MPFR à 1/80 de la borne), puis GMP sous budget.
+Accueil 64×40 : 4 px faux (juge convergé) → 0 ; bord ×4096 : 1548 → 1365
+seulement — les bornes sont SERRÉES (sensibilité réelle mesurée le long de
+l'orbite GMP 512 b : le dd règle jusqu'à ~2⁹⁰, le qd ~2¹⁹⁰), mais la
+coupure replie le plan comme une famille à pliage : ~30 % des pixels sont
+des orbites bornées CHAOTIQUES (2²⁰⁰-2³⁵⁰) et le reste des évadés exige le
+qd ou le GMP hors budget (qd forcé sur ce bord : 12 → 114 s pour 17 % des
+pixels — rejeté). Pixels signalés PLAFONNÉS en f64 : tentés seulement s'ils
+tiennent sous le plafond en pixels du GMP, sinon gardés (même règle que
+`Budgeted` ; à 640×400 la vue d'accueil en a 411 > 256, gardés). Coût
+640×400 : traqueur +2 % ; accueil 0,16 → 0,40 s, bord 4,9 → 12,0 s (étage
+dd : 32 k pixels réglés sur 154 k tentés). Diagnostics `--ignored`
+`diag_multibrot_edge` (sensibilité par pixel), `diag_multibrot_wrong` ;
+verrous `multibrot_tracking_matches_gmp`, `multibrot_power_dd_qd_match_mpfr`,
+`multibrot_branch_cut_is_flagged`.
 ⚠️ **L'emballement ne voit pas un bord PARABOLIQUE** (2026-11-19) : près
 d'un point parabolique l'erreur ne s'amplifie pas exponentiellement, elle
 déplace le temps de transit du goulot, et l'orbite s'évade quelques pas plus
