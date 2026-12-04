@@ -284,6 +284,11 @@ fn split_direct_results(
 ) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
     let mut fixed = Vec::with_capacity(tried.len());
     let mut rest = Vec::new();
+    if perf_enabled() {
+        let ok: u64 = tried.iter().filter(|r| r.reliable).map(|r| r.iteration as u64).sum();
+        let ko: u64 = tried.iter().filter(|r| !r.reliable).map(|r| r.iteration as u64).sum();
+        eprintln!("[DIRECT-STAGE] kept_iters={ok} refused_iters={ko} (iterations done before the stage gave up)");
+    }
     for (&idx, r) in flagged.iter().zip(tried) {
         if r.reliable {
             fixed.push((idx, r.iteration, r.z));

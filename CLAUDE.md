@@ -1170,6 +1170,25 @@ passes GUI (pas entre tours de sonde : `is_valid_for` exige un plafond ≥).
 Verrous `direct_qd_stage_agrees_with_gmp_beyond_dd`,
 `std_correction_reference_goes_through_the_orbit_cache`,
 `parabolic_edge_at_auto_cap_matches_gmp` (étendu à la perturbation forcée).
+**Où va le temps de la correction d'un bord parabolique (2026-12-04)** —
+éléphants 1e7, 60 000 it., 720p : 32 s dont 29 s de correction (44,7 % de
+pixels signalés) — dd direct 8,7 s, qd direct 15 s, GMP 5,4 s (1 724 px au
+plafond), phase f64 3 s seulement. `FRACTALL_PERTURB_STATS=1` imprime
+désormais `[DIRECT-STAGE] kept_iters=… refused_iters=…` par étage : le dd
+abandonne en moyenne à **84-87 % de l'orbite** des pixels qu'il refuse (38 %
+de ses itérations sont perdues, 13 % de la correction).
+⚠️ **Ne PAS tenter une « descente de précision » le long de l'orbite**
+(finir en dd un pixel qd, en f64 un pixel dd, en transportant la borne — une
+erreur injectée tard n'est amplifiée que par le reste de l'orbite, l'idée est
+rigoureuse) : mesuré sur cette scène, la fin en dd d'un pixel qd est refusée
+dans 832 cas sur 916 même en ne lui confiant que la moitié de l'horizon du
+dd (+15 à +21 % sur l'étage qd), et dd → f64 ne rend que −18 % de l'étage dd
+(−3,5 % de la correction). Cause : l'amplification n'est pas stationnaire,
+elle est concentrée dans la bouffée chaotique qui précède l'évasion — toute
+l'orbite avant elle exige la pleine précision. Diagnostic rejouable :
+`cargo test --release --lib precision_descent -- --ignored --nocapture`.
+Leviers restants, tous lourds : étage triple-double (~159 b) entre dd et qd,
+prédicteur de refus du dd, voies vectorielles pour le traqueur Phoenix.
 **Étages directs VECTORISÉS (`bytecode/direct_simd.rs`, 2026-11-19)** —
 8 pixels de front, chaque composante dd/qd est un vecteur de 8 flottants,
 voie rechargée dès qu'elle sort. dd : 27,7 → 8,0 ns/it. (natif), 33,5 →
