@@ -37,9 +37,9 @@
    "reason": "type fuyant : 99 % de pixels signalés, 97 % au-delà du dd et du budget GMP — f64 gardé AVEC avertissement stderr"
   },
   "23:Multibrot:edge": {
-   "max_frac": 0.79,
-   "measured": 0.744832,
-   "reason": "puissance non entière (hors bytecode) : AUCUN suivi de fiabilité — le juge converge dès 512 b sur 85 % de la scène"
+   "max_frac": 0.68,
+   "measured": 0.632429,
+   "reason": "puissance demi-entière SUIVIE depuis le 2026-12-04 (f64 tracé → dd → qd → GMP sous budget) : la coupure de √z replie le plan, ~30 % d'orbites bornées chaotiques et des évadés qui exigent le qd/GMP hors budget — pixels laissés en f64 avec avertissement"
   }
  }
 }
