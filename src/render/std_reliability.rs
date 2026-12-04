@@ -582,6 +582,44 @@ mod tests {
         assert!(qd.len() * 2 > refused.len(), "qd garantis {} sur {} (reste {})", qd.len(), refused.len(), rest.len());
     }
 
+    /// Étage triple-double DIRECT, même scène : chaque pixel que le td
+    /// garantit a le MÊME compte que le quad-double et que le GMP pur, et la
+    /// chaîne td → qd rend les mêmes comptes que le qd seul. Anti-vacuité :
+    /// le td garantit la majorité des pixels que le qd garantit.
+    #[test]
+    fn direct_td_stage_agrees_with_qd_and_gmp_beyond_dd() {
+        use crate::fractal::perturbation::{direct_beyond_dd_pixels, direct_qd_pixels, direct_td_pixels};
+        let cancel = AtomicBool::new(false);
+        let (w, h) = (40u32, 25u32);
+        let p = scene(FractalType::Mandelbrot, 0.27631692275258796, 0.0085, 1e7, w, h, 60_000);
+        let phase = direct_dd_phase(&p, true).expect("phase dd");
+        let ctx = GmpPointContext::new(&p);
+        let all: Vec<usize> = (0..(w * h) as usize).collect();
+        let (_, refused) = direct_dd_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &all);
+        let (td, _) = direct_td_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &refused);
+        let (qd, _) = direct_qd_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &refused);
+        let qd_of: std::collections::HashMap<usize, u32> = qd.iter().map(|f| (f.0, f.1)).collect();
+        let gmp = gmp_pixels(&p, &ctx, &cancel, &td.iter().map(|f| f.0).collect::<Vec<_>>()).unwrap();
+        let mut both = 0;
+        for (&(idx, it, _), &(gidx, git, _)) in td.iter().zip(&gmp) {
+            assert_eq!(idx, gidx);
+            assert_eq!(it, git, "pixel {idx} : td {it} ≠ GMP {git}");
+            if let Some(&q) = qd_of.get(&idx) {
+                assert_eq!(it, q, "pixel {idx} : td {it} ≠ qd {q}");
+                both += 1;
+            }
+        }
+        // Chaîne td → qd == qd seul, pixel pour pixel.
+        let (chain, chain_rest, _, _) = direct_beyond_dd_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &refused);
+        let chain_of: std::collections::HashMap<usize, u32> = chain.iter().map(|f| (f.0, f.1)).collect();
+        for (idx, q) in &qd_of {
+            assert_eq!(chain_of.get(idx), Some(q), "pixel {idx} : chaîne td→qd ≠ qd seul");
+        }
+        assert!(chain_rest.iter().all(|i| !qd_of.contains_key(i)));
+        assert!(refused.len() >= 20, "dd refusés : {}", refused.len());
+        assert!(both * 2 > qd.len(), "td garantit {both} des {} pixels du qd", qd.len());
+    }
+
     /// La référence de la correction du path standard passe par le cache
     /// d'orbite du dispatcher : rangée au premier rendu, RELUE (même `Arc`)
     /// par un second rendu de la même vue à plafond ≤, sortie identique au

@@ -1198,8 +1198,30 @@ dd (+15 à +21 % sur l'étage qd), et dd → f64 ne rend que −18 % de l'étage
 elle est concentrée dans la bouffée chaotique qui précède l'évasion — toute
 l'orbite avant elle exige la pleine précision. Diagnostic rejouable :
 `cargo test --release --lib precision_descent -- --ignored --nocapture`.
-Leviers restants, tous lourds : étage triple-double (~159 b) entre dd et qd,
-prédicteur de refus du dd, voies vectorielles pour le traqueur Phoenix.
+Leviers restants, tous lourds : prédicteur de refus du dd, voies
+vectorielles pour le traqueur Phoenix (l'étage triple-double est livré,
+ci-dessous).
+**Étage triple-double DIRECT entre le dd et le qd (2026-12-04)** —
+`direct_simd::TdV` (~159 b, trois composantes, 8 voies, sans branchement,
+`two_prod` par `eft` comme dd/qd) + `perturbation::direct_td_pixels` ;
+chaîne `direct_stages` = dd → **td** → qd → GMP, et la correction
+plein cadre peu profonde (`direct_beyond_dd_pixels` : td puis qd). Le dd
+refuse à 84-87 % de l'orbite : la plupart de ses refus n'ont besoin que de
+quelques dizaines de bits de plus. Unité `U_TD` = 2⁻¹⁵² ; erreur mesurée
+contre rug 512 b ≤ 2⁻¹⁵⁷·¹ relative aux opérandes (annulation, composantes
+nulles, opérandes issus d'une somme annulée — `tdv_ops_match_rug_within_
+td_unit`, assertion ≤ U_TD/16). Banc mono-fil (`bench_direct_simd`) : td
+10,9 ns/it. contre qd 27,8 et dd 7,1. Éléphants 1e7, 60 000 it., 640×360,
+4 cœurs chargés (médiane de 3, `FRACTALL_DIRECT_TD=0` contre défaut) :
+td garantit 19 862 des 23 007 pixels du qd (86 %, 360 M des 455 M
+itérations) ; qd 5,52 s → td 1,98 s + qd 1,19 s ; dd+td+qd 8,65 → 6,20 s
+(−28 %) ; total 11,46 → 9,11 s. Canal d'itérations du `.fmap` IDENTIQUE
+(230 400 px, 0 écart), même GMP (434 px). Bords Julia / Tricorn ×4096 de
+l'axe `types` : inchangés (Julia : le dd suffit ; Tricorn : les 157 px qd
+passent au td, 0,011 → 0,004 s). ⚠️ Dans `TdV::add`, la recombinaison de
+tête est en `two_sum` (pas `quick_two_sum`) : après annulation |s1| peut
+dépasser |s0|. Verrou `direct_td_stage_agrees_with_qd_and_gmp_beyond_dd`
+(td == qd == GMP, chaîne td→qd == qd seul). `FRACTALL_DIRECT_TD=0`.
 **Étages directs VECTORISÉS (`bytecode/direct_simd.rs`, 2026-11-19)** —
 8 pixels de front, chaque composante dd/qd est un vecteur de 8 flottants,
 voie rechargée dès qu'elle sort. dd : 27,7 → 8,0 ns/it. (natif), 33,5 →
@@ -1329,7 +1351,8 @@ Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
 | `FRACTALL_F64_MARGIN=1` | test de détermination à l'évasion au tier f64 (opt-in, +75-195 %) |
 | `FRACTALL_SHALLOW_DIRECT=0` | vues peu profondes : correction par perturbation dd/qd au lieu des étages directs dd puis qd (93 px faux sur éléphants 1e7 en perturbation forcée) |
 | `FRACTALL_SHALLOW_SKIP_F64=0` | vue peu profonde à référence courte : garde l'étage de perturbation f64 tracée avant le dd direct |
-| `FRACTALL_DIRECT_QD=0` | coupe l'étage qd direct (les pixels que le dd direct refuse partent au GMP) |
+| `FRACTALL_DIRECT_TD=0` | coupe l'étage triple-double direct (les pixels que le dd direct refuse vont droit au qd direct ; mêmes comptes, étages au-delà du dd plus lents) |
+| `FRACTALL_DIRECT_QD=0` | coupe l'étage qd direct (les pixels que le dd puis le td directs refusent partent au GMP) |
 | `FRACTALL_DIRECT_DD=0` | correction des familles sans tier dd (Julia, Tricorn) et correction `GmpCapped` du path standard : pas d'étage double-double direct, les pixels signalés partent droit au GMP pur (sortie identique, ×5-8 plus lent sur un bord) |
 | `FRACTALL_DD_ESCAPE_SHALLOW=0\|f` | correction dd des vues PEU PROFONDES (pixel ≥ 1e-13) : `0` coupe le test d'évasion relatif (défaut 0,01·\|z\|), une valeur le remplace. Sans lui, bord parabolique à fort plafond (éléphants 1e7, 60 000 it.) : 1,2 % de pixels faux |
 | `FRACTALL_DD_ESCAPE_REL=0.1` | tier dd : pixel non fiable si sa borne ≥ 0,1·\|z\| à l'évasion (opt-in — corrige le dernier pixel faux de seahorse-valley 256², coûte ×2 sur e227 pour 0 pixel changé) |

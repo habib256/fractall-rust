@@ -27,6 +27,9 @@
 //!   compris). Les bits de z peuvent donc différer de `perturbation::qd`
 //!   dans ces cas ; la borne tracée (`U_QD` = 2⁻²⁰⁶, marge ×16 sur l'erreur
 //!   mesurée) couvre l'arithmétique réellement faite.
+//! - Triple-double ([`TdV`], 2026-12-04) : étage entre le dd et le qd, propre
+//!   à ce module (pas de boucle mono-pixel de référence) ; unité [`U_TD`]
+//!   vérifiée contre `rug` (`tdv_ops_match_rug_within_td_unit`).
 //!
 //! `two_prod` (cf. [`two_prod`] et `crate::fractal::eft`) : FMA en ligne si
 //! le binaire est compilé avec `fma` ; dans un binaire baseline x86-64 sur
@@ -437,6 +440,122 @@ impl<const L: usize, const M: u8> LaneNum<L> for QdV<L, M> {
     }
 }
 
+/// Triple-double scalaire (~159 bits) : trois composantes non chevauchantes,
+/// valeur = somme. Entrée/sortie de l'étage triple-double ([`TdV`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Td(pub [f64; 3]);
+
+impl Td {
+    pub const ZERO: Td = Td([0.0; 3]);
+    #[inline]
+    pub fn from_f64(v: f64) -> Td {
+        Td([v, 0.0, 0.0])
+    }
+    /// Les trois composantes de tête d'un quad-double (reste ≤ ½ ulp de la
+    /// troisième, ~2⁻¹⁶⁰ relatif).
+    #[inline]
+    pub fn from_qd(q: Qd) -> Td {
+        Td([q.0[0], q.0[1], q.0[2]])
+    }
+}
+
+/// Unité d'arrondi de [`TdV`] relative aux OPÉRANDES : 2⁻¹⁵². Erreur
+/// mesurée contre `rug` à 512 b (`tdv_ops_match_rug_within_td_unit`, cas
+/// d'annulation et composantes nulles compris) : ≤ 2⁻¹⁵⁶ — marge ×16, comme
+/// `U_QD` (2⁻²⁰⁶ pour ≤ 2⁻²¹⁰ mesuré).
+pub const U_TD: f64 = 1.0 / (1u128 << 102) as f64 / (1u64 << 50) as f64;
+
+/// Renormalisation à 3 entrées SANS branchement, `c0` dominant, `|c1|` ≲
+/// 2⁻⁵²·|c0|, `|c2|` ≲ 2⁻¹⁰⁴·|c0| (produits et carrés).
+#[inline(always)]
+fn renorm3<const L: usize>(c0: V<L>, c1: V<L>, c2: V<L>) -> [V<L>; 3] {
+    let (s, c2) = quick_two_sum(c1, c2);
+    let (c0, s) = quick_two_sum(c0, s);
+    let (c1, c2) = quick_two_sum(s, c2);
+    [c0, c1, c2]
+}
+
+/// Triple-double en voies : algorithmes « sloppy » à la manière de QD
+/// (termes de niveau 2⁻¹⁰⁶ sommés en f64, produits de niveau 2⁻¹⁵⁹
+/// négligés), sans branchement. Unité [`U_TD`] vérifiée contre `rug`.
+#[derive(Clone, Copy, Debug)]
+pub struct TdV<const L: usize, const M: u8 = TP_AUTO>(pub [V<L>; 3]);
+
+impl<const L: usize, const M: u8> LaneNum<L> for TdV<L, M> {
+    type Scalar = Td;
+    const UNIT: f64 = U_TD;
+    #[inline(always)]
+    fn splat(s: Td) -> Self {
+        TdV(s.0.map(V::splat))
+    }
+    #[inline(always)]
+    fn set_lane(&mut self, l: usize, s: Td) {
+        for k in 0..3 {
+            self.0[k].0[l] = s.0[k];
+        }
+    }
+    #[inline(always)]
+    fn hi(&self) -> V<L> {
+        self.0[0]
+    }
+    /// Somme : `two_sum` sur les deux composantes de tête, troisième niveau
+    /// en f64. Annulation possible (x² − y², x + c) : la combinaison de tête
+    /// passe par `two_sum`, pas `quick_two_sum`.
+    #[inline(always)]
+    fn add(self, o: Self) -> Self {
+        let (a, b) = (self.0, o.0);
+        let (s0, t0) = two_sum(a[0], b[0]);
+        let (s1, t1) = two_sum(a[1], b[1]);
+        let (s1, t0) = two_sum(s1, t0);
+        let s2 = (a[2] + b[2]) + (t0 + t1);
+        // Renormalisation : |s1| peut dépasser |s0| après annulation.
+        let (u, s2) = two_sum(s1, s2);
+        let (c0, u) = two_sum(s0, u);
+        let (c1, c2) = two_sum(u, s2);
+        TdV([c0, c1, c2])
+    }
+    #[inline(always)]
+    fn sub(self, o: Self) -> Self {
+        self.add(o.neg())
+    }
+    #[inline(always)]
+    fn mul(self, o: Self) -> Self {
+        let (a, b) = (self.0, o.0);
+        let (p0, q0) = two_prod::<L, M>(a[0], b[0]);
+        let (p1, q1) = two_prod::<L, M>(a[0], b[1]);
+        let (p2, q2) = two_prod::<L, M>(a[1], b[0]);
+        let (p1, p2) = two_sum(p1, p2);
+        let (p1, r) = two_sum(p1, q0);
+        let s2 = (p2 + r) + (q1 + q2) + (a[0] * b[2] + a[1] * b[1] + a[2] * b[0]);
+        TdV(renorm3(p0, p1, s2))
+    }
+    #[inline(always)]
+    fn sqr(self) -> Self {
+        let a = self.0;
+        let a0x2 = V::splat(2.0) * a[0];
+        let (p0, q0) = two_prod::<L, M>(a[0], a[0]);
+        let (p1, q1) = two_prod::<L, M>(a0x2, a[1]);
+        let (p1, r) = two_sum(p1, q0);
+        let s2 = (r + q1) + (a0x2 * a[2] + a[1] * a[1]);
+        TdV(renorm3(p0, p1, s2))
+    }
+    /// `2·x`, exact.
+    #[inline(always)]
+    fn twice(self) -> Self {
+        let two = V::splat(2.0);
+        TdV(self.0.map(|c| c * two))
+    }
+    #[inline(always)]
+    fn neg(self) -> Self {
+        TdV(self.0.map(|c| -c))
+    }
+    #[inline(always)]
+    fn abs(self) -> Self {
+        let s = self.0[0];
+        TdV(self.0.map(|c| c.neg_where_negative(s)))
+    }
+}
+
 /// Itération directe tracée de `points`, `L` pixels de front. Sémantique de
 /// [`super::direct_dd::iterate_direct_dd`] par voie (mêmes opérations, même
 /// ordre, mêmes tests de sortie).
@@ -648,6 +767,41 @@ fn direct_qd_lanes_avx2(
     iterate_lanes::<QdV<QD_LANES, TP_FMA>, QD_LANES>(phase, points, other, julia, iteration_max, bailout)
 }
 
+/// Voies de l'étage triple-double direct.
+pub const TD_LANES: usize = 8;
+
+/// Étage triple-double direct sur `points`, en voies (~159 bits, entre le dd
+/// et le qd).
+pub fn direct_td_lanes(
+    phase: &Phase,
+    points: &[(Td, Td)],
+    other: (Td, Td),
+    julia: bool,
+    iteration_max: u32,
+    bailout: f64,
+) -> Vec<DirectDdResult> {
+    #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
+    if eft::avx2_fma_dispatch() {
+        // SAFETY : cf. `direct_dd_lanes`.
+        return unsafe { direct_td_lanes_avx2(phase, points, other, julia, iteration_max, bailout) };
+    }
+    iterate_lanes::<TdV<TD_LANES>, TD_LANES>(phase, points, other, julia, iteration_max, bailout)
+}
+
+/// [`direct_td_lanes`] compilée avec `avx2,fma` (cf. [`direct_dd_lanes_avx2`]).
+#[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
+#[target_feature(enable = "avx2,fma")]
+fn direct_td_lanes_avx2(
+    phase: &Phase,
+    points: &[(Td, Td)],
+    other: (Td, Td),
+    julia: bool,
+    iteration_max: u32,
+    bailout: f64,
+) -> Vec<DirectDdResult> {
+    iterate_lanes::<TdV<TD_LANES, TP_FMA>, TD_LANES>(phase, points, other, julia, iteration_max, bailout)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -716,6 +870,7 @@ mod tests {
                 ("dd voies", direct_dd_lanes(phase, &[cd], z0d, false, 50, r)[0]),
                 ("qd", iterate_direct_qd(phase, z0q, cq, 50, r)),
                 ("qd voies", direct_qd_lanes(phase, &[cq], z0q, false, 50, r)[0]),
+                ("td voies", direct_td_lanes(phase, &[(Td::from_qd(cq.0), Td::from_qd(cq.1))], (Td::ZERO, Td::ZERO), false, 50, r)[0]),
             ];
             for (name, res) in all {
                 assert!(
@@ -854,6 +1009,26 @@ mod tests {
             for (name, got) in &others {
                 for (k, (g, w)) in got.iter().zip(&auto).enumerate() {
                     assert!(same(g, w), "qd {name} {ft:?} pixel {k} : {g:?} ≠ {w:?}");
+                    checked += 1;
+                }
+            }
+            let t: Vec<(Td, Td)> = pts.iter().map(|c| (Td::from_f64(c.re), Td::from_f64(c.im))).collect();
+            let ot = if julia { (Td::from_f64(-0.8), Td::from_f64(0.156)) } else { (Td::ZERO, Td::ZERO) };
+            let auto = lanes_at::<TdV<8>, 8>(phase, &t, ot, julia, n);
+            let mut others = vec![
+                ("dekker", lanes_at::<TdV<8, TP_DEKKER>, 8>(phase, &t, ot, julia, n)),
+                ("L1", lanes_at::<TdV<1>, 1>(phase, &t, ot, julia, n)),
+                ("L4", lanes_at::<TdV<4>, 4>(phase, &t, ot, julia, n)),
+            ];
+            #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
+            if avx {
+                // SAFETY : AVX2 + FMA détectés.
+                others.push(("avx2", unsafe { direct_td_lanes_avx2(phase, &t, ot, julia, n, 25.0) }));
+            }
+            others.push(("dispatch", direct_td_lanes(phase, &t, ot, julia, n, 25.0)));
+            for (name, got) in &others {
+                for (k, (g, w)) in got.iter().zip(&auto).enumerate() {
+                    assert!(same(g, w), "td {name} {ft:?} pixel {k} : {g:?} ≠ {w:?}");
                     checked += 1;
                 }
             }
@@ -1001,6 +1176,80 @@ mod tests {
         }
     }
 
+    /// Erreur des opérations td sans branchement contre `rug` à 512 b,
+    /// relative aux OPÉRANDES : ≤ U_TD / 16 (marge ×16 de l'unité tracée) —
+    /// annulation, composantes nulles et opérandes non normalisés (sorties
+    /// d'une somme annulée) compris.
+    #[test]
+    fn tdv_ops_match_rug_within_td_unit() {
+        use rug::Float;
+        const P: u32 = 512;
+        let mut s = 0xD1B54A32D192ED03u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+        };
+        let mut gen = |scale: f64, ncomp: i32| {
+            let mut f = Float::with_val(P, next() * scale);
+            for k in 1..ncomp {
+                f += next() * scale * 2f64.powi(-53 * k);
+            }
+            let mut t = Float::new(P);
+            Td::from_qd(Qd::from_float(&f, &mut t))
+        };
+        let one = |t: Td| TdV::<1>(t.0.map(|c| V([c])));
+        let lane = |t: TdV<1>| Td(t.0.map(|c| c.0[0]));
+        let back = |t: TdV<1>| {
+            let mut f = Float::with_val(P, t.0[0].0[0]);
+            for c in &t.0[1..] {
+                f += c.0[0];
+            }
+            f
+        };
+        let rel = |got: TdV<1>, want: &Float, den: &Float| {
+            if *den == 0 {
+                return if back(got) == *want { 0.0 } else { 1.0 };
+            }
+            let mut d = back(got);
+            d -= want;
+            (d.abs() / den).to_f64()
+        };
+        let mut worst = [0.0f64; 4];
+        for i in 0..40000 {
+            let na = 1 + (i % 4);
+            let nb = 1 + ((i / 4) % 4);
+            let mut a = gen(2f64.powi((i % 40) - 20), na);
+            let mut b = gen(2f64.powi(((i / 40) % 40) - 20), nb);
+            if i % 3 == 0 {
+                // Annulation des têtes.
+                let tail = TdV::<1>(one(b).0.map(|c| c * V::splat(2f64.powi(-60))));
+                b = lane(one(Td::from_f64(-a.0[0])).add(tail));
+            }
+            if i % 5 == 1 {
+                // Opérande issu d'une somme annulée.
+                a = lane(one(a).add(one(Td::from_f64(-a.0[0] * (1.0 - 2f64.powi(-40))))));
+            }
+            if i % 97 == 0 {
+                b = Td::ZERO;
+            }
+            let (va, vb) = (one(a), one(b));
+            let (fa, fb) = (back(va), back(vb));
+            let den = Float::with_val(P, fa.clone().abs() + fb.clone().abs());
+            worst[0] = worst[0].max(rel(va.add(vb), &Float::with_val(P, &fa + &fb), &den));
+            worst[1] = worst[1].max(rel(va.sub(vb), &Float::with_val(P, &fa - &fb), &den));
+            let prod = Float::with_val(P, &fa * &fb);
+            worst[2] = worst[2].max(rel(va.mul(vb), &prod, &Float::with_val(P, prod.clone().abs())));
+            let sq = Float::with_val(P, fa.square_ref());
+            worst[3] = worst[3].max(rel(va.sqr(), &sq, &sq));
+        }
+        eprintln!("tdv worst bits: {:?}", worst.map(|w| -w.log2()));
+        for (k, w) in worst.iter().enumerate() {
+            assert!(*w <= U_TD / 16.0, "op {k}: erreur relative {w:e} ({:.1} b)", -w.log2());
+        }
+    }
+
     /// Banc mono-fil des étages directs (ns/itération), bord des éléphants
     /// 1e7 à 60 000 itérations : dd sur des pixels longs, qd sur les pixels
     /// que le dd refuse. Min de 7 tours alternés.
@@ -1028,6 +1277,8 @@ mod tests {
             .collect();
         eprintln!("dd longs {} ; dd refusés (qd) {}", long.len(), refused.len());
         let zq = (Qd::ZERO, Qd::ZERO);
+        let refused_td: Vec<(Td, Td)> = refused.iter().map(|&(a, b)| (Td::from_qd(a), Td::from_qd(b))).collect();
+        let zt = (Td::ZERO, Td::ZERO);
         type Run<'a> = (&'a str, Box<dyn Fn() -> u64 + 'a>);
         let iters = |v: Vec<DirectDdResult>| v.iter().map(|r| r.iteration as u64).sum::<u64>();
         let runs: Vec<Run> = vec![
@@ -1040,6 +1291,10 @@ mod tests {
             ("qd L4", Box::new(|| iters(lanes_at::<QdV<4>, 4>(phase, &refused, zq, false, n)))),
             ("qd L8", Box::new(|| iters(lanes_at::<QdV<8>, 8>(phase, &refused, zq, false, n)))),
             ("qd L16", Box::new(|| iters(lanes_at::<QdV<16>, 16>(phase, &refused, zq, false, n)))),
+            ("td L4", Box::new(|| iters(lanes_at::<TdV<4>, 4>(phase, &refused_td, zt, false, n)))),
+            ("td L8", Box::new(|| iters(lanes_at::<TdV<8>, 8>(phase, &refused_td, zt, false, n)))),
+            ("td L16", Box::new(|| iters(lanes_at::<TdV<16>, 16>(phase, &refused_td, zt, false, n)))),
+            ("td prod", Box::new(|| iters(direct_td_lanes(phase, &refused_td, zt, false, n, 25.0)))),
         ];
         // Estimation d'un étage triple-double : la même boucle qd avec
         // l'unité d'un td (~2⁻¹⁵³ marge comprise) — part des pixels refusés
@@ -1099,6 +1354,21 @@ mod tests {
             all_refused.len(),
             tok.len(),
             tit
+        );
+        // Étage td RÉEL sur les mêmes pixels : part garantie, comptes == qd.
+        let all_td: Vec<(Td, Td)> = all_refused.iter().map(|&(a, b)| (Td::from_qd(a), Td::from_qd(b))).collect();
+        let tr: Vec<DirectDdResult> =
+            all_td.par_chunks(16).flat_map_iter(|ch| direct_td_lanes(phase, ch, zt, false, n, 25.0)).collect();
+        let tr_ok: Vec<usize> = (0..q.len()).filter(|&k| tr[k].reliable).collect();
+        let disagree = tr_ok.iter().filter(|&&k| q[k].reliable && q[k].iteration != tr[k].iteration).count();
+        let td_not_qd = tr_ok.iter().filter(|&&k| !q[k].reliable).count();
+        let tr_it: u64 = tr_ok.iter().map(|&k| tr[k].iteration as u64).sum();
+        let tr_ko: u64 = (0..q.len()).filter(|&k| !tr[k].reliable).map(|k| tr[k].iteration as u64).sum();
+        eprintln!(
+            "td réel : fiables {} (dont {} non garantis par le qd), {} désaccords de compte avec le qd ; it. gardées {tr_it}, refusées {tr_ko}",
+            tr_ok.len(),
+            td_not_qd,
+            disagree
         );
         let mut best = vec![f64::INFINITY; runs.len()];
         for _ in 0..7 {

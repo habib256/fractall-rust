@@ -293,6 +293,24 @@ pub fn qd_from_gmp(v: &rug::Float) -> Qd {
     Qd::from_float(v, &mut scratch)
 }
 
+/// Valeur triple-double d'un flottant GMP (159 bits de tête).
+pub fn td_from_gmp(v: &rug::Float) -> super::direct_simd::Td {
+    super::direct_simd::Td::from_qd(qd_from_gmp(v))
+}
+
+/// Interrupteur `FRACTALL_DIRECT_TD=0` (A/B) : pas d'étage triple-double
+/// direct — les pixels que le double-double direct ne garantit pas vont
+/// droit au quad-double, comme avant.
+pub fn direct_td_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("FRACTALL_DIRECT_TD").ok().as_deref().map(str::trim),
+            Some("0") | Some("off") | Some("false")
+        )
+    })
+}
+
 /// Interrupteur `FRACTALL_DIRECT_QD=0` (A/B) : pas d'étage quad-double
 /// direct — les pixels que le double-double direct ne garantit pas partent
 /// droit au GMP pur, comme avant.
