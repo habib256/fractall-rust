@@ -32,9 +32,11 @@ goldens (natif ET baseline x86-64), verrous du harness verts ; micro
 2. **Multibrot non entier : aucun suivi de fiabilité**, bord faux à 74 % là où
    le juge converge dès 512 b. Boucle tracée à écrire
    (`scalar_reliability::plan`).
-3. Bords ×4096 des familles à pliage : 83-86 % des pixels décidés faux,
-   silencieusement (mode `Budgeted`). Au minimum un avertissement stderr
-   comme Barnsley ; au mieux un plafond d'itérations conseillé par le sage.
+3. Bords ×4096 des familles à pliage : 83-86 % des pixels décidés faux.
+   Burning Ship / Buffalo / Celtic ne sont PAS suivis par défaut (rien n'est
+   signalé, donc rien ne peut avertir) ; Perp. BS (mode `Budgeted`) avertit
+   désormais sur stderr, une fois par processus, quand il laisse des pixels
+   en f64. Un avertissement pour les trois autres exige leur suivi (point 1).
 4. Étage triple-double entre dd et qd (le dd abandonne à 84-87 % de l'orbite
    des pixels qu'il refuse) ; voies vectorielles du traqueur Phoenix.
 5. `cargo fmt --check` : 1 120 écarts, `clippy` non mesuré — pas de gate

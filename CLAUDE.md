@@ -1044,7 +1044,12 @@ jamais : les tenter coûtait ×3 pour rien), GMP sous le seul plafond en
 pixels (le budget de 5 % des itérations y coûtait ×4). Restent en opt-in
 `all` : BS / Celtic / Buffalo Mandelbrot-like (accueil 5-10 % de signalés,
 bord CHAOS) et Celtic Julia (intérieur à attracteur chaotique borné : borne
-emballée sur 52 % du bord sans compte faux, ×7). ⚠️ Le z final d'un pixel
+emballée sur 52 % du bord sans compte faux, ×7). **Le mode `Budgeted`
+avertit depuis le 2026-12-04** (`warn_budgeted_left`, stderr, UNE fois par
+processus) quand il laisse des pixels signalés en f64 — Perp. BS bord ×4096 :
+98 % ; il ne corrige rien de plus. ⚠️ BS / Buffalo / Celtic Mandelbrot-like
+n'étant pas suivis du tout par défaut, rien n'y est signalé ni averti :
+l'axe `types` y mesure 1,3 % de pixels faux à l'accueil (5000 it.). ⚠️ Le z final d'un pixel
 corrigé par le dd n'est garanti qu'à `max(E_MAX, 0,01·|z|)` : un verrou ne
 compare à l'octet que les ITÉRATIONS.
 **Boucles scalaires suivies (`render/scalar_reliability.rs`, 2026-11-19)** —

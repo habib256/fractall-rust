@@ -227,6 +227,7 @@ pub fn correct_std_pixels_cached(
                 100.0 * FOLD_FLAG_BUDGET
             );
         }
+        warn_budgeted_left(flagged.len(), n_pixels, params);
         return Some(0);
     }
     // Mode Budgeted : les pixels signalés restés au PLAFOND sont, sur ces
@@ -298,7 +299,9 @@ pub fn correct_std_pixels_cached(
                 || (!quiet_over_budget && rest_iters <= STD_GMP_ITER_BUDGET * frame_iters)
             {
                 fixed.extend(gmp_pixels(params, &ctx, cancel, &rest)?);
-            } else if !quiet_over_budget {
+            } else if quiet_over_budget {
+                warn_budgeted_left(rest.len(), n_pixels, params);
+            } else {
                 eprintln!(
                     "[RELIABILITY-STD] {} unreliable pixels ({:.2} %) left at their f64 value (type {:?}) — GMP recomputation over budget; set FRACTALL_RELIABILITY_GMP_MAX_FRACTION=1 to correct them all",
                     rest.len(),
@@ -329,6 +332,25 @@ pub fn correct_std_pixels_cached(
         );
     }
     Some(n)
+}
+
+/// Mode [`StdCorrection::Budgeted`] : des pixels signalés gardent leur valeur
+/// f64. Le mode ne corrige rien de plus, mais il le DIT — une fois par
+/// processus (la GUI rend des dizaines de passes), sur stderr. Jusqu'au
+/// 2026-12-04 il se taisait : l'axe `types` du harness mesure 1,3 % de pixels
+/// faux sur les vues d'accueil Buffalo / Burning Ship à 5000 itérations et
+/// 83-86 % sur leurs bords ×4096, là où Barnsley (mode `GmpCapped`) avertit.
+fn warn_budgeted_left(left: usize, n_pixels: usize, params: &FractalParams) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if left == 0 || WARNED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    eprintln!(
+        "[RELIABILITY-STD] {} unreliable pixels ({:.2} %) left at their f64 value (type {:?}) — over the correction budget of this family; set FRACTALL_RELIABILITY_STD=all to correct them (slower). Reported once.",
+        left,
+        100.0 * left as f64 / n_pixels.max(1) as f64,
+        params.fractal_type
+    );
 }
 
 /// Budget du GMP pur des familles sans perturbation : Σ itérations des pixels

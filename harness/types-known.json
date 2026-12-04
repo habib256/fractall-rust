@@ -4,32 +4,32 @@
   "8:Buffalo:home": {
    "max_frac": 0.015,
    "measured": 0.012945,
-   "reason": "famille à pliage Mandelbrot-like : suivi de fiabilité en opt-in (FRACTALL_RELIABILITY_STD=all : 28 → 2 px faux, rendu ×2)"
+   "reason": "famille à pliage Mandelbrot-like : NON suivie par défaut, suivi en opt-in (FRACTALL_RELIABILITY_STD=all : 28 → 2 px faux, rendu ×2)"
   },
   "13:BurningShip:home": {
    "max_frac": 0.015,
    "measured": 0.012686,
-   "reason": "famille à pliage Mandelbrot-like : suivi de fiabilité en opt-in (FRACTALL_RELIABILITY_STD=all : 29 → 4 px faux, rendu ×3,5)"
+   "reason": "famille à pliage Mandelbrot-like : NON suivie par défaut, suivi en opt-in (FRACTALL_RELIABILITY_STD=all : 29 → 4 px faux, rendu ×3,5)"
   },
   "8:Buffalo:edge": {
-   "max_frac": 0.90,
+   "max_frac": 0.9,
    "measured": 0.859873,
-   "reason": "bord ×4096 d'une famille à pliage : 98 % de pixels signalés, au-delà du budget de 2 % — f64 gardé sans avertissement"
+   "reason": "bord ×4096 d'une famille à pliage NON suivie par défaut (suivi en opt-in FRACTALL_RELIABILITY_STD=all) — aucun signalement, aucun avertissement"
   },
   "13:BurningShip:edge": {
    "max_frac": 0.88,
    "measured": 0.832685,
-   "reason": "bord ×4096 d'une famille à pliage : au-delà du budget de 2 % — f64 gardé sans avertissement (opt-in all : 214 → 85 px faux, rendu ×5)"
+   "reason": "bord ×4096 d'une famille à pliage NON suivie par défaut — aucun avertissement (opt-in all : 214 → 85 px faux, rendu ×5)"
   },
   "18:PerpendicularBurningShip:edge": {
    "max_frac": 0.88,
    "measured": 0.837104,
-   "reason": "bord ×4096 d'une famille à pliage : 98 % de pixels signalés, au-delà du budget de 2 % — f64 gardé sans avertissement"
+   "reason": "bord ×4096 : 98 % de pixels signalés, au-delà du budget de 2 % du mode Budgeted — f64 gardé, avertissement stderr depuis le 2026-12-04"
   },
   "19:Celtic:edge": {
    "max_frac": 0.87,
    "measured": 0.825472,
-   "reason": "bord ×4096 d'une famille à pliage : au-delà du budget de 2 % — f64 gardé sans avertissement (opt-in all : 350 → 116 px faux, rendu ×8)"
+   "reason": "bord ×4096 d'une famille à pliage NON suivie par défaut — aucun avertissement (opt-in all : 350 → 116 px faux, rendu ×8)"
   },
   "10:BarnsleyMandelbrot:edge": {
    "max_frac": 0.74,
