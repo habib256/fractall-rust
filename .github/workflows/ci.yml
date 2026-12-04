@@ -54,3 +54,75 @@ jobs:
       # intrinsèque. Un harness qui ment coûte des heures (leçon G2).
       - name: Harness guard tests (python)
         run: python3 scripts/test_harness_guard.py
+
+      # Axes INTRINSÈQUES du harness (truth, wisdom, types — ni F3 ni OpenEXR) :
+      # le rendu de production jugé contre le tier dd et le GMP pur sur les 33
+      # types, ~2 min sur 4 cœurs. Sans cette étape le scorecard n'était
+      # rejoué qu'à la main : le 2026-12-04 l'axe `types` plantait à HEAD
+      # depuis deux jours (format .fmap v2 des densités) derrière un
+      # SCORECARD « aucun gap » vieux de 19 commits.
+      # `--gate 1` = échec sur un gap de CORRECTION seulement, ou sur un axe
+      # qui n'a rien jugé. La vitesse d'un runner partagé n'est pas un gate.
+      - name: Build release binaries (harness)
+        run: cargo build --release --locked
+
+      - name: Harness score (tier micro, gate correction)
+        run: python3 scripts/harness.py score --tier micro --no-rebuild --gate 1
+
+      - name: Scorecard → résumé du job
+        if: always()
+        run: |
+          if [ -f SCORECARD.md ]; then cat SCORECARD.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Upload scorecard
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scorecard-micro
+          path: |
+            SCORECARD.md
+            harness/history/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # Les releases sont compilées en `target-cpu=x86-64` (cf. release.yml), le
+  # job ci-dessus et tout poste de développement en `native` : ce que les
+  # utilisateurs exécutent n'était testé nulle part. Deux défauts sont passés
+  # par cet angle mort — SIGILL AVX-512 de la v0.8.2, `mul_add` en appel libm
+  # (×2 sur les étages dd/qd). Ce job rejoue les tests sur le binaire baseline,
+  # avec les noyaux AVX2+FMA aiguillés à l'exécution (défaut) PUIS sans
+  # (`FRACTALL_SIMD_DISPATCH=0` : chemin Dekker des CPU sans FMA).
+  test-baseline:
+    name: Tests baseline x86-64 (cible des releases)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: -C target-cpu=x86-64
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install native dependencies (GMP / MPFR / MPC)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgmp-dev libmpfr-dev libmpc-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-ubuntu-baseline
+          cache-targets: "false"
+
+      - name: Unit tests (lib, baseline)
+        run: cargo test --release --locked --lib
+
+      - name: Golden image tests (baseline, dispatch AVX2+FMA à l'exécution)
+        run: cargo test --release --locked --test golden_images
+
+      - name: Golden image tests (baseline, sans dispatch — chemin sans FMA)
+        env:
+          FRACTALL_SIMD_DISPATCH: "0"
+        run: cargo test --release --locked --test golden_images

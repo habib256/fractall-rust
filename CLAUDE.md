@@ -53,8 +53,24 @@ Prérequis natifs : GMP / MPFR / MPC (pour `rug`).
 - **QA perturbation vs GMP** (`fractall-quality`) : compare le chemin
   perturbation au rendu GMP pur pixel-par-pixel. Voir §Quality plus bas.
 
-CI : `.github/workflows/ci.yml` (unit + golden sur push/PR, ubuntu,
-gmp/mpfr/mpc). Extension du corpus golden à venir (cf. TODO G6).
+CI : `.github/workflows/ci.yml` (push/PR, ubuntu, gmp/mpfr/mpc), deux jobs :
+- `test` (natif) — unit + golden + navigation profonde + verrous du harness,
+  puis **`harness.py score --tier micro --no-rebuild --gate 1`** (~2 min) :
+  les axes intrinsèques truth / wisdom / types rejoués à chaque push,
+  scorecard en résumé du job et en artefact. `--gate N` = code de sortie 1 sur
+  un gap de sévérité ≤ N **ou** sur un axe de correction demandé qui n'a jugé
+  aucun cas (`gaps.gate_failures`, fonction pure verrouillée). ⚠️ Gate 1
+  seulement : la vitesse d'un runner partagé n'est pas un gate.
+- `test-baseline` (`RUSTFLAGS=-C target-cpu=x86-64`, la cible des releases) —
+  unit + goldens, puis goldens avec `FRACTALL_SIMD_DISPATCH=0` (chemin des
+  CPU sans FMA). Ce que les utilisateurs exécutent n'était testé nulle part.
+
+⚠️ **Le scorecard versionné ne prouve rien sur `HEAD`** : le 2026-12-04 l'axe
+`types` plantait depuis deux jours (lecteur `.fmap` du harness ignorant la
+version 2 des densités) derrière un `SCORECARD.md` « aucun gap » vieux de 19
+commits. Tout changement de format lu par `scripts/harnesslib` (`.fmap`,
+lignes `[FRACTALL]` / `[WISDOM]`) se vérifie par un `score --tier micro`.
+Extension du corpus golden à venir (cf. TODO G6).
 
 **Release** : `.github/workflows/release.yml` (tag `v*` ou lancement manuel) →
 `dist/` via `.github/scripts/package.sh`. 4 cibles : linux-x86_64-glibc2.27

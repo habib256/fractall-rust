@@ -292,6 +292,13 @@ cycle INTERNE (avant/après un patch) ; `quick` reste le score de référence
 avant commit, `standard` la confirmation d'une affirmation de vitesse.
 `--axes` restreint encore (`--tier micro --axes types`).
 
+**Gate CI** (2026-12-04) : `score --gate N` sort en code 1 s'il reste un gap
+de sévérité ≤ N, ou si un axe de correction demandé (`precision`, `truth`,
+`wisdom`, `types`) n'a jugé AUCUN cas — un axe vide n'est pas un succès. La
+CI lance `score --tier micro --no-rebuild --gate 1` à chaque push. Une
+exception Python du harness est journalisée `harness_error` et retire le
+breadcrumb : elle ne met plus le cas en vol en quarantaine « OOM probable ».
+
 ### Leviers — où gagner quand aucun gap ne le dit (`levers`, 2026-11-19)
 Un gap est un DÉFAUT ; « aucun gap » veut dire que rien n'a régressé, pas que
 le moteur est optimal. La section **Leviers** du scorecard (et

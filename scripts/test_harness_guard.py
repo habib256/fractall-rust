@@ -118,6 +118,7 @@ def run():
     run_wisdom_axis()
     run_levers()
     run_types_axis()
+    run_gate()
 
     print("\nTOUS LES TESTS PASSENT ✅")
 
@@ -672,6 +673,78 @@ def run_types_axis():
            and "quality" not in micro["axes"] and "types" in micro["axes"]
            and "wisdom" in micro["axes"],
            "tier micro : petites images, axes essentiels (cycle d'A/B léger)")
+
+
+def run_gate():
+    """Verrous du gate CI (`score --gate N`) : il échoue sur un gap de
+    correction, ignore ce qui est moins grave que son seuil, et refuse un axe
+    demandé qui n'a rien jugé."""
+    print("\n== gate CI ==")
+    ok_case = {"status": "ok", "verdict": "PASS"}
+    def card(gaps, axes=("truth",), truth=None):
+        return {"meta": {"axes": list(axes)}, "gaps": gaps,
+                "truth": {"cases": {"a": ok_case} if truth is None else truth}}
+    g1 = {"axis": "truth", "case": "e50", "metric": "diff_px", "value": 3,
+          "severity": 1, "note": "pixels faux"}
+    g3 = {**g1, "axis": "speed", "severity": 3}
+    _check(gaps_mod.gate_failures(card([]), 1) == [],
+           "gate : card sans gap et axe jugé → vert")
+    _check(len(gaps_mod.gate_failures(card([g1, g3]), 1)) == 1,
+           "gate 1 : seul le gap de correction fait échouer")
+    _check(len(gaps_mod.gate_failures(card([g1, g3]), 3)) == 2,
+           "gate 3 : la vitesse compte aussi")
+    _check(gaps_mod.gate_failures(card([g3]), 1) == [],
+           "gate 1 : un gap de vitesse seul ne fait pas échouer")
+    _check(len(gaps_mod.gate_failures(card([], truth={}), 1)) == 1,
+           "gate : axe demandé sans aucun cas → échec (pas un succès vide)")
+    _check(len(gaps_mod.gate_failures(
+               card([], truth={"a": {"status": "timeout"}}), 1)) == 1,
+           "gate : axe dont tous les cas sont hors délai → échec")
+    _check(gaps_mod.gate_failures(card([], axes=("speed",), truth={}), 1) == [],
+           "gate : un axe NON demandé n'est pas exigé")
+    # lecteur .fmap : les deux versions écrites par io/fmap.rs (la v2 densité,
+    # arrivée le 2026-12-02, faisait planter l'axe types sur un IndexError).
+    import struct, zlib
+    with tempfile.TemporaryDirectory() as d:
+        raw = struct.pack("<4I", 7, 8, 9, 10)
+        blob = zlib.compress(raw)
+        v1 = Path(d) / "v1.fmap"
+        v1.write_bytes(b"FMAP" + struct.pack("<II", 1, 2) + b"{}"
+                       + struct.pack("<I", 1) + bytes([0])
+                       + struct.pack("<QQ", len(raw), len(blob)) + blob)
+        _check(axes_precision.read_fmap_iterations(v1) == [7, 8, 9, 10],
+               "fmap v1 : canal itérations relu")
+        payload = json.dumps([{}, {"width": 2, "height": 1,
+                                   "channels": [[1, 2], [10, 20], [100, 200]]}]
+                             ).encode()
+        v2 = Path(d) / "v2.fmap"
+        v2.write_bytes(b"FMAP" + struct.pack("<IQ", 2, len(payload)) + payload)
+        _check(axes_precision.read_fmap_iterations(v2) == [111, 222],
+               "fmap v2 (densité) : somme des histogrammes par pixel")
+        v9 = Path(d) / "v9.fmap"
+        v9.write_bytes(b"FMAP" + struct.pack("<I", 9) + b"\0" * 32)
+        try:
+            axes_precision.read_fmap_iterations(v9)
+            refused = False
+        except ValueError:
+            refused = True
+        _check(refused, "fmap de version inconnue : erreur explicite, pas un "
+                        "IndexError")
+    # une exception du harness n'est pas un crash du moteur
+    with tempfile.TemporaryDirectory() as d:
+        _use_tmp(Path(d))
+        guard.INFLIGHT = Path(d) / "inflight.json"
+        guard.journal_begin("types", "16:Buddhabrot:home")
+        guard.clear_inflight_after_harness_error(IndexError("index out of range"))
+        _check(not guard.INFLIGHT.exists(),
+               "erreur du harness : breadcrumb retiré")
+        _check(guard.check_stale_inflight() is None
+               and guard.reconcile_quarantine_from_journal() == []
+               and guard.load_quarantine() == {},
+               "erreur du harness : journalisée, JAMAIS de quarantaine")
+    args = harnesslib_cli.build_parser().parse_args(
+        ["score", "--tier", "micro", "--gate", "1"])
+    _check(args.gate == 1, "gate : option --gate du sous-commande score")
 
 
 if __name__ == "__main__":
