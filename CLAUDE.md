@@ -120,9 +120,20 @@ technique via `--wisdom-bench` isolé).
 automatique quand l'alternative rapide rend autre chose, et justesse du
 plafond choisi par la sonde d'itérations contre le rendu à 4N), **types**
 (les 33 types : vue d'accueil + vue de bord ×4096 figées dans
-`harness/type-scenes.json`, vitesse en ns/pixel·itération et juge GMP à
-convergence vérifiée — un écart à juge non convergé est `CHAOS`, pas un
-gap). Cycle d'A/B léger : `score --tier micro` (128², axes
+`harness/type-scenes.json`, vitesse en ns/pixel·itération et juge GMP **par
+pixel** : quand 256 b ≠ 512 b sur la scène, un troisième rendu à 1024 b
+départage et la production est jugée sur les seuls pixels où les trois
+s'accordent sur un compte FINI ; `CHAOS` = moins de 5 % de pixels décidés).
+⚠️ Jusqu'au 2026-12-04 un juge non convergé sur la scène ENTIÈRE valait
+`CHAOS` et ne produisait aucun gap : 11 scènes cachaient ainsi des défauts
+décidables — Multibrot bord (juge convergé dès 512 b sur 85 % de la scène,
+production fausse sur 74 % des pixels décidés), Buffalo et Burning Ship à
+l'ACCUEIL (1,3 % de pixels décidés faux à 5000 it.). Les FAIL assumés
+(suivi en opt-in, budget dépassé, type sans suivi) vivent dans
+`harness/types-known.json` avec un plafond : listés en sévérité 4 dessous,
+gap de correction au-delà — le gate CI attrape la régression sans que le
+défaut soit masqué. ⚠️ Un accord des juges AU PLAFOND ne décide rien (orbite
+chaotique bornée qui fuit) : ces pixels sont comptés à part (« fuites »). Cycle d'A/B léger : `score --tier micro` (128², axes
 speed/truth/wisdom/types/profile). Sans gap, la
 liste de travail est la section **Leviers** du scorecard (`harness.py
 levers` : temps mesuré trié par ce qui le consomme).

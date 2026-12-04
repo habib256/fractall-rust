@@ -666,6 +666,48 @@ def run_types_axis():
     _check(sev({**base, "verdict": "CHAOS", "judge_frac": 0.8}) is None,
            "types : scène chaotique → aucun gap")
     _check(sev({"status": "timeout"}) == 2, "types : rendu hors délai → robustesse")
+    # juge PAR PIXEL : une scène dont le juge ne converge pas en entier est
+    # jugée sur ses pixels décidés, plus étiquetée CHAOS en bloc.
+    cap = 100
+    prod = [10, 11, 99, 100, 50, 100]
+    j256 = [10, 12, 100, 100, 40, 100]
+    j512 = [10, 12, 100, 100, 41, 100]
+    d = T.classify_pixels(prod, [j256, j512], cap)
+    _check(d == {"decided_escaped": 2, "wrong_escaped": 1, "decided_capped": 3,
+                 "leak": 1, "undecided": 1, "levels": 2},
+           "types : décidés évadés / décidés plafonnés (fuites) / indécis")
+    big = {"decided_escaped": 2000, "wrong_escaped": 26, "decided_capped": 500,
+           "leak": 0, "undecided": 60, "levels": 3}
+    _check(T.scene_verdict(0.03, None, False, 0.02, big, 2560) == "FAIL",
+           "types : juge partiel, 1,3 % des décidés faux → FAIL (plus CHAOS)")
+    _check(T.scene_verdict(0.03, None, False, 0.02,
+                           {**big, "wrong_escaped": 0}, 2560) == "PASS",
+           "types : juge partiel, décidés tous justes → PASS")
+    _check(T.scene_verdict(0.9, None, False, 0.8,
+                           {**big, "decided_escaped": 40}, 2560) == "CHAOS",
+           "types : trop peu de pixels décidés → CHAOS (rien n'est jugé)")
+    _check(T.scene_verdict(0.9, None, False, 0.8, {**big, "levels": 1}, 2560)
+           == "CHAOS", "types : un seul barreau de juge ne décide rien")
+    def sevk(known, wrong=26):
+        c = {**base, "verdict": "FAIL", "judge_frac": 0.02,
+             "decided": {**big, "wrong_escaped": wrong}}
+        card = {"meta": {}, "types": {"cases": {"13:BurningShip:home": c}}}
+        return T.types_gaps(card, known)[0]
+    k = {"13:BurningShip:home": {"max_frac": 0.015, "reason": "opt-in"}}
+    _check(sevk({})["severity"] == 1 and sevk({})["metric"] == "decided_frac",
+           "types : FAIL sur pixels décidés, non enregistré → correction")
+    _check(sevk(k)["severity"] == 4 and "CONNU" in sevk(k)["note"],
+           "types : défaut connu sous son plafond → listé, sévérité 4")
+    _check(sevk(k, wrong=80)["severity"] == 1
+           and "AGGRAVÉ" in sevk(k, wrong=80)["note"],
+           "types : défaut connu AGGRAVÉ au-delà du plafond → correction")
+    known = T.load_known()
+    scenes = {f"{t}:{v['name']}:{w}" for t, v in sc.items()
+              for w in ("home", "edge")}
+    _check(known and all(n in scenes and 0 < e["max_frac"] <= 1
+                         and e["measured"] <= e["max_frac"] and e.get("reason")
+                         for n, e in known.items()),
+           "types-known.json : scènes existantes, plafond ≥ mesure, raison")
     _check(T.ns_per_px_iter(1.0, 1000.0, 1000, 4) == 4000.0,
            "types : ns par pixel·itération·thread")
     micro = config.tier_config("micro")

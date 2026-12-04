@@ -1,0 +1,45 @@
+{
+ "note": "Défauts de correction CONNUS de l'axe types (harness.py score). Une scène listée reste FAIL au scorecard et dans les gaps (sévérité 4) tant que sa fraction de pixels faux — parmi les pixels décidés par l'échelle du juge GMP 256/512/1024 b — ne dépasse pas max_frac ; au-delà elle redevient un gap de correction (sévérité 1, gate CI). Retirer une entrée quand le défaut est corrigé. Mesures du 2026-12-04, 64×40, 5000 itérations.",
+ "cases": {
+  "8:Buffalo:home": {
+   "max_frac": 0.015,
+   "measured": 0.012945,
+   "reason": "famille à pliage Mandelbrot-like : suivi de fiabilité en opt-in (FRACTALL_RELIABILITY_STD=all : 28 → 2 px faux, rendu ×2)"
+  },
+  "13:BurningShip:home": {
+   "max_frac": 0.015,
+   "measured": 0.012686,
+   "reason": "famille à pliage Mandelbrot-like : suivi de fiabilité en opt-in (FRACTALL_RELIABILITY_STD=all : 29 → 4 px faux, rendu ×3,5)"
+  },
+  "8:Buffalo:edge": {
+   "max_frac": 0.90,
+   "measured": 0.859873,
+   "reason": "bord ×4096 d'une famille à pliage : 98 % de pixels signalés, au-delà du budget de 2 % — f64 gardé sans avertissement"
+  },
+  "13:BurningShip:edge": {
+   "max_frac": 0.88,
+   "measured": 0.832685,
+   "reason": "bord ×4096 d'une famille à pliage : au-delà du budget de 2 % — f64 gardé sans avertissement (opt-in all : 214 → 85 px faux, rendu ×5)"
+  },
+  "18:PerpendicularBurningShip:edge": {
+   "max_frac": 0.88,
+   "measured": 0.837104,
+   "reason": "bord ×4096 d'une famille à pliage : 98 % de pixels signalés, au-delà du budget de 2 % — f64 gardé sans avertissement"
+  },
+  "19:Celtic:edge": {
+   "max_frac": 0.87,
+   "measured": 0.825472,
+   "reason": "bord ×4096 d'une famille à pliage : au-delà du budget de 2 % — f64 gardé sans avertissement (opt-in all : 350 → 116 px faux, rendu ×8)"
+  },
+  "10:BarnsleyMandelbrot:edge": {
+   "max_frac": 0.74,
+   "measured": 0.69112,
+   "reason": "type fuyant : 99 % de pixels signalés, 97 % au-delà du dd et du budget GMP — f64 gardé AVEC avertissement stderr"
+  },
+  "23:Multibrot:edge": {
+   "max_frac": 0.79,
+   "measured": 0.744832,
+   "reason": "puissance non entière (hors bytecode) : AUCUN suivi de fiabilité — le juge converge dès 512 b sur 85 % de la scène"
+  }
+ }
+}
