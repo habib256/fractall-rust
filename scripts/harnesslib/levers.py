@@ -17,6 +17,8 @@ de pistes, pas un budget. Chaque levier porte la commande qui l'ouvre.
 
 from __future__ import annotations
 
+from .axes_types import NO_JUDGE
+
 MIN_SECS = 0.05      # sous ce temps, rien à gagner de mesurable
 MIN_SHARE = 0.10     # une phase < 10 % de son cas n'est pas un levier
 
@@ -124,6 +126,17 @@ def _types_levers(card: dict) -> list[dict]:
     for name, c in (card.get("types", {}).get("cases") or {}).items():
         secs = c.get("secs")
         if c.get("status") == "ok" and secs and secs >= MIN_SECS:
+            if c.get("type") in NO_JUDGE:
+                # vectoriel / densité / Lyapunov : la sortie n'est pas un
+                # compte d'itérations, un « ns/pixel·itération » y est un
+                # nombre sans unité (0,015 ns sur un histogramme de densité).
+                out.append(_lever(
+                    secs, "types", name,
+                    "rendu d'un type sans compte d'itérations (vectoriel, "
+                    "densité, Lyapunov)",
+                    "`harness.py hotspots` sur la scène : pas de ns/px·it "
+                    "comparable aux types escape-time"))
+                continue
             out.append(_lever(
                 secs, "types", name,
                 f"rendu `{c.get('path')}` — {c.get('ns_px_iter')} "

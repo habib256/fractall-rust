@@ -97,6 +97,11 @@
 //! est suivi par une borne ELLIPSOÏDALE (matrice hermitienne 2×2 transportée
 //! par le jacobien exact, phases comprises) : bord ×4096 2 → 0 pixel faux,
 //! 7,6 % signalés, étage dd dédié (état `(z, y)`).
+//!
+//! **Multibrot demi-entier** (2026-12-04, `d = k + ½`, k ≥ 2) : dérivée
+//! exacte `d·|z|^(d−1)`, coupure de `√z` (saut borné, pixel signalé) — cf.
+//! [`multibrot_half_f64`]. Accueil : 4 → 0 pixel faux ; le bord ×4096 reste
+//! en majorité au-delà du qd (orbites bornées chaotiques, `diag_multibrot_edge`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -146,7 +151,17 @@ fn plan_for(params: &FractalParams, mode: ReliabilityMode, scope_off: bool) -> O
             | FractalType::MandelbrotSin
             | FractalType::JuliaSin
             | FractalType::Phoenix
+            | FractalType::Multibrot
+            | FractalType::MultibrotJulia
     ) {
+        return None;
+    }
+    // Multibrot : seule la puissance DEMI-entière k + ½ (k ≥ 2) est suivie ;
+    // puissances entières = bytecode (suivi du path standard), autres = non
+    // suivies.
+    if matches!(params.fractal_type, FractalType::Multibrot | FractalType::MultibrotJulia)
+        && tracked_half_power(params).is_none()
+    {
         return None;
     }
     // La correction recalcule le point depuis le centre HP (plan Mu) et ne
@@ -227,11 +242,128 @@ pub fn iterate_tracked(params: &FractalParams, z_pixel: Complex64) -> (u32, Comp
             params.iteration_max,
             params.bailout,
         ),
+        FractalType::Multibrot => multibrot_half_f64(
+            params.seed,
+            z_pixel,
+            tracked_half_power(params).unwrap_or(2),
+            0.0,
+            pixel_error(params, z_pixel),
+            params.iteration_max,
+            params.bailout,
+        ),
+        FractalType::MultibrotJulia => multibrot_half_f64(
+            z_pixel,
+            params.seed,
+            tracked_half_power(params).unwrap_or(2),
+            pixel_error(params, z_pixel),
+            0.0,
+            params.iteration_max,
+            params.bailout,
+        ),
         _ => {
             let e = pixel_error(params, z_pixel);
             barnsley_f64(z_pixel, z_pixel, e, e, params.iteration_max, params.bailout)
         }
     }
+}
+
+/// Puissance Multibrot suivie : `Some(k)` si `d = k + ½` avec `k ≥ 2`, même
+/// test que la boucle de production (`iterations::multibrot` : d « entier » à
+/// 1e-10 près ⇒ autre boucle). `k ≥ 2` : la borne du multiplicateur
+/// `d·(|z| + E)^(d−1)` s'écrit par convexité de `t^(d−1)` (d − 1 ≥ 1,5) sans
+/// racine de `E` ; pour d = 1,5 (concave) il faudrait `√E` dans la chaîne.
+pub(crate) fn tracked_half_power(params: &FractalParams) -> Option<u32> {
+    let d = params.formula.multibrot_power;
+    if (d - d.round()).abs() < 1e-10 {
+        return None;
+    }
+    crate::fractal::iterations::half_integer_power(d).filter(|&k| k >= 2)
+}
+
+/// Plancher additif des bornes Multibrot (majorant, donc sûr) : vers un
+/// point fixe nul (graine Julia nulle) la borne décroîtrait jusqu'aux
+/// sous-normaux ; couvre aussi l'erreur absolue des racines près de 0.
+const MB_FLOOR: f64 = 1e-290;
+
+/// Multibrot à puissance DEMI-entière `d = k + ½` f64 tracé :
+/// `z' = z^k·√z + c` (opérations, ordre, sortie non finie et raccourci de
+/// cycle de `iterations::multibrot` / `multibrot_julia`).
+///
+/// Propagation, autour du `ẑ` CALCULÉ (`a = |ẑ|`, `E < E_MAX_NL` en début
+/// de pas, sinon le pixel est déjà signalé) :
+/// - hors coupure, `F(z) = z^d` est analytique sur le disque `B(ẑ, E)` et
+///   `|F(z*) − F(ẑ)| ≤ E·d·(a + E)^(d−1)` — module de la dérivée EXACTE ;
+///   par convexité de `t^(d−1)` (d − 1 ≥ 1,5) :
+///   `(a + E)^(d−1) ≤ a^(d−1) + E·(d − 1)·(a + E_MAX_NL)^(d−2)` — aucune
+///   racine dans la chaîne de `E` (les racines ne dépendent que de `ẑ`) ;
+/// - **coupure** (axe réel négatif, branche principale de `√z`) : si le
+///   disque `B(ẑ, E)` touche `{x < 0, y = 0}` (test majorant
+///   `|ŷ| ≤ E ∧ x̂ < E`), le vrai point peut être de l'autre côté — saut
+///   `2|z|^d` : on ne garde que `|F(z*)| + |F(ẑ)| ≤ 2(a + E)^d`, qui emballe
+///   la borne (pixel signalé) sauf près de 0 où le saut est négligeable ;
+/// - arrondis : `√z` ≤ 3,75u par composante, `k` produits complexes ≤ √5u
+///   chacun (comptés 2·U64), somme ≤ u·|z'|, erreur du point `e_c`.
+fn multibrot_half_f64(
+    z0: Complex64,
+    c: Complex64,
+    k: u32,
+    e0: f64,
+    e_c: f64,
+    iteration_max: u32,
+    bailout: f64,
+) -> (u32, Complex64, bool) {
+    use crate::fractal::iterations::cpow_half_int;
+    let b2 = bailout * bailout;
+    let two_r_emax_sq = (2.0 * bailout + E_MAX_NL) * (2.0 * bailout + E_MAX_NL);
+    let kf = k as f64;
+    let ki = k as i32;
+    let d = kf + 0.5;
+    // Erreur relative de ẑ^d calculé (cf. doc), avec marge du second ordre.
+    let rho = (6.0 + 2.0 * kf) * U64;
+    // Arrondis du calcul de la borne (racines, puissances ≤ k produits).
+    let margin = 1.0 + (64.0 + 4.0 * kf) * U64;
+    let d_d1 = d * (d - 1.0);
+    let mut z = z0;
+    let mut n2 = z.norm_sqr();
+    let mut i = 0u32;
+    let mut cyc = crate::fractal::cycle::CycleCut::<2>::new();
+    let mut e = e0;
+    let mut bad = start_undetermined(n2, e0, bailout);
+    while i < iteration_max && n2 < b2 {
+        let z_pow = cpow_half_int(z, k);
+        if !z_pow.re.is_finite() || !z_pow.im.is_finite() {
+            bad = true;
+            break;
+        }
+        let zp = z;
+        let n2p = n2;
+        z = z_pow + c;
+        i += 1;
+        n2 = z.norm_sqr();
+        if !bad {
+            let a = n2p.sqrt();
+            let rnd = rho * (z_pow.re.abs() + z_pow.im.abs())
+                + U64 * (z.re.abs() + z.im.abs())
+                + e_c
+                + MB_FLOOR;
+            let prop = if zp.im.abs() <= e && zp.re < e {
+                let t = a + e;
+                2.0 * t.powi(ki) * t.sqrt()
+            } else {
+                let ae = a + E_MAX_NL;
+                // Hors de la chaîne de `e` : ne dépend que de ẑ.
+                let p1 = d * a.powi(ki - 1) * a.sqrt();
+                let p2 = d_d1 * ae.powi(ki - 2) * ae.sqrt();
+                e * (p1 + e * p2)
+            };
+            e = (prop + rnd) * margin;
+            if sq_bound_unreliable(n2, b2, two_r_emax_sq, e * e) {
+                bad = true;
+            }
+        }
+        cyc.observe_each(&mut i, iteration_max, [z.re, z.im]);
+    }
+    (i, z, bad)
 }
 
 /// Borne de l'arrondi du point f64 du pixel par rapport au point exact du
@@ -897,6 +1029,77 @@ fn barnsley_dd_step(z: Cdd, e: f64, c: Cdd, e_c: f64) -> (Cdd, f64, f64) {
     (zn, if e2 < E_MAX { e2 } else { f64::INFINITY }, zn.abs_hi())
 }
 
+/// Racine carrée double-double d'un réel ≥ 0 : un pas de Newton depuis la
+/// racine f64 (`s² ` exact par `two_prod`), erreur relative ~2⁻¹⁰⁵.
+#[inline(always)]
+pub(crate) fn dd_sqrt(x: Dd) -> Dd {
+    if !(x.hi > 0.0) {
+        return Dd::ZERO;
+    }
+    let s = x.hi.sqrt();
+    let r = x.sub(Dd::from_f64(s).sqr());
+    Dd::from_f64(s).add(Dd::from_f64(r.hi / (2.0 * s)))
+}
+
+/// Racine carrée complexe double-double, branche PRINCIPALE, même forme
+/// algébrique que `iterations::csqrt_principal`.
+#[inline(always)]
+fn csqrt_dd(z: Cdd) -> Cdd {
+    let (x, y) = (z.re, z.im);
+    if x.hi == 0.0 && y.hi == 0.0 {
+        return Cdd { re: Dd::ZERO, im: y };
+    }
+    let r = dd_sqrt(x.sqr().add(y.sqr()));
+    let t = dd_sqrt(r.add(x.abs()).mul_f64(0.5));
+    let q = y.div(t.mul_f64(2.0));
+    if x.hi >= 0.0 {
+        Cdd { re: t, im: q }
+    } else {
+        Cdd { re: q.abs(), im: if y.hi.is_sign_negative() { t.neg() } else { t } }
+    }
+}
+
+/// `z^k·√z` en double-double (k ≥ 2), branche principale.
+#[inline(always)]
+fn multibrot_dd_pow(z: Cdd, k: u32) -> Cdd {
+    let s = csqrt_dd(z);
+    let mut zk = z.sqr();
+    for _ in 2..k {
+        zk = zk.mul(z);
+    }
+    s.mul(zk)
+}
+
+/// Erreur relative (unités [`UDD`]) de `z^k·√z` calculé par
+/// [`multibrot_dd_step`] : racine `MB_SQRT_ERR`, plus 4 par produit complexe
+/// et 2 de marge — vérifiée contre MPFR (`multibrot_power_dd_qd_match_mpfr`).
+pub(crate) const MB_SQRT_ERR: f64 = 8.0;
+
+/// Un pas Multibrot demi-entier double-double tracé : `z' = z^k·√z + c`,
+/// `(z', E', |z'|)` — même propagation que [`multibrot_half_f64`] (dérivée
+/// exacte `d·(a + E)^(d−1)`, saut `2(a + E)^d` si le disque touche la
+/// coupure), racines prises directement (l'étage n'est pas borné par la
+/// chaîne de `E`).
+#[inline(always)]
+fn multibrot_dd_step(z: Cdd, e: f64, c: Cdd, k: u32, e_c: f64) -> (Cdd, f64, f64) {
+    let f = multibrot_dd_pow(z, k);
+    let zn = f.add(c);
+    let ki = k as i32;
+    let d = k as f64 + 0.5;
+    // |ẑ| majoré (parties hautes : ~2⁻⁵¹ relatif).
+    let a = z.abs_hi() * (1.0 + 1e-14);
+    let t = a + e;
+    let cut = z.im.hi.abs() <= e + z.im.lo.abs() && z.re.hi < e + z.re.lo.abs();
+    let prop = if cut {
+        2.0 * t.powi(ki) * t.sqrt()
+    } else {
+        d * e * t.powi(ki - 1) * t.sqrt()
+    };
+    let rho = (MB_SQRT_ERR + 4.0 * k as f64 + 2.0) * UDD;
+    let rnd = rho * a.powi(ki) * a.sqrt() + UDD * (f.abs_hi() + c.abs_hi()) + e_c + MB_FLOOR;
+    (zn, (prop + rnd) * (1.0 + 1e-12), zn.abs_hi())
+}
+
 /// Étage double-double (voies entrelacées, tous les types suivis).
 /// `points` : point exact de chaque pixel, arrondi en dd.
 fn dd_stage(params: &FractalParams, points: &[(Dd, Dd)]) -> Option<Vec<(u32, Complex64, bool)>> {
@@ -954,6 +1157,16 @@ fn dd_stage(params: &FractalParams, points: &[(Dd, Dd)]) -> Option<Vec<(u32, Com
             };
             Some(dd_lanes_par(&pts(), zero, false, n, r, step))
         }
+        FractalType::Multibrot => {
+            let k = tracked_half_power(params)?;
+            let step = move |z: Cdd, e: f64, c: Cdd| multibrot_dd_step(z, e, c, k, UDD * c.abs_hi());
+            Some(dd_lanes_par(&pts(), seed_c, false, n, r, step))
+        }
+        FractalType::MultibrotJulia => {
+            let k = tracked_half_power(params)?;
+            let step = move |z: Cdd, e: f64, _: Cdd| multibrot_dd_step(z, e, seed_c, k, 0.0);
+            Some(dd_lanes_par(&pts(), seed_c, true, n, r, step))
+        }
         // État à deux composantes (z, y) : étage dédié (`scalar_phoenix`).
         FractalType::Phoenix => Some(crate::render::scalar_phoenix::dd_stage(points, n, r)),
         _ => None,
@@ -1005,6 +1218,39 @@ pub fn correct(
         return Some(());
     }
     let t = std::time::Instant::now();
+    // Multibrot demi-entier : un pixel signalé resté au PLAFOND en f64 est
+    // une orbite bornée CHAOTIQUE (la coupure de √z replie le plan comme les
+    // familles à pliage) — sensibilité 2²⁰⁰-2³⁵⁰ mesurée sur le bord ×4096
+    // (`diag_multibrot_edge`) : ni le dd ni le qd n'en certifient aucun, le
+    // GMP 256 b ≡ 512 b y rend en général le même plafond. Quand ils sont
+    // plus nombreux que le plafond en pixels de l'escalade GMP (qui seule
+    // pourrait les certifier), seuls les pixels ÉVADÉS sont tentés (même
+    // règle que `StdCorrection::Budgeted`) et les plafonnés gardent leur
+    // compte f64 — sur une vue d'accueil (peu de plafonnés signalés) toute la
+    // chaîne s'applique : un plafonné f64 peut vraiment s'évader (128×80 :
+    // un pixel faux sinon).
+    let escaped_only: Vec<usize>;
+    let flagged: &[usize] =
+        if matches!(params.fractal_type, FractalType::Multibrot | FractalType::MultibrotJulia) {
+            let cap = params.iteration_max;
+            let capped = flagged.iter().filter(|&&i| iterations[i] >= cap).count();
+            if rel::gmp_escalation_allowed(capped, iterations.len(), rel::reliability_gmp_max_fraction()) {
+                flagged
+            } else {
+                escaped_only = flagged.iter().copied().filter(|&i| iterations[i] < cap).collect();
+                if perf_enabled() {
+                    eprintln!(
+                        "[RELIABILITY-SCALAR] {capped} flagged pixels at the cap kept (bounded chaotic orbits, over the GMP ceiling)"
+                    );
+                }
+                if escaped_only.is_empty() {
+                    return Some(());
+                }
+                &escaped_only
+            }
+        } else {
+            flagged
+        };
     let prec = compute_perturbation_precision_bits(params);
     let cx = parse_at(prec, &params.center_x_hp, params.center_x);
     let cy = parse_at(prec, &params.center_y_hp, params.center_y);
@@ -1200,6 +1446,11 @@ mod tests {
         // Bord Phoenix plus dur que la scène de l'axe (×4096 : 2 pixels faux
         // à 64×40 seulement) : 5 pixels faux sans suivi.
         (FractalType::Phoenix, Some((0.629583796356445, -0.523261146274227, 30907.369550505096))),
+        // Multibrot d = 2,5 (défaut) : scènes de l'axe `types` (clés 23, 29).
+        (FractalType::Multibrot, None),
+        (FractalType::Multibrot, Some((-0.484954833984375, -0.594500732421875, 4096.0))),
+        (FractalType::MultibrotJulia, None),
+        (FractalType::MultibrotJulia, Some((0.720672607421875, -0.734710693359375, 4096.0))),
     ];
 
     fn scene_params(ft: FractalType, view: Option<(f64, f64, f64)>, w: usize, h: usize) -> FractalParams {
@@ -1257,7 +1508,9 @@ mod tests {
                 }
                 // Bord Barnsley Mandelbrot : CHAOS (juge 256 b ≠ 512 b sur
                 // 73 % des pixels) — tout signaler y est la bonne réponse.
-                if !(ft == FractalType::BarnsleyMandelbrot && view.is_some()) {
+                // Bord Multibrot : orbites bornées chaotiques et transitoires
+                // de sensibilité 2¹⁰⁰-2³⁵⁰ (`diag_multibrot_edge`) — idem.
+                if !(matches!(ft, FractalType::BarnsleyMandelbrot | FractalType::Multibrot) && view.is_some()) {
                     assert!(flagged < w * h / 2, "{ft:?} {view:?} : {flagged} signalés");
                 }
             }
@@ -1272,7 +1525,17 @@ mod tests {
         // Julia Sin : aucun pixel faux à cette taille (1 à 128×80, corrigé —
         // `diag_julia_sin_wrong`) : rien à verrouiller contre le GMP. Bord
         // Barnsley Mandelbrot : juge non convergé (CHAOS), pas un juge.
-        let judged = |ft: FractalType| !matches!(ft, FractalType::JuliaSin | FractalType::BarnsleyMandelbrot);
+        // Multibrot : bord au-delà du qd pour la plupart des pixels, verrou
+        // dédié (`multibrot_tracking_matches_gmp`).
+        let judged = |ft: FractalType| {
+            !matches!(
+                ft,
+                FractalType::JuliaSin
+                    | FractalType::BarnsleyMandelbrot
+                    | FractalType::MultibrotJulia
+                    | FractalType::Multibrot
+            )
+        };
         for &(ft, view) in SCENES.iter().filter(|s| s.1.is_some() && judged(s.0)) {
             let (w, h) = (64usize, 40usize);
             let mut p = scene_params(ft, view, w, h);
@@ -1447,7 +1710,9 @@ mod tests {
     /// majorité (sinon l'étage ne sert à rien).
     #[test]
     fn qd_stage_agrees_with_gmp_beyond_dd() {
-        let judged = |ft: FractalType| !matches!(ft, FractalType::JuliaSin | FractalType::BarnsleyMandelbrot);
+        let judged = |ft: FractalType| {
+            !matches!(ft, FractalType::JuliaSin | FractalType::BarnsleyMandelbrot | FractalType::MultibrotJulia)
+        };
         for &(ft, view) in SCENES.iter().filter(|s| s.1.is_some() && judged(s.0)) {
             let (w, h) = (96usize, 60usize);
             let mut p = scene_params(ft, view, w, h);
@@ -1483,7 +1748,255 @@ mod tests {
             }
             eprintln!("{ft:?} : {} au-delà du dd, {ok} réglés par le qd, {wrong} ≠ GMP", beyond.len());
             assert_eq!(wrong, 0, "{ft:?} : pixels qd « fiables » ≠ GMP");
-            assert!(2 * ok >= beyond.len(), "{ft:?} : le qd n'en règle que {ok}/{}", beyond.len());
+            // Multibrot : la plupart des pixels au-delà du dd sont des orbites
+            // bornées chaotiques (sensibilité > 2²⁰⁰) — le qd n'en règle qu'un
+            // tiers, mais tous justes.
+            if ft != FractalType::Multibrot {
+                assert!(2 * ok >= beyond.len(), "{ft:?} : le qd n'en règle que {ok}/{}", beyond.len());
+            }
+        }
+    }
+
+    /// `z^k·√z` dd et qd contre MPFR 512 b (branche principale de
+    /// `mpc_sqrt`) : erreur relative ≤ 1/8 de la borne déclarée
+    /// (`MB_SQRT_ERR + 4k + 2` unités), des deux côtés de la coupure et à
+    /// tous les modules.
+    #[test]
+    fn multibrot_power_dd_qd_match_mpfr() {
+        use rug::Complex;
+        const P: u32 = 512;
+        let (mut worst_dd, mut worst_qd) = (0.0f64, 0.0f64);
+        for k in [2u32, 3, 5] {
+            for i in 0..4000u32 {
+                let t = i as f64;
+                let mag = 10f64.powi((i % 9) as i32 - 5) * (1.0 + (t * 0.37).sin().abs());
+                let ang = (t * 2.399963) % (2.0 * std::f64::consts::PI) - std::f64::consts::PI;
+                let (x, y) = (mag * ang.cos(), mag * ang.sin());
+                // Partie basse non nulle (point dd/qd générique).
+                let gx = Float::with_val(P, x) + Float::with_val(P, x * 1.1e-17 * (t * 0.7).cos());
+                let gy = Float::with_val(P, y) + Float::with_val(P, y * 0.9e-17 * (t * 0.3).sin());
+                let gz = Complex::with_val(P, (gx.clone(), gy.clone()));
+                let mut want = Complex::with_val(P, gz.sqrt_ref());
+                for _ in 0..k {
+                    want *= &gz;
+                }
+                let wabs = Float::with_val(P, want.abs_ref()).to_f64();
+                let err = |re: Float, im: Float| {
+                    let d = Complex::with_val(P, (re, im)) - &want;
+                    Float::with_val(P, d.abs_ref()).to_f64() / wabs
+                };
+                let zd = Cdd { re: dd_from_gmp(&gx), im: dd_from_gmp(&gy) };
+                let fd = multibrot_dd_pow(zd, k);
+                let ed = err(
+                    Float::with_val(P, fd.re.hi) + fd.re.lo,
+                    Float::with_val(P, fd.im.hi) + fd.im.lo,
+                );
+                worst_dd = worst_dd.max(ed / ((MB_SQRT_ERR + 4.0 * k as f64 + 2.0) * UDD));
+                let zq = Cqd { re: qd_from_gmp(&gx), im: qd_from_gmp(&gy) };
+                let fq = crate::render::scalar_qd::multibrot_qd_pow(zq, k);
+                let eq = err(fq.re.to_float(P), fq.im.to_float(P));
+                let uq = crate::render::scalar_qd::UQ;
+                worst_qd = worst_qd.max(eq / ((MB_SQRT_ERR + 4.0 * k as f64 + 2.0) * uq));
+            }
+        }
+        eprintln!("multibrot z^k·√z : pire erreur / borne : dd {worst_dd:.5}, qd {worst_qd:.5}");
+        assert!(worst_dd < 0.125, "dd : {worst_dd}");
+        assert!(worst_qd < 0.125, "qd : {worst_qd}");
+    }
+
+    /// Multibrot d = 2,5, scènes de l'axe `types` (64×40, 5000 itérations) :
+    /// accueil — 4 pixels faux sans suivi, aucun avec ; bord ×4096 — la
+    /// majorité des pixels est au-delà du qd (non corrigeable sous budget),
+    /// mais tout pixel que la correction CHANGE a le compte du GMP 512 b.
+    #[test]
+    fn multibrot_tracking_matches_gmp() {
+        let (w, h) = (64usize, 40usize);
+        let mut p = scene_params(FractalType::Multibrot, None, w, h);
+        p.iteration_max = 5000;
+        let prod = crate::render::render_escape_time(&p);
+        let mut g = p.clone();
+        g.engine.algorithm_mode = AlgorithmMode::ReferenceGmp;
+        g.engine.use_gmp = true;
+        let gmp = crate::render::render_escape_time(&g);
+        // Juge convergé seulement (256 b ≡ 512 b : 2 pixels de bord ne le
+        // sont pas à cette taille).
+        g.engine.precision_bits = 512;
+        let gmp2 = crate::render::render_escape_time(&g);
+        let raw: Vec<u32> = scene_points(&p, w, h).iter().map(|&zp| iterate_point(&p, zp).iteration).collect();
+        let judged = |v: &[u32]| {
+            (0..w * h).filter(|&k| gmp.iterations[k] == gmp2.iterations[k] && v[k] != gmp.iterations[k]).count()
+        };
+        let (wrong, raw_wrong) = (judged(&prod.iterations), judged(&raw));
+        eprintln!("Multibrot accueil : {raw_wrong} pixels faux sans suivi, {wrong} avec");
+        assert!(raw_wrong >= 3, "accueil sans pixel faux à corriger ({raw_wrong})");
+        assert_eq!(wrong, 0, "accueil : {wrong} pixels ≠ GMP pur (sans suivi : {raw_wrong})");
+
+        let edge = Some((-0.484954833984375, -0.594500732421875, 4096.0));
+        let mut p = scene_params(FractalType::Multibrot, edge, w, h);
+        p.iteration_max = 5000;
+        let pts = scene_points(&p, w, h);
+        let prod = crate::render::render_escape_time(&p);
+        let mut gp = p.clone();
+        gp.engine.precision_bits = 512;
+        let g = crate::fractal::gmp::MpcParams::from_params(&gp);
+        let (mut changed, mut changed_wrong, mut fixed) = (0, 0, 0);
+        for (k, &zp) in pts.iter().enumerate() {
+            let r = iterate_point(&p, zp).iteration;
+            if r == prod.iterations[k] {
+                continue;
+            }
+            let (t, _) = crate::fractal::gmp::iterate_point_mpc(
+                &g,
+                &crate::fractal::gmp::complex_from_xy(512, Float::with_val(512, zp.re), Float::with_val(512, zp.im)),
+            );
+            changed += 1;
+            changed_wrong += (t != prod.iterations[k]) as usize;
+            fixed += (t != r) as usize;
+        }
+        eprintln!("Multibrot bord : {changed} pixels corrigés ({fixed} faux en f64), dont {changed_wrong} ≠ GMP 512 b");
+        assert!(changed >= 50, "bord : correction quasi vide ({changed})");
+        assert_eq!(changed_wrong, 0, "bord : pixels corrigés ≠ GMP 512 b");
+    }
+
+    /// Seules les puissances demi-entières k + ½, k ≥ 2, sont suivies
+    /// (entières = bytecode, autres = boucle `powf` non suivie).
+    #[test]
+    fn multibrot_tracking_scope() {
+        let mut p = default_params_for_type(FractalType::Multibrot, 32, 20);
+        assert_eq!(plan_for(&p, ReliabilityMode::Escalate, false), Some(true));
+        for (d, tracked) in [(2.5, true), (3.5, true), (1.5, false), (2.0, false), (2.7, false)] {
+            p.formula.multibrot_power = d;
+            assert_eq!(plan_for(&p, ReliabilityMode::Escalate, false).is_some(), tracked, "d = {d}");
+        }
+    }
+
+    /// Coupure de `√z` : un point dont l'orbite passe sur l'axe réel négatif à
+    /// portée d'erreur est signalé ; son symétrique loin de la coupure ne
+    /// l'est pas.
+    #[test]
+    fn multibrot_branch_cut_is_flagged() {
+        let mut p = default_params_for_type(FractalType::MultibrotJulia, 32, 20);
+        p.iteration_max = 50;
+        p.seed = Complex64::new(0.0, 0.0);
+        let (_, _, bad) = iterate_tracked(&p, Complex64::new(-0.9, 1e-18));
+        assert!(bad, "point sur la coupure non signalé");
+        let (_, _, bad) = iterate_tracked(&p, Complex64::new(0.9, 1e-18));
+        assert!(!bad, "point loin de la coupure signalé");
+    }
+
+    /// Diagnostic du bord Multibrot : pour chaque pixel, log₂ du produit des
+    /// multiplicateurs EXACTS `d·|z|^(d−1)` le long de l'orbite GMP 512 b
+    /// (sensibilité réelle), comptes GMP 256/512, f64, signalement, et
+    /// verdict des étages dd/qd. `--ignored diag_multibrot_edge --nocapture`.
+    #[test]
+    #[ignore]
+    fn diag_multibrot_edge() {
+        use rug::Complex;
+        let (w, h) = (64usize, 40usize);
+        let view = Some((-0.484954833984375, -0.594500732421875, 4096.0));
+        let mut p = scene_params(FractalType::Multibrot, view, w, h);
+        p.iteration_max = 5000;
+        let pts = scene_points(&p, w, h);
+        let k = tracked_half_power(&p).unwrap();
+        let d = k as f64 + 0.5;
+        let gmp_count = |zp: Complex64, prec: u32| -> (u32, f64, u32) {
+            let c = Complex::with_val(prec, (zp.re, zp.im));
+            let mut z = Complex::with_val(prec, (0.0, 0.0));
+            let (mut lg, mut i, mut near_cut) = (0.0f64, 0u32, 0u32);
+            while i < p.iteration_max {
+                let zr = z.real().to_f64();
+                let zi = z.imag().to_f64();
+                if zr * zr + zi * zi >= p.bailout * p.bailout {
+                    break;
+                }
+                let a = (zr * zr + zi * zi).sqrt();
+                if a > 0.0 {
+                    lg += (d * a.powf(d - 1.0)).log2();
+                }
+                if zr < 0.0 && zi.abs() < 1e-3 * a {
+                    near_cut += 1;
+                }
+                let s = Complex::with_val(prec, z.sqrt_ref());
+                let mut zk = z.clone();
+                for _ in 1..k {
+                    zk *= &z;
+                }
+                z = s * zk + &c;
+                i += 1;
+            }
+            (i, lg, near_cut)
+        };
+        let flagged: Vec<usize> = (0..pts.len()).filter(|&i| iterate_tracked(&p, pts[i]).2).collect();
+        let fpts: Vec<Complex64> = flagged.iter().map(|&i| pts[i]).collect();
+        let dd = dd_stage(&p, &dd_points(&fpts)).unwrap();
+        let qpts: Vec<Cqd> = fpts
+            .iter()
+            .map(|z| Cqd {
+                re: crate::fractal::perturbation::qd::Qd::from_f64(z.re),
+                im: crate::fractal::perturbation::qd::Qd::from_f64(z.im),
+            })
+            .collect();
+        let qd = qd_stage(&p, &qpts).unwrap();
+        let mut rows = Vec::new();
+        for (n, &idx) in flagged.iter().enumerate() {
+            let zp = pts[idx];
+            let (g256, _, _) = gmp_count(zp, 256);
+            let (g512, lg, nc) = gmp_count(zp, 512);
+            let f = iterate_tracked(&p, zp).0;
+            rows.push((idx, f, g256, g512, lg, nc, dd[n].2, qd[n].2, qd[n].0));
+        }
+        let cap = p.iteration_max;
+        let mut hist = std::collections::BTreeMap::<(bool, bool, bool, bool, i64), usize>::new();
+        for r in &rows {
+            let conv = r.2 == r.3;
+            let bucket = ((r.4 / 50.0).floor() as i64) * 50;
+            *hist.entry((r.3 == cap, conv, r.6, r.7, bucket)).or_default() += 1;
+        }
+        eprintln!("signalés {} / {}", flagged.len(), pts.len());
+        eprintln!("(capé512, 256==512, dd_ok, qd_ok, log2Π≥) : nombre");
+        for (k2, v) in &hist {
+            eprintln!("{k2:?} : {v}");
+        }
+        let wrong_unflagged = (0..pts.len())
+            .filter(|i| !flagged.contains(i))
+            .filter(|&i| iterate_tracked(&p, pts[i]).0 != gmp_count(pts[i], 512).0)
+            .count();
+        eprintln!("non signalés faux : {wrong_unflagged}");
+        let near: usize = rows.iter().filter(|r| r.5 > 0).count();
+        eprintln!("signalés passant près de la coupure : {near}");
+    }
+
+    /// Pixels ≠ GMP 256 b (et 512 b) de la production Multibrot, avec et sans
+    /// suivi, accueil et bord : `--ignored diag_multibrot_wrong --nocapture`.
+    #[test]
+    #[ignore]
+    fn diag_multibrot_wrong() {
+        for (view, w, h) in [
+            (None, 64usize, 40usize),
+            (None, 128, 80),
+            (Some((-0.484954833984375, -0.594500732421875, 4096.0)), 64, 40),
+        ] {
+            let mut p = scene_params(FractalType::Multibrot, view, w, h);
+            p.iteration_max = 5000;
+            let prod = crate::render::render_escape_time(&p);
+            let mut g = p.clone();
+            g.engine.algorithm_mode = AlgorithmMode::ReferenceGmp;
+            g.engine.use_gmp = true;
+            let gmp = crate::render::render_escape_time(&g);
+            g.engine.precision_bits = 512;
+            let gmp2 = crate::render::render_escape_time(&g);
+            let raw: Vec<u32> = scene_points(&p, w, h).iter().map(|&zp| iterate_point(&p, zp).iteration).collect();
+            let conv: Vec<bool> = gmp.iterations.iter().zip(&gmp2.iterations).map(|(a, b)| a == b).collect();
+            let count = |v: &[u32]| (0..w * h).filter(|&k| conv[k] && v[k] != gmp.iterations[k]).count();
+            let capped_wrong = (0..w * h)
+                .filter(|&k| conv[k] && prod.iterations[k] != gmp.iterations[k] && raw[k] == p.iteration_max)
+                .count();
+            eprintln!(
+                "{view:?} {w}×{h} : décidés {} ; faux sans suivi {} ; avec {} (dont plafonnés f64 {capped_wrong})",
+                conv.iter().filter(|&&c| c).count(),
+                count(&raw),
+                count(&prod.iterations)
+            );
         }
     }
 

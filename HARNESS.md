@@ -274,14 +274,37 @@ le plus juste sur TOUS les types, l'axe `types`
   90, Multibrot non entier 85, Mandelbrot Sin 58, contre 3-6 pour les
   familles bytecode par lots) ; alimente les leviers.
 - **Correction** : production contre `--algorithm gmp` à 64×40. Un écart
-  déclenche un second juge à 512 b : juges discordants ⇒ `CHAOS` (frontière
-  hirsute des familles à pliage, non comparable, aucun gap) ; juges
-  concordants ⇒ la production est FAUSSE (sév. 1). Types sans juge GMP
-  (vectoriels, densités, Lyapunov) : déterminisme + non-platitude.
+  déclenche un second juge à 512 b ; juges concordants sur la scène ⇒ la
+  production est FAUSSE (sév. 1). Juges discordants ⇒ **juge par pixel**
+  (2026-12-04) : troisième rendu à 1024 b, puis `classify_pixels` —
+  *décidé évadé* (les trois juges rendent le même compte fini), *décidé
+  plafonné* (tous au plafond : ne décide rien, une orbite chaotique bornée
+  peut fuir — écarts comptés en « fuites », hors verdict), *indécis*. Le
+  verdict porte sur la fraction de pixels faux parmi les décidés évadés
+  (mêmes seuils PASS/WARN/FAIL) ; `CHAOS` seulement si la scène en décide
+  moins de 5 % (ou 64 pixels). Types sans juge GMP (vectoriels, densités,
+  Lyapunov) : déterminisme + non-platitude.
+- **Défauts connus** (`harness/types-known.json`) : `{scène: {max_frac,
+  measured, reason}}`. Un FAIL enregistré reste FAIL au tableau et figure
+  dans les gaps en sévérité 4 tant que sa fraction ≤ `max_frac` ; au-delà il
+  redevient sévérité 1 (« AGGRAVÉ ») et fait échouer `--gate 1`. Corriger un
+  défaut = retirer son entrée. Ne JAMAIS y inscrire un FAIL nouveau sans
+  l'avoir expliqué (raison obligatoire, verrouillée).
 
 Premier passage (2026-11-19, 128×80) : Tricorn bord 2,5 % et Barnsley Julia
 bord 5 % de pixels faux à juge convergé ; Buffalo / Burning Ship / Celtic /
 Perp. BS / Barnsley M en `CHAOS`.
+
+Passage du 2026-12-04 (juge par pixel) : **11 `CHAOS` → 0** — 8 FAIL
+(Buffalo et Burning Ship accueil 1,3 % de pixels décidés faux ; bords Buffalo
+/ Burning Ship / Perp. BS / Celtic 83-86 %, Barnsley M 69 %, Multibrot
+74 %), 2 WARN (Celtic accueil 0,47 %, Multibrot accueil 0,19 %), 1 PASS
+(Barnsley M accueil). L'étiquette `CHAOS` cachait des défauts décidables :
+sur Multibrot bord le juge converge dès 512 b sur 85 % de la scène. Mesuré
+le même jour : `FRACTALL_RELIABILITY_STD=all` ramène l'accueil Buffalo de 28
+à 2 px faux (rendu ×2), Burning Ship 29 → 4 (×3,5), Celtic 10 → 4 (×3,6) ;
+sur les bords il laisse 85-116 px faux pour ×5-8. Coût harness : micro
+2 min 12 → 2 min 52.
 
 ### Tier `micro` — le cycle d'un A/B (2026-11-19)
 `harness.py score --tier micro` : images 128² (scènes 128×80, juge 64×40),
@@ -291,6 +314,13 @@ la résolution ; seul le chrono des cas < 60 ms devient du bruit. C'est le
 cycle INTERNE (avant/après un patch) ; `quick` reste le score de référence
 avant commit, `standard` la confirmation d'une affirmation de vitesse.
 `--axes` restreint encore (`--tier micro --axes types`).
+
+**Gate CI** (2026-12-04) : `score --gate N` sort en code 1 s'il reste un gap
+de sévérité ≤ N, ou si un axe de correction demandé (`precision`, `truth`,
+`wisdom`, `types`) n'a jugé AUCUN cas — un axe vide n'est pas un succès. La
+CI lance `score --tier micro --no-rebuild --gate 1` à chaque push. Une
+exception Python du harness est journalisée `harness_error` et retire le
+breadcrumb : elle ne met plus le cas en vol en quarantaine « OOM probable ».
 
 ### Leviers — où gagner quand aucun gap ne le dit (`levers`, 2026-11-19)
 Un gap est un DÉFAUT ; « aucun gap » veut dire que rien n'a régressé, pas que

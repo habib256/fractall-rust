@@ -284,6 +284,11 @@ fn split_direct_results(
 ) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
     let mut fixed = Vec::with_capacity(tried.len());
     let mut rest = Vec::new();
+    if perf_enabled() {
+        let ok: u64 = tried.iter().filter(|r| r.reliable).map(|r| r.iteration as u64).sum();
+        let ko: u64 = tried.iter().filter(|r| !r.reliable).map(|r| r.iteration as u64).sum();
+        eprintln!("[DIRECT-STAGE] kept_iters={ok} refused_iters={ko} (iterations done before the stage gave up)");
+    }
     for (&idx, r) in flagged.iter().zip(tried) {
         if r.reliable {
             fixed.push((idx, r.iteration, r.z));
@@ -328,9 +333,73 @@ pub(crate) fn direct_qd_pixels(
     split_direct_results(flagged, tried)
 }
 
-/// Étages DIRECTS d'une correction : double-double puis quad-double
-/// (`FRACTALL_DIRECT_QD=0` coupe le second). Renvoie `(pixels garantis,
-/// pixels à recalculer en GMP)`.
+/// Étage triple-double DIRECT (~159 bits) : comme [`direct_qd_pixels`],
+/// entre le double-double et le quad-double. Le dd abandonne les pixels d'un
+/// bord parabolique à 84-87 % de leur orbite : la plupart n'ont besoin que de
+/// quelques dizaines de bits de plus, au prix td plutôt qu'au prix qd.
+pub(crate) fn direct_td_pixels(
+    params: &FractalParams,
+    phase: &crate::fractal::bytecode::Phase,
+    cx: &Float,
+    cy: &Float,
+    dc_ctx: &DcGmpContext,
+    flagged: &[usize],
+) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
+    use crate::fractal::bytecode::direct_simd::{self, Td};
+    use crate::fractal::bytecode::direct_dd as ddd;
+    let width = params.width.max(1) as usize;
+    let is_julia = crate::fractal::bytecode::Formula::is_julia_for(params.fractal_type);
+    let seed = (Td::from_f64(params.seed.re), Td::from_f64(params.seed.im));
+    let points: Vec<(Td, Td)> = flagged
+        .par_iter()
+        .map(|&idx| {
+            let (re, im) = direct_point(cx, cy, dc_ctx, idx, width);
+            (ddd::td_from_gmp(&re), ddd::td_from_gmp(&im))
+        })
+        .collect();
+    let tried: Vec<ddd::DirectDdResult> = points
+        .par_chunks(direct_chunk(points.len()))
+        .flat_map_iter(|ch| {
+            direct_simd::direct_td_lanes(phase, ch, seed, is_julia, params.iteration_max, params.bailout)
+        })
+        .collect();
+    split_direct_results(flagged, tried)
+}
+
+/// Étages directs AU-DELÀ du double-double : triple-double puis quad-double
+/// (`FRACTALL_DIRECT_TD=0` / `FRACTALL_DIRECT_QD=0` coupent l'un ou
+/// l'autre). Renvoie `(pixels garantis, pixels à recalculer en GMP, temps td,
+/// pixels garantis par le td)`.
+pub(crate) fn direct_beyond_dd_pixels(
+    params: &FractalParams,
+    phase: &crate::fractal::bytecode::Phase,
+    cx: &Float,
+    cy: &Float,
+    dc_ctx: &DcGmpContext,
+    flagged: &[usize],
+) -> (Vec<(usize, u32, Complex64)>, Vec<usize>, std::time::Duration, usize) {
+    use crate::fractal::bytecode::direct_dd;
+    let t = Instant::now();
+    let (mut fixed, rest) = if !flagged.is_empty() && direct_dd::direct_td_enabled() {
+        direct_td_pixels(params, phase, cx, cy, dc_ctx, flagged)
+    } else {
+        (Vec::new(), flagged.to_vec())
+    };
+    let t_td = t.elapsed();
+    let n_td = fixed.len();
+    let rest = if !rest.is_empty() && direct_dd::direct_qd_enabled() {
+        let (fq, rq) = direct_qd_pixels(params, phase, cx, cy, dc_ctx, &rest);
+        fixed.extend(fq);
+        rq
+    } else {
+        rest
+    };
+    (fixed, rest, t_td, n_td)
+}
+
+/// Étages DIRECTS d'une correction : double-double, triple-double puis
+/// quad-double (`FRACTALL_DIRECT_TD=0` / `FRACTALL_DIRECT_QD=0` coupent les
+/// deux derniers). Renvoie `(pixels garantis, pixels à recalculer en GMP)`.
 pub(crate) fn direct_stages(
     params: &FractalParams,
     phase: &crate::fractal::bytecode::Phase,
@@ -344,22 +413,21 @@ pub(crate) fn direct_stages(
     let t_dd = t.elapsed();
     let n_dd = fixed.len();
     let t = Instant::now();
-    let rest = if !rest.is_empty() && crate::fractal::bytecode::direct_dd::direct_qd_enabled() {
-        let (fq, rq) = direct_qd_pixels(params, phase, cx, cy, dc_ctx, &rest);
-        fixed.extend(fq);
-        rq
-    } else {
-        rest
-    };
+    let (more, rest, t_td, n_td) = direct_beyond_dd_pixels(params, phase, cx, cy, dc_ctx, &rest);
+    fixed.extend(more);
     if perf_enabled() {
+        let n_qd = fixed.len() - n_dd - n_td;
         eprintln!(
-            "[DIRECT] px={} dd_kept={} dd={:.3}s qd_kept={} qd_kept_iters={} qd={:.3}s rest={}",
+            "[DIRECT] px={} dd_kept={} dd={:.3}s td_kept={} td_kept_iters={} td={:.3}s qd_kept={} qd_kept_iters={} qd={:.3}s rest={}",
             flagged.len(),
             n_dd,
             t_dd.as_secs_f64(),
-            fixed.len() - n_dd,
-            fixed[n_dd..].iter().map(|f| f.1 as u64).sum::<u64>(),
-            t.elapsed().as_secs_f64(),
+            n_td,
+            fixed[n_dd..n_dd + n_td].iter().map(|f| f.1 as u64).sum::<u64>(),
+            t_td.as_secs_f64(),
+            n_qd,
+            fixed[n_dd + n_td..].iter().map(|f| f.1 as u64).sum::<u64>(),
+            (t.elapsed() - t_td).as_secs_f64(),
             rest.len()
         );
     }
@@ -2004,7 +2072,8 @@ pub fn render_perturbation_with_cache(
         if !dd_unreliable.is_empty()
             && !params.engine.find_nucleus
             && effective_pixel_size(params) >= SHALLOW_DD_PIXEL
-            && crate::fractal::bytecode::direct_dd::direct_qd_enabled()
+            && (crate::fractal::bytecode::direct_dd::direct_qd_enabled()
+                || crate::fractal::bytecode::direct_dd::direct_td_enabled())
             && shallow_direct_enabled()
         {
             if let Some(phase) = direct_dd_phase(params, true) {
@@ -2021,7 +2090,10 @@ pub fn render_perturbation_with_cache(
                     let dc_ctx = DcGmpContext::new(params, prec);
                     let t_q = Instant::now();
                     let n_in = dd_unreliable.len();
-                    let (fixed, rest) = direct_qd_pixels(params, &phase, &cx, &cy, &dc_ctx, &dd_unreliable);
+                    // Triple-double puis quad-double (mêmes interrupteurs que
+                    // `direct_stages`).
+                    let (fixed, rest, _, _) =
+                        direct_beyond_dd_pixels(params, &phase, &cx, &cy, &dc_ctx, &dd_unreliable);
                     if cancel.load(Ordering::Relaxed) {
                         return None;
                     }

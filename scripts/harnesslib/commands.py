@@ -25,7 +25,7 @@ from .config import (
 )
 from .gaps import (
     compute_gaps, load_adjudications, load_wisdom_adjudications,
-    self_speed_ratio, sort_gaps,
+    gate_failures, self_speed_ratio, sort_gaps,
 )
 from .guard import (
     check_stale_inflight, default_mem_limit_mb, journal_begin, journal_end,
@@ -207,6 +207,15 @@ def cmd_score(args) -> None:
     print(f"✓ scorecard : {SCORECARD.relative_to(REPO)}")
     _print_gaps(card["gaps"])
     print_levers(card["levers"])
+    if getattr(args, "gate", None) is not None:
+        failures = gate_failures(card, args.gate)
+        if failures:
+            print(f"\n❌ GATE (sévérité ≤ {args.gate}) : {len(failures)} "
+                  f"raison(s)")
+            for f in failures:
+                print(f"   - {f}")
+            sys.exit(1)
+        print(f"\n✓ gate (sévérité ≤ {args.gate}) : rien à signaler")
 
 def cmd_render(args) -> None:
     """Régénère SCORECARD.md (gaps recalculés vs baseline courante) depuis un
