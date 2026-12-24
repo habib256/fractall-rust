@@ -80,19 +80,43 @@ pub fn thumb_channels(map: &FractalMap, max_h: u32) -> (u32, u32, Vec<u32>, Vec<
     (tw as u32, th as u32, iterations, zs)
 }
 
-pub fn density_thumb(map: &FractalMap, max_h: u32) -> Option<(crate::fractal::density::DensityOutput, crate::fractal::density_params::DensityPresentation)> {
-    let source=map.density.as_ref()?;
-    let h=max_h.min(source.height).max(1);
-    let w=((source.width as f64/source.height as f64*h as f64).round() as u32).max(1);
-    let mut out=source.clone(); out.width=w;out.height=h;
-    out.channels=source.channels.iter().map(|channel| (0..w*h).map(|i| {
-        let x=(((i%w) as f64+0.5)*source.width as f64/w as f64) as u32;
-        let y=(((i/w) as f64+0.5)*source.height as f64/h as f64) as u32;
-        channel[(y.min(source.height-1)*source.width+x.min(source.width-1)) as usize]
-    }).collect()).collect();
-    let mut presentation=map.params.density_presentation.clone();
-    if presentation.locked_reference.is_none() {presentation.locked_reference=Some(source.references());}
-    Some((out,presentation))
+pub fn density_thumb(
+    map: &FractalMap,
+    max_h: u32,
+) -> Option<(
+    crate::fractal::density::DensityOutput,
+    crate::fractal::density_params::DensityPresentation,
+)> {
+    let source = map.density.as_ref()?;
+    let h = max_h.min(source.height).max(1);
+    let w = ((source.width as f64 / source.height as f64 * h as f64).round() as u32).max(1);
+    // Downsample directly into the small planes. Cloning the source first
+    // would transiently duplicate every full-size histogram.
+    let mut channels: Vec<_> = source.channels.iter()
+        .map(|_| Vec::with_capacity(w as usize * h as usize))
+        .collect();
+    for j in 0..h {
+        let y = ((j as f64 + 0.5) * source.height as f64 / h as f64) as u32;
+        for i in 0..w {
+            let x = ((i as f64 + 0.5) * source.width as f64 / w as f64) as u32;
+            let index = y.min(source.height - 1) as usize * source.width as usize
+                + x.min(source.width - 1) as usize;
+            for (dst, src) in channels.iter_mut().zip(&source.channels) {
+                dst.push(src[index]);
+            }
+        }
+    }
+    let out = crate::fractal::density::DensityOutput {
+        width: w,
+        height: h,
+        channels,
+        groups: source.groups.clone(),
+        counters: source.counters.clone(),
+        identity: source.identity.clone(),
+    };
+    let mut presentation = map.params.density_presentation.clone();
+    presentation.locked_reference.get_or_insert_with(|| source.references());
+    Some((out, presentation))
 }
 
 /// Réduit un buffer RGB (3 octets/px) vers une miniature de hauteur ≤ `max_h`

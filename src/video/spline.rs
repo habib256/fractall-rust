@@ -66,10 +66,7 @@ impl Dynamic {
     pub fn as_constant(&self) -> Option<f64> {
         match self {
             Dynamic::Constant(v) => Some(*v),
-            Dynamic::Spline(sp) => {
-                let v0 = sp.knots[0].1;
-                sp.knots.iter().all(|&(_, v)| v == v0).then_some(v0)
-            }
+            Dynamic::Spline(sp) => sp.constant,
         }
     }
 
@@ -119,6 +116,7 @@ pub struct MonotoneCubic {
     knots: Vec<(f64, f64)>,
     /// Tangentes aux nœuds.
     tangents: Vec<f64>,
+    constant: Option<f64>,
 }
 
 impl MonotoneCubic {
@@ -169,7 +167,10 @@ impl MonotoneCubic {
                 *t = 0.0;
             }
         }
-        Self { knots, tangents: m }
+        // Avoid rescanning a long flat prefix at every output frame.
+        let first = knots[0].1;
+        let constant = knots.iter().all(|&(_, v)| v == first).then_some(first);
+        Self { knots, tangents: m, constant }
     }
 
     fn eval(&self, t: f64) -> f64 {

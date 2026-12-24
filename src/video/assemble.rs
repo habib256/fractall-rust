@@ -3,9 +3,8 @@
 //! Zoom continu `z(t) = 2^(v·t)` : la frame à la position `p = k + log2(z)`
 //! échantillonne la keyframe `k` (fenêtre centrale 1/z) et blende la keyframe
 //! `k+1` (fenêtre 2/z, là où elle couvre) avec un poids `z − 1` — le schéma
-//! trilinear de DeepDrill (`shaders/scalers/trilinear.glsl`). Bilinéaire CPU
-//! + rayon : déterministe, testable en CI, largement assez rapide (2 taps par
-//! pixel de sortie).
+//! trilinear de DeepDrill (`shaders/scalers/trilinear.glsl`). Filtrage par
+//! surface des pixels en réduction et bilinéaire en agrandissement.
 //!
 //! Sorties : pipe stdin vers ffmpeg (`-f rawvideo -pix_fmt rgb24`) ou dossier
 //! de frames PNG (`--frames-dir`, fallback sans ffmpeg).
@@ -21,12 +20,12 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use rayon::prelude::*;
+use super::filter::interpolate_into;
 
 use super::spline::Dynamic;
 use super::{
-    keyframe_params, keyframe_path, lighting, map_fingerprint, render_dimensions, Manifest,
-    validate_project_keyframes,
+    keyframe_params, keyframe_path, lighting, render_dimensions, validate_project_keyframes,
+    Manifest,
 };
 use crate::fractal::OutColoringMode;
 use crate::io::fmap::{load_fmap, FractalMap};
@@ -58,26 +57,22 @@ const MAX_TIMELINE_SAMPLES: usize = 10_000_000;
 /// Valide la timeline et retourne son nombre de frames sans allouer le
 /// vecteur des positions. Utilisé dès `plan` pour échouer avant le rendu des
 /// keyframes.
-pub(crate) fn timeline_sample_count(
-    n: u32,
-    fps: u32,
-    velocity: &Dynamic,
-) -> Result<usize, String> {
+pub(crate) fn timeline_sample_count(n: f64, fps: u32, velocity: &Dynamic) -> Result<usize, String> {
     if fps == 0 {
         return Err("fps must be > 0".into());
     }
     let samples = if let Some(v) = velocity.as_constant() {
-        if v <= 0.0 {
+        if !v.is_finite() || v <= 0.0 {
             return Err(format!(
                 "constant velocity {v} <= 0: the video would never move forward (use a spline for backward segments)"
             ));
         }
-        let intervals = n as f64 * fps as f64 / v;
+        let intervals = n * fps as f64 / v;
         if !intervals.is_finite() {
             return Err("timeline duration is not finite".into());
         }
         let total = intervals.floor();
-        let reaches_end = total / fps as f64 * v >= n as f64;
+        let reaches_end = total / fps as f64 * v >= n;
         total + if reaches_end { 1.0 } else { 2.0 }
     } else {
         let t_end = velocity.end_time().ok_or("spline has no end time")?;
@@ -103,22 +98,15 @@ pub(crate) fn timeline_sample_count(
 ///   `p += v(t+dt/2)·dt`, clamp [0, n] (une vélocité négative recule, façon
 ///   wobble DeepDrill).
 pub fn timeline(n: u32, fps: u32, velocity: &Dynamic) -> Result<Vec<f64>, String> {
-    let sample_count = timeline_sample_count(n, fps, velocity)?;
-    let n_f = n as f64;
+    timeline_to(f64::from(n), fps, velocity)
+}
+
+pub(crate) fn timeline_to(n_f: f64, fps: u32, velocity: &Dynamic) -> Result<Vec<f64>, String> {
+    let sample_count = timeline_sample_count(n_f, fps, velocity)?;
     if let Some(v) = velocity.as_constant() {
-        if v <= 0.0 {
-            return Err(format!(
-                "constant velocity {v} <= 0: the video would never move forward (use a spline for backward segments)"
-            ));
-        }
-        let total = (n_f * fps as f64 / v).floor() as usize;
-        let mut positions: Vec<f64> = Vec::with_capacity(sample_count);
-        positions.extend((0..=total)
-            .map(|f| ((f as f64 / fps as f64) * v).min(n_f))
-        );
-        if positions.last().copied().unwrap_or(0.0) < n_f {
-            positions.push(n_f);
-        }
+        let mut positions = Vec::with_capacity(sample_count);
+        positions.extend((0..sample_count - 1).map(|f| (f as f64 / fps as f64) * v));
+        positions.push(n_f);
         return Ok(positions);
     }
     let t_end = velocity.end_time().expect("spline ⇒ end_time");
@@ -138,36 +126,6 @@ pub fn timeline(n: u32, fps: u32, velocity: &Dynamic) -> Result<Vec<f64>, String
 // Interpolation
 // ---------------------------------------------------------------------------
 
-#[inline]
-fn bilinear(src: &[u8], w: usize, h: usize, cx: f64, cy: f64) -> [f64; 3] {
-    // Coordonnée pixel continue (centre du texel à l'entier), clampée AVANT le
-    // floor (clamp-to-edge) : pour sx légèrement < 0, clamper seulement
-    // l'indice de base laisserait un poids fractionnaire ≈ 1 sur le texel
-    // VOISIN au lieu du bord (bug raccord z→2, pixel (0, y)).
-    let sx = (cx * w as f64 - 0.5).clamp(0.0, (w - 1) as f64);
-    let sy = (cy * h as f64 - 0.5).clamp(0.0, (h - 1) as f64);
-    let x0 = sx.floor();
-    let y0 = sy.floor();
-    let fx = sx - x0;
-    let fy = sy - y0;
-    let xi = x0 as usize;
-    let yi = y0 as usize;
-    let xi1 = (xi + 1).min(w - 1);
-    let yi1 = (yi + 1).min(h - 1);
-    let p = |x: usize, y: usize| -> [f64; 3] {
-        let o = (y * w + x) * 3;
-        [src[o] as f64, src[o + 1] as f64, src[o + 2] as f64]
-    };
-    let (p00, p10, p01, p11) = (p(xi, yi), p(xi1, yi), p(xi, yi1), p(xi1, yi1));
-    let mut out = [0.0f64; 3];
-    for c in 0..3 {
-        let top = p00[c] * (1.0 - fx) + p10[c] * fx;
-        let bot = p01[c] * (1.0 - fx) + p11[c] * fx;
-        out[c] = top * (1.0 - fy) + bot * fy;
-    }
-    out
-}
-
 /// Frame interpolée entre `curr` (keyframe k, échantillonnée à l'échelle `z ∈
 /// [1, 2)`) et `next` (keyframe k+1, là où sa fenêtre couvre), poids `z − 1`.
 /// `curr`/`next` sont des buffers RGB `src_w × src_h` (résolution supersample) ;
@@ -181,44 +139,8 @@ pub fn interpolate_frame(
     out_h: usize,
     z: f64,
 ) -> Vec<u8> {
-    assert!((1.0..2.0 + 1e-9).contains(&z), "z outside [1,2): {z}");
-    assert_eq!(curr.len(), src_w * src_h * 3);
-
-    // Fast path identité : z = 1 et résolutions égales → copie EXACTE de la
-    // keyframe (verrou pixel-exact aux positions entières ; évite le bruit
-    // d'ulp du round-trip (x+0.5)/W·W du path général).
-    if z == 1.0 && src_w == out_w && src_h == out_h {
-        return curr.to_vec();
-    }
-
-    let mut out = vec![0u8; out_w * out_h * 3];
-    out.par_chunks_mut(out_w * 3).enumerate().for_each(|(y, row)| {
-        let ty = (y as f64 + 0.5) / out_h as f64;
-        let cy = 0.5 + (ty - 0.5) / z;
-        for x in 0..out_w {
-            let tx = (x as f64 + 0.5) / out_w as f64;
-            let cx = 0.5 + (tx - 0.5) / z;
-            let mut c = bilinear(curr, src_w, src_h, cx, cy);
-            if z > 1.0 {
-                if let Some(next) = next {
-                    // Fenêtre de la keyframe suivante (span/2, même centre).
-                    let c2x = 2.0 * cx - 0.5;
-                    let c2y = 2.0 * cy - 0.5;
-                    if (0.0..=1.0).contains(&c2x) && (0.0..=1.0).contains(&c2y) {
-                        let c2 = bilinear(next, src_w, src_h, c2x, c2y);
-                        let a = z - 1.0;
-                        for i in 0..3 {
-                            c[i] = c[i] * (1.0 - a) + c2[i] * a;
-                        }
-                    }
-                }
-            }
-            let o = x * 3;
-            for i in 0..3 {
-                row[o + i] = c[i].round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    });
+    let mut out = Vec::new();
+    interpolate_into(curr, next, (src_w, src_h), (out_w, out_h), z, &mut out);
     out
 }
 
@@ -245,14 +167,30 @@ pub fn video_outcoloring(name: &str) -> Result<OutColoringMode, String> {
 /// Colorise une map de keyframe avec les couleurs du MANIFEST (pas celles
 /// baked dans la map — changer la palette du manifest recolore sans re-rendre)
 /// + décalage de palette dynamique + éclairage optionnel (jalon 5).
-pub fn colorize_keyframe(map: &FractalMap, manifest: &Manifest, palette_offset: f64) -> Result<Vec<u8>, String> {
+pub fn colorize_keyframe(
+    map: &FractalMap,
+    manifest: &Manifest,
+    palette_offset: f64,
+) -> Result<Vec<u8>, String> {
+    colorize_with_light(map, manifest, palette_offset, &mut None)
+}
+
+fn colorize_with_light(
+    map: &FractalMap,
+    manifest: &Manifest,
+    palette_offset: f64,
+    factors: &mut Option<Vec<f64>>,
+) -> Result<Vec<u8>, String> {
     let mut p = map.params.clone();
     p.color.color_mode = manifest.color.palette;
     p.color.color_repeat = manifest.color.color_repeat.max(1);
     p.color.color_space = manifest.color.color_space;
     p.color.out_coloring_mode = video_outcoloring(&manifest.color.outcoloring)?;
     p.color.color_offset = palette_offset;
-    if let Some(density) = &map.density {p.density_presentation=manifest.fractal.density_presentation.clone();return density.colorize(&p);}
+    if let Some(density) = &map.density {
+        p.density_presentation = manifest.fractal.density_presentation.clone();
+        return density.colorize(&p);
+    }
     // Le canal `distances` de la map (rendu avec `[fractal] distance_estimation`)
     // alimente les modes Distance*/DistanceAO/Distance3D. Vérification G5 :
     // un mode Distance sur des maps SANS canal (manifest sans
@@ -266,44 +204,64 @@ pub fn colorize_keyframe(map: &FractalMap, manifest: &Manifest, palette_offset: 
                 "cannot colour keyframe ({e}) — re-render with [fractal] distance_estimation = true"
             )
         })?;
-    let mut rgb = colorize_to_rgb_with_extras(
-        &p,
-        &map.iterations,
-        &map.zs,
-        distances,
-        &[],
-    );
+    let mut rgb = colorize_to_rgb_with_extras(&p, &map.iterations, &map.zs, distances, &[]);
     if manifest.lighting.enable {
-        lighting::shade_rgb(
-            &mut rgb,
-            &map.iterations,
-            &map.zs,
-            p.width as usize,
-            p.height as usize,
-            p.iteration_max,
-            manifest.lighting.alpha,
-            manifest.lighting.beta,
-        );
+        let weights = factors.get_or_insert_with(|| {
+            lighting::shade_factors(
+                &map.iterations,
+                &map.zs,
+                p.width as usize,
+                p.height as usize,
+                p.iteration_max,
+                manifest.lighting.alpha,
+                manifest.lighting.beta,
+            )
+        });
+        lighting::apply_shading(&mut rgb, weights);
     }
     Ok(rgb)
 }
 
 /// Cache des keyframes : maps brutes + RGB colorisé (invalide si le décalage
 /// de palette dynamique a changé depuis la colorisation).
-struct KeyframeCache<'a> {
+pub(crate) struct KeyframeCache<'a> {
     project: &'a Path,
     manifest: &'a Manifest,
-    maps: HashMap<u32, FractalMap>,
+    animated: bool,
+    maps: HashMap<u32, (FractalMap, Option<Vec<f64>>)>,
     rgb: HashMap<u32, (u64, std::sync::Arc<Vec<u8>>)>,
 }
 
 impl<'a> KeyframeCache<'a> {
-    fn new(project: &'a Path, manifest: &'a Manifest) -> Self {
-        Self { project, manifest, maps: HashMap::new(), rgb: HashMap::new() }
+    pub(crate) fn new(project: &'a Path, manifest: &'a Manifest, animated: bool) -> Self {
+        // Density tone mapping uses the raw histogram and ignores gradient offsets.
+        let animated = animated && !matches!(manifest.fractal.r#type, 16 | 24 | 33);
+        Self {
+            project,
+            manifest,
+            animated,
+            maps: HashMap::new(),
+            rgb: HashMap::new(),
+        }
     }
 
-    fn colorized(&mut self, k: u32, palette_offset: f64) -> Result<std::sync::Arc<Vec<u8>>, String> {
-        let off_bits = palette_offset.to_bits();
+    /// Evict before loading the next pair, including on reverse seeks.
+    pub(crate) fn select(&mut self, k: u32) {
+        let keep = k..=k.saturating_add(1);
+        self.maps.retain(|kk, _| keep.contains(kk));
+        self.rgb.retain(|kk, _| keep.contains(kk));
+    }
+
+    pub(crate) fn colorized(
+        &mut self,
+        k: u32,
+        palette_offset: f64,
+    ) -> Result<std::sync::Arc<Vec<u8>>, String> {
+        let off_bits = if matches!(self.manifest.fractal.r#type, 16 | 24 | 33) {
+            0
+        } else {
+            palette_offset.to_bits()
+        };
         if let Some((bits, rgb)) = self.rgb.get(&k) {
             if *bits == off_bits {
                 return Ok(rgb.clone());
@@ -311,13 +269,13 @@ impl<'a> KeyframeCache<'a> {
         }
         if !self.maps.contains_key(&k) {
             let path = keyframe_path(self.project, k);
-            let map = load_fmap(&path)
-                .map_err(|e| format!("cannot read keyframe {k} ({}): {e} — run `fractall-video render`", path.display()))?;
-            // Géométrie de la map ≠ géométrie du manifest (dimensions ou
-            // supersample modifiés après le rendu) : `interpolate_frame`
-            // assertait sur la taille du buffer → PANIC. On refuse proprement
-            // et on renvoie vers `render` (le CLI `assemble` ne vérifie
-            // aucune empreinte, contrairement au studio GUI).
+            let map = load_fmap(&path).map_err(|e| {
+                format!(
+                    "cannot read keyframe {k} ({}): {e} — run `fractall-video render`",
+                    path.display()
+                )
+            })?;
+            // Reject stale maps before using their geometry for interpolation.
             let (exp_w, exp_h) = render_dimensions(self.manifest)?;
             if map.params.width != exp_w || map.params.height != exp_h {
                 return Err(format!(
@@ -328,29 +286,48 @@ impl<'a> KeyframeCache<'a> {
                 ));
             }
             let expected = keyframe_params(self.manifest, k)?;
-            if map_fingerprint(&map.params) != map_fingerprint(&expected) {
+            if !super::map_matches(&map, &expected) {
                 return Err(format!(
                     "keyframe {k} no longer matches the manifest (target, type, iterations or computed channels changed) — re-run `fractall-video render`"
                 ));
             }
-            self.maps.insert(k, map);
+            self.maps.insert(k, (map, None));
         }
-        let rgb = std::sync::Arc::new(colorize_keyframe(&self.maps[&k], self.manifest, palette_offset)?);
-        self.rgb.insert(k, (off_bits, rgb.clone()));
+        self.rgb.remove(&k);
+        let (map, factors) = self.maps.get_mut(&k).expect("map loaded above");
+        let rgb = Arc::new(colorize_with_light(
+            map,
+            self.manifest,
+            palette_offset,
+            factors,
+        )?);
+        if !self.animated {
+            self.maps.remove(&k);
+        }
+        self.rgb.insert(k, (off_bits, Arc::clone(&rgb)));
         Ok(rgb)
-    }
-
-    /// Garde les keyframes [k−1, k+2] (fenêtre glissante), libère le reste.
-    fn evict_before(&mut self, k: u32) {
-        let keep = k.saturating_sub(1)..=k + 2;
-        self.maps.retain(|kk, _| keep.contains(kk));
-        self.rgb.retain(|kk, _| keep.contains(kk));
     }
 }
 
 // ---------------------------------------------------------------------------
 // Sinks
 // ---------------------------------------------------------------------------
+
+fn write_frame_png(path: &Path, rgb: &[u8], w: u32, h: u32) -> Result<(), String> {
+    crate::io::atomic::write_atomic(path, |file| {
+        let mut writer = std::io::BufWriter::new(file);
+        let mut encoder = png::Encoder::new(&mut writer, w, h);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut png = encoder.write_header()?;
+        png.write_image_data(rgb)?;
+        png.finish()?;
+        writer.flush()?;
+        Ok(())
+    })
+    .map_err(|e| format!("writing {}: {e}", path.display()))
+}
 
 enum FrameSink {
     /// Sous-processus ffmpeg + chemin du fichier de sortie (mémorisé pour
@@ -370,10 +347,8 @@ impl FrameSink {
                 .write_all(frame)
                 .map_err(|e| format!("writing to ffmpeg: {e}")),
             FrameSink::Frames(dir) => {
-                let img = image::RgbImage::from_raw(w, h, frame.to_vec())
-                    .expect("consistent frame dimensions");
                 let path = dir.join(format!("frame_{index:06}.png"));
-                img.save(&path).map_err(|e| format!("writing {}: {e}", path.display()))
+                write_frame_png(&path, frame, w, h)
             }
         }
     }
@@ -383,6 +358,12 @@ impl FrameSink {
             FrameSink::Ffmpeg(mut child, tmp, out) => {
                 drop(child.stdin.take()); // EOF → ffmpeg finalise
                 match child.wait() {
+                    Ok(status)
+                        if status.success() && !tmp.metadata().is_ok_and(|m| m.len() > 0) =>
+                    {
+                        let _ = std::fs::remove_file(&tmp);
+                        Err("ffmpeg produced an empty output".into())
+                    }
                     Ok(status) if status.success() => std::fs::rename(&tmp, &out).map_err(|e| {
                         let _ = std::fs::remove_file(&tmp);
                         format!("publishing {}: {e}", out.display())
@@ -434,7 +415,8 @@ fn remove_stale_frame_suffix(dir: &Path, frame_count: usize) -> Result<(), Strin
         else {
             continue;
         };
-        if index >= frame_count && name == format!("frame_{index:06}.png")
+        if index >= frame_count
+            && name == format!("frame_{index:06}.png")
             && entry.file_type().map_err(|e| e.to_string())?.is_file()
         {
             std::fs::remove_file(entry.path())
@@ -444,19 +426,40 @@ fn remove_stale_frame_suffix(dir: &Path, frame_count: usize) -> Result<(), Strin
     Ok(())
 }
 
-fn spawn_ffmpeg(opts: &AssembleOptions, out: &Path, w: u32, h: u32, fps: u32) -> Result<Child, String> {
+fn spawn_ffmpeg(
+    opts: &AssembleOptions,
+    out: &Path,
+    w: u32,
+    h: u32,
+    fps: u32,
+) -> Result<Child, String> {
     Command::new(&opts.ffmpeg)
         .args([
             "-y",
-            "-loglevel", "error",
-            "-f", "rawvideo",
-            "-pix_fmt", "rgb24",
-            "-s", &format!("{w}x{h}"),
-            "-r", &fps.to_string(),
-            "-i", "-",
-            "-c:v", "libx264",
-            "-pix_fmt", "yuv420p",
-            "-crf", "18",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            &format!("{w}x{h}"),
+            "-r",
+            &fps.to_string(),
+            "-i",
+            "-",
+            "-c:v",
+            "libx264",
+            // 4:2:0 requires even dimensions. Keep odd-sized projects
+            // pixel aligned instead of cropping or stretching their frames.
+            "-pix_fmt",
+            if w.is_multiple_of(2) && h.is_multiple_of(2) {
+                "yuv420p"
+            } else {
+                "yuv444p"
+            },
+            "-crf",
+            "18",
         ])
         .arg(out)
         .stdin(Stdio::piped())
@@ -490,6 +493,120 @@ pub enum AssembleOutcome {
     Cancelled { frames_written: usize },
 }
 
+struct Sequence<'a> {
+    positions: Vec<f64>,
+    offset: Dynamic,
+    src: (usize, usize),
+    cache: KeyframeCache<'a>,
+}
+
+impl<'a> Sequence<'a> {
+    fn new(project: &'a Path, manifest: &'a Manifest) -> Result<Self, Box<dyn std::error::Error>> {
+        validate_project_keyframes(manifest)?;
+        super::validate_settings(manifest)?;
+        let fps = manifest.video.fps;
+        let (src_w, src_h) = render_dimensions(manifest).map(|(w, h)| (w as usize, h as usize))?;
+        let velocity =
+            Dynamic::parse(&manifest.video.velocity).map_err(|e| format!("video.velocity: {e}"))?;
+        let palette_offset: Dynamic = match &manifest.dynamics.palette_offset {
+            Some(s) => Dynamic::parse(s).map_err(|e| format!("dynamics.palette_offset: {e}"))?,
+            None => Dynamic::Constant(manifest.color.palette_offset),
+        };
+        let positions = timeline_to(
+            super::target_depth(&manifest.location.zoom)?,
+            fps,
+            &velocity,
+        )?;
+
+        let cache = KeyframeCache::new(project, manifest, palette_offset.as_constant().is_none());
+        Ok(Self {
+            positions,
+            offset: palette_offset,
+            src: (src_w, src_h),
+            cache,
+        })
+    }
+
+    fn render(&mut self, frame: usize, out: &mut Vec<u8>) -> Result<AssembleFrameEvent, String> {
+        let total = self.positions.len();
+        let &p = self
+            .positions
+            .get(frame)
+            .ok_or_else(|| format!("frame {frame} out of range (0..={})", total - 1))?;
+        let m = self.cache.manifest;
+        let k = (p.floor() as u32).min(m.video.keyframes);
+        let z = 2f64.powf(p - f64::from(k));
+        let offset = self.offset.eval(frame as f64 / f64::from(m.video.fps));
+        self.cache.select(k);
+        let curr = self.cache.colorized(k, offset)?;
+        let next = if z > 1.0 && k < m.video.keyframes {
+            Some(self.cache.colorized(k + 1, offset)?)
+        } else {
+            None
+        };
+        interpolate_into(
+            &curr,
+            next.as_deref().map(Vec::as_slice),
+            self.src,
+            (m.image.width as usize, m.image.height as usize),
+            z,
+            out,
+        );
+        Ok(AssembleFrameEvent {
+            frame,
+            total,
+            keyframe: k,
+            z,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum FrameSelection {
+    Index(usize),
+    Seconds(f64),
+    Last,
+}
+
+/// Export one lossless frame without an encoder or any unrelated maps.
+pub fn export_frame(
+    project: &Path,
+    selection: FrameSelection,
+    path: &Path,
+) -> Result<AssembleFrameEvent, Box<dyn std::error::Error>> {
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    {
+        return Err("frame output must have a .png extension".into());
+    }
+    let manifest = Manifest::load(&project.join("manifest.toml"))?;
+    export_manifest_frame(project, &manifest, selection, path)
+}
+
+pub(crate) fn export_manifest_frame(
+    project: &Path,
+    manifest: &Manifest,
+    selection: FrameSelection,
+    path: &Path,
+) -> Result<AssembleFrameEvent, Box<dyn std::error::Error>> {
+    let mut sequence = Sequence::new(project, manifest)?;
+    let index = match selection {
+        FrameSelection::Index(index) => index,
+        FrameSelection::Last => sequence.positions.len() - 1,
+        FrameSelection::Seconds(t) => {
+            if !t.is_finite() || t < 0.0 {
+                return Err("time must be finite and nonnegative".into());
+            }
+            (t * f64::from(manifest.video.fps)).round() as usize
+        }
+    };
+    let mut pixels = Vec::new();
+    let event = sequence.render(index, &mut pixels)?;
+    write_frame_png(path, &pixels, manifest.image.width, manifest.image.height)?;
+    Ok(event)
+}
+
 /// Assemble la vidéo d'un projet dont les keyframes sont rendues.
 ///
 /// Enveloppe no-cancel de `assemble_project_with_progress` reproduisant la
@@ -503,7 +620,7 @@ pub fn assemble_project(
         opts,
         &Arc::new(AtomicBool::new(false)),
         &mut |ev: AssembleFrameEvent| {
-            if ev.frame % 100 == 0 || ev.frame + 1 == ev.total {
+            if ev.frame.is_multiple_of(100) || ev.frame + 1 == ev.total {
                 println!(
                     "[assemble] frame {}/{} (keyframe {}, z={:.3})",
                     ev.frame + 1,
@@ -532,32 +649,12 @@ pub fn assemble_project_with_progress(
     progress: &mut dyn FnMut(AssembleFrameEvent),
 ) -> Result<AssembleOutcome, Box<dyn std::error::Error>> {
     let manifest = Manifest::load(&project.join("manifest.toml"))?;
-    let n = validate_project_keyframes(&manifest)
-        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let mut sequence = Sequence::new(project, &manifest)?;
     let fps = manifest.video.fps;
-    if fps == 0 {
-        return Err("video.fps must be > 0".into());
-    }
-    if !manifest.color.palette_offset.is_finite() {
-        return Err("color.palette_offset must be finite".into());
-    }
-    if !manifest.lighting.alpha.is_finite() || !manifest.lighting.beta.is_finite() {
-        return Err("lighting.alpha/beta must be finite".into());
-    }
     let (out_w, out_h) = (manifest.image.width, manifest.image.height);
-    let (src_w, src_h) = render_dimensions(&manifest)
-        .map(|(w, h)| (w as usize, h as usize))?;
-    keyframe_params(&manifest, 0)
-        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-
-    let velocity = Dynamic::parse(&manifest.video.velocity)
-        .map_err(|e| format!("video.velocity: {e}"))?;
-    let palette_offset: Dynamic = match &manifest.dynamics.palette_offset {
-        Some(s) => Dynamic::parse(s).map_err(|e| format!("dynamics.palette_offset: {e}"))?,
-        None => Dynamic::Constant(manifest.color.palette_offset),
-    };
-    let positions = timeline(n, fps, &velocity)?;
-
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(AssembleOutcome::Cancelled { frames_written: 0 });
+    }
     let mut sink = match (&opts.output, &opts.frames_dir) {
         (Some(out), None) => {
             let (file, tmp) = crate::io::atomic::reserve_temp(out, true)?;
@@ -574,57 +671,35 @@ pub fn assemble_project_with_progress(
         _ => return Err("exactly one output required: -o video.mp4 OR --frames-dir DIR".into()),
     };
 
-    let mut cache = KeyframeCache::new(project, &manifest);
-    let total = positions.len();
-    let mut written = 0usize;
-    for (f, &p) in positions.iter().enumerate() {
+    let total = sequence.positions.len();
+    let mut frame = Vec::new();
+    for f in 0..total {
         if cancel.load(Ordering::Relaxed) {
             sink.abort();
-            return Ok(AssembleOutcome::Cancelled { frames_written: written });
+            return Ok(AssembleOutcome::Cancelled { frames_written: f });
         }
-        let k = (p.floor() as u32).min(n);
-        let frac = p - k as f64;
-        let z = 2f64.powf(frac); // frac = 0 → z = 1 exactement
-        let t = f as f64 / fps as f64;
-        let off = palette_offset.eval(t);
-
-        // Erreurs de colorisation/écriture : abandonner le sink AVANT de
-        // propager (sinon un ffmpeg orphelin attend son stdin indéfiniment).
-        let curr = match cache.colorized(k, off) {
-            Ok(c) => c,
+        let event = match sequence.render(f, &mut frame) {
+            Ok(event) => event,
             Err(e) => {
                 sink.abort();
                 return Err(e.into());
             }
         };
-        let next = if z > 1.0 && k + 1 <= n {
-            match cache.colorized(k + 1, off) {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    sink.abort();
-                    return Err(e.into());
-                }
-            }
-        } else {
-            None
-        };
-        cache.evict_before(k);
-
-        let frame = interpolate_frame(
-            &curr,
-            next.as_deref().map(|v| v.as_slice()),
-            src_w,
-            src_h,
-            out_w as usize,
-            out_h as usize,
-            z,
-        );
+        if cancel.load(Ordering::Relaxed) {
+            sink.abort();
+            return Ok(AssembleOutcome::Cancelled { frames_written: f });
+        }
         if let Err(e) = sink.write(f, &frame, out_w, out_h) {
             sink.abort();
             return Err(e.into());
         }
-        written += 1;
-        progress(AssembleFrameEvent { frame: f, total, keyframe: k, z });
+        progress(event);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        sink.abort();
+        return Ok(AssembleOutcome::Cancelled {
+            frames_written: total,
+        });
     }
     sink.finish()?;
     if let Some(dir) = &opts.frames_dir {
@@ -641,11 +716,70 @@ mod tests {
     use super::*;
     use crate::fractal::{default_params_for_type, ColorSpace, FractalType};
 
+    #[test]
+    fn fractional_zoom_stops_at_target_without_extending_the_map_grid() {
+        let v = Dynamic::Constant(1.0);
+        let depth = crate::video::target_depth("3").unwrap();
+        let positions = timeline_to(depth, 10, &v).unwrap();
+        assert_eq!(positions.len(), 17);
+        assert!(positions.windows(2).all(|p| p[0] < p[1]));
+        assert_eq!(positions.last().copied(), Some(3.0_f64.log2()));
+        assert_eq!(timeline_to(0.0, 10, &v).unwrap(), [0.0]);
+        let deep = crate::video::target_depth("1e1000").unwrap();
+        assert!((deep - 1000.0 * 10.0_f64.log2()).abs() < 1e-10);
+        let spline = Dynamic::parse("0/2,1/2,2/1,3/-1").unwrap();
+        let motion = timeline_to(depth, 10, &spline).unwrap();
+        assert_eq!(motion.len(), 31);
+        assert_eq!(motion.iter().copied().fold(0.0, f64::max), depth);
+    }
+
+    #[test]
+    fn cache_drops_static_raw_maps_and_limits_animated_maps_on_reverse_seek() {
+        let project = tiny_rendered_project("cache");
+        let m = Manifest::load(&project.join("manifest.toml")).unwrap();
+        for animated in [false, true] {
+            let mut cache = KeyframeCache::new(&project, &m, animated);
+            for k in [0, 1, 0] {
+                cache.select(k);
+                let a = cache.colorized(k, 0.0).unwrap();
+                let b = cache.colorized(k, 0.0).unwrap();
+                assert!(Arc::ptr_eq(&a, &b));
+                cache.colorized(k + 1, 0.0).unwrap();
+                assert_eq!(cache.rgb.len(), 2);
+                assert_eq!(cache.maps.len(), if animated { 2 } else { 0 });
+            }
+        }
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn single_frame_only_requires_its_sources_and_protects_prior_file() {
+        let project = tiny_rendered_project("single");
+        let file = project.join("selected.png");
+        std::fs::remove_file(keyframe_path(&project, 0)).unwrap();
+        let last = export_frame(&project, FrameSelection::Last, &file).unwrap();
+        assert_eq!((last.frame, last.total, last.keyframe), (10, 11, 2));
+        let before = std::fs::read(&file).unwrap();
+        for bad in [
+            FrameSelection::Index(0),
+            FrameSelection::Index(11),
+            FrameSelection::Seconds(-0.2),
+            FrameSelection::Seconds(f64::NAN),
+        ] {
+            assert!(export_frame(&project, bad, &file).is_err());
+            assert_eq!(std::fs::read(&file).unwrap(), before);
+        }
+        assert!(write_frame_png(&file, &[0; 4], 20, 20).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn video_replacement_preserves_previous_export_until_success() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("fractall_video_publish_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("fractall_video_publish_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut m = Manifest::default();
         m.image.width = 16;
@@ -659,7 +793,9 @@ mod tests {
         let out = dir.join("export.mp4");
         let encoder = dir.join("encoder");
         let opts = AssembleOptions {
-            output: Some(out.clone()), frames_dir: None, ffmpeg: encoder.to_string_lossy().into(),
+            output: Some(out.clone()),
+            frames_dir: None,
+            ffmpeg: encoder.to_string_lossy().into(),
         };
         std::fs::write(&out, b"previous").unwrap();
         for (cancel_after_frame, exit_code) in [(true, 0), (false, 1), (false, 0)] {
@@ -676,9 +812,16 @@ mod tests {
             } else {
                 assert_eq!(result.is_ok(), exit_code == 0);
             }
-            let expected: &[u8] = if !cancel_after_frame && exit_code == 0 { b"encoded" } else { b"previous" };
+            let expected: &[u8] = if !cancel_after_frame && exit_code == 0 {
+                b"encoded"
+            } else {
+                b"previous"
+            };
             assert_eq!(std::fs::read(&out).unwrap(), expected);
-            assert!(!std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains(".tmp-")));
+            assert!(!std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().contains(".tmp-")));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -722,8 +865,7 @@ mod tests {
         params.color.color_repeat = manifest.color.color_repeat;
         params.color.color_space = ColorSpace::Lch;
         params.color.out_coloring_mode = OutColoringMode::Smooth;
-        let expected =
-            colorize_to_rgb_with_extras(&params, &map.iterations, &map.zs, &[], &[]);
+        let expected = colorize_to_rgb_with_extras(&params, &map.iterations, &map.zs, &[], &[]);
         assert_eq!(actual, expected);
     }
 
@@ -784,8 +926,8 @@ mod tests {
     /// DÉTERMINISTE (deux runs bit-identiques).
     #[test]
     fn assemble_end_to_end_frames_dir() {
-        let dir = std::env::temp_dir()
-            .join(format!("fractall_assemble_e2e_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("fractall_assemble_e2e_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -813,13 +955,25 @@ mod tests {
         // Frame 0 == keyframe 0 colorisée (couleurs du manifest), pixel-exact.
         let map0 = load_fmap(&keyframe_path(&dir, 0)).unwrap();
         let expected = colorize_keyframe(&map0, &m, 0.0).unwrap();
-        let frame0 = image::open(frames_a.join("frame_000000.png")).unwrap().to_rgb8();
-        assert_eq!(frame0.as_raw(), &expected, "frame 0 doit être la keyframe 0 exacte");
+        let frame0 = image::open(frames_a.join("frame_000000.png"))
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(
+            frame0.as_raw(),
+            &expected,
+            "frame 0 doit être la keyframe 0 exacte"
+        );
         // Dernière frame == keyframe finale exacte (p termine à n entier).
         let map_last = load_fmap(&keyframe_path(&dir, m.video.keyframes)).unwrap();
         let expected_last = colorize_keyframe(&map_last, &m, 0.0).unwrap();
-        let last = image::open(frames_a.join("frame_000010.png")).unwrap().to_rgb8();
-        assert_eq!(last.as_raw(), &expected_last, "dernière frame == keyframe finale");
+        let last = image::open(frames_a.join("frame_000010.png"))
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(
+            last.as_raw(),
+            &expected_last,
+            "dernière frame == keyframe finale"
+        );
 
         // Déterminisme : second assemblage bit-identique.
         let frames_b = dir.join("frames_b");
@@ -834,8 +988,14 @@ mod tests {
         std::fs::write(frames_b.join("frame_42.png"), b"keep").unwrap();
         std::fs::create_dir(frames_b.join("frame_888888.png")).unwrap();
         assemble_project(&dir, &opts_b).unwrap();
-        assert!(!frames_b.join("frame_999999.png").exists(), "suffixe obsolète supprimé");
-        assert!(frames_b.join("notes.txt").exists(), "fichier étranger conservé");
+        assert!(
+            !frames_b.join("frame_999999.png").exists(),
+            "suffixe obsolète supprimé"
+        );
+        assert!(
+            frames_b.join("notes.txt").exists(),
+            "fichier étranger conservé"
+        );
         assert!(frames_b.join("frame_42.png").exists());
         assert!(frames_b.join("frame_888888.png").is_dir());
         for f in [0usize, 4, 10] {
@@ -849,11 +1009,15 @@ mod tests {
 
     #[test]
     fn failed_encoder_removes_partial_output() {
-        let out = std::env::temp_dir()
-            .join(format!("fractall_failed_encoder_{}.mp4", std::process::id()));
+        let out = std::env::temp_dir().join(format!(
+            "fractall_failed_encoder_{}.mp4",
+            std::process::id()
+        ));
         std::fs::write(&out, b"partial").unwrap();
         let child = Command::new("false").stdin(Stdio::piped()).spawn().unwrap();
-        let err = FrameSink::Ffmpeg(child, out.clone(), out.with_extension("final.mp4")).finish().unwrap_err();
+        let err = FrameSink::Ffmpeg(child, out.clone(), out.with_extension("final.mp4"))
+            .finish()
+            .unwrap_err();
         assert!(err.contains("failed"));
         assert!(!out.exists(), "sortie partielle supprimée");
     }
@@ -881,7 +1045,10 @@ mod tests {
             Err(e) => e.to_string(),
             Ok(_) => panic!("assemblage avec des keyframes de mauvaise taille doit échouer"),
         };
-        assert!(err.contains("render"), "erreur explicite attendue, eu : {err}");
+        assert!(
+            err.contains("render"),
+            "erreur explicite attendue, eu : {err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -936,7 +1103,10 @@ mod tests {
                 frames_dir: Some(frames.clone()),
                 ffmpeg: "ffmpeg".into(),
             };
-            assert!(assemble_project(&dir, &opts).is_err(), "devait refuser {tag}");
+            assert!(
+                assemble_project(&dir, &opts).is_err(),
+                "devait refuser {tag}"
+            );
             assert!(!frames.exists(), "aucun sink créé pour {tag}");
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -956,13 +1126,15 @@ mod tests {
         let pos = timeline(3, 10, &wob).unwrap();
         assert_eq!(pos.len(), 41); // 4 s à 10 fps + initiale
         assert!(pos.iter().all(|&p| (0.0..=3.0).contains(&p)));
-        assert!(pos.windows(2).all(|w| w[1] >= w[0]), "vélocité > 0 ⇒ monotone");
+        assert!(
+            pos.windows(2).all(|w| w[1] >= w[0]),
+            "vélocité > 0 ⇒ monotone"
+        );
     }
 
     /// Petit projet réel rendu (2 segments, 16×12, 5 fps → 11 frames).
     fn tiny_rendered_project(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("fractall_asm_{tag}_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fractall_asm_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut m = crate::video::Manifest::default();
@@ -1033,7 +1205,10 @@ mod tests {
         };
         assert_eq!(frames_written, 3);
         for f in 0..3 {
-            assert!(frames.join(format!("frame_{f:06}.png")).exists(), "frame {f}");
+            assert!(
+                frames.join(format!("frame_{f:06}.png")).exists(),
+                "frame {f}"
+            );
         }
         assert!(!frames.join("frame_000003.png").exists());
         let _ = std::fs::remove_dir_all(&dir);

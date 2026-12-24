@@ -718,7 +718,7 @@ mod tests {
     fn render_samples_the_requested_position_on_both_axes() {
         use crate::fractal::{default_params_for_type, FractalType};
         let mut p = default_params_for_type(FractalType::Lyapunov, 11, 5);
-        p.center_x = 3.14;
+        p.center_x = std::f64::consts::PI;
         p.center_y = 3.27;
         p.span_x = 0.17;
         p.span_y = 0.1;

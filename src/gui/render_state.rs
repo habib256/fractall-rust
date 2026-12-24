@@ -52,7 +52,15 @@ impl RenderProgress {
     }
 
     pub fn fraction(self) -> f32 {
-        self.completed_passes as f32 / self.total_passes.max(1) as f32
+        let passes = f64::from(self.total_passes);
+        let (sample, total) = self.aa.unwrap_or_default();
+        // Une texture brute peut encore être en transit quand la moyenne arrive.
+        let ready = if sample > 0 {
+            passes
+        } else {
+            f64::from(self.completed_passes)
+        };
+        ((ready + f64::from(sample)) / (passes + f64::from(total)).max(1.0)) as f32
     }
 }
 
@@ -90,7 +98,12 @@ mod tests {
         let mut p = RenderProgress::default();
         p.begin(2, 4);
         assert_eq!(p.aa(), Some((0, 4)));
+        p.pass_ready(1);
+        assert_eq!(p.fraction(), 2.0 / 6.0);
+        p.aa_ready(1, 4);
+        assert_eq!(p.fraction(), 0.5);
         p.aa_ready(9, 4);
+        assert_eq!(p.fraction(), 1.0);
         assert_eq!(p.aa(), Some((4, 4)));
         p.begin(1, 1);
         assert_eq!(p.aa(), None);

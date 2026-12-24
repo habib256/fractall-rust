@@ -1,0 +1,29 @@
+# A short trip towards the Mandelbrot set's Seahorse Valley.
+[location]
+real = "-0.74330209"
+imag = "0.13123454"
+zoom = "1536"
+
+[image]
+width = 960
+height = 540
+supersample = 2
+
+[fractal]
+iterations = 250
+
+[color]
+palette = 6
+color_repeat = 32
+
+[lighting]
+enable = true
+alpha = 45
+beta = 55
+
+[video]
+fps = 24
+velocity = "1.0"
+
+[dynamics]
+palette_offset = "0/0,10.6/0.3"

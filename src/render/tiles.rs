@@ -29,6 +29,8 @@ pub struct TileOpts<'a> {
     /// Point de priorité en coordonnées NORMALISÉES [0,1]² de la frame
     /// (indépendant de la résolution de passe). (0.5, 0.5) = centre.
     pub priority: (f64, f64),
+    /// Number of completed pixels in this tile, without copying pixel data.
+    pub progress: Option<&'a (dyn Fn(usize) + Sync)>,
     /// Callback appelé à la complétion de chaque tuile, depuis les threads
     /// workers (d'où `Sync`). Les buffers sont des copies tuile-locales.
     pub sink: Option<&'a (dyn Fn(TileUpdate) + Sync)>,

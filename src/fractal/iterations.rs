@@ -1251,7 +1251,7 @@ mod fast_complex_tests {
     fn csin_parts_rebuild_csin_bit_for_bit() {
         let mut zs = samples();
         for &y in &[0.0, -0.0, 1e-9, -1e-9, 3.7e-9, 2e-8, -0.3, 5.0] {
-            for &x in &[0.0, -0.0, 1.0, -2.5, 3.14159, 1e-300] {
+            for &x in &[0.0, -0.0, 1.0, -2.5, std::f64::consts::PI, 1e-300] {
                 zs.push(Complex64::new(x, y));
             }
         }

@@ -44,6 +44,9 @@ struct Cli {
     from_density: Option<PathBuf>,
     #[arg(long)]
     save_density: Option<PathBuf>,
+    /// Refresh --save-density every N seconds at a completed batch (also saved on exit).
+    #[arg(long, requires = "save_density")]
+    density_checkpoint_seconds: Option<f64>,
     /// Serializable calculation settings (also emitted by Copy CLI).
     #[arg(long)]
     density_settings: Option<String>,
@@ -254,7 +257,7 @@ struct Cli {
     rotation: Option<f64>,
 
     /// Anti-aliasing: number of jittered sub-pixel samples averaged
-    /// (1 = off, default). Each sample shifts the grid by a low-discrepancy
+    /// (1 = off, overrides saved PNG settings). Each sample shifts the grid by a low-discrepancy
     /// offset (Halton, port of F3 `radical_inverse` + `triangle` tent), then
     /// the coloured renders are averaged. Improves thin edges (especially the
     /// Distance modes). CPU and GPU.
@@ -615,14 +618,25 @@ fn run_wisdom_bench() {
     }
 }
 
-/// Chaînes HP de la vue à persister (repli sur les miroirs f64).
+/// Preserve the exact binary value when no higher-precision input was given.
+/// A shortest decimal such as "0.7" rounds back to the same f64, but parsed
+/// directly into GMP it moves the center used for reliability corrections.
+/// Every finite f64 is a multiple of 2^-1074, so 1074 places suffice.
+fn exact_decimal(value: f64) -> String {
+    format!("{value:.1074}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
+}
+
 fn hp_strings(params: &FractalParams) -> [String; 4] {
     [
-        params.center_x_hp.clone().unwrap_or_else(|| params.center_x.to_string()),
-        params.center_y_hp.clone().unwrap_or_else(|| params.center_y.to_string()),
-        params.span_x_hp.clone().unwrap_or_else(|| params.span_x.to_string()),
-        params.span_y_hp.clone().unwrap_or_else(|| params.span_y.to_string()),
+        (&params.center_x_hp, params.center_x),
+        (&params.center_y_hp, params.center_y),
+        (&params.span_x_hp, params.span_x),
+        (&params.span_y_hp, params.span_y),
     ]
+    .map(|(hp, value)| hp.clone().unwrap_or_else(|| exact_decimal(value)))
 }
 
 /// `--from-map` (G12 jalon 1) : recharge une map `.fmap`, applique les
@@ -938,7 +952,10 @@ fn resolve_params(cli: &Cli) -> Result<Resolved, CliError> {
 
     // Zoom -> span HP conversion.
     if let Some(ref zoom_str) = cli.zoom {
-        let [cx, cy, _, _] = hp_strings(&params);
+        // Interpret the requested zoom around the user's decimal center,
+        // before any frame has been rendered.
+        let cx = params.center_x_hp.clone().unwrap_or_else(|| params.center_x.to_string());
+        let cy = params.center_y_hp.clone().unwrap_or_else(|| params.center_y.to_string());
         let view =
             ViewHp::from_center_and_zoom(&cx, &cy, zoom_str, params.width, params.height, 1024)
                 .ok_or_else(|| CliError::invalid(format!("Cannot parse the zoom: '{zoom_str}'")))?;
@@ -1069,17 +1086,20 @@ fn resolve_params(cli: &Cli) -> Result<Resolved, CliError> {
         params.bailout = b;
     }
 
-    // Anti-aliasing multi-sample (per-frame jitter). jitter_scale est
-    // enregistré dans les métadonnées ; l'offset sous-pixel de chaque sample
-    // est appliqué dans la boucle d'accumulation. Le nombre de samples n'est
-    // PAS persisté dans le PNG : --from-png rend sans AA sauf --aa-samples.
     if let Some(json) = &cli.density_settings { params.density = serde_json::from_str(json).map_err(|e| CliError::invalid(format!("density settings: {e}")))?; }
     if let Some(seed) = cli.density_seed { params.density.seed=seed; }
     if let Some(budget) = cli.density_samples { params.density.budget=budget; }
     apply_density_presentation(cli, &mut params).map_err(CliError::invalid)?;
     params.density.validate().map_err(CliError::invalid)?;
-    let aa_samples = if fractal::density::is_density(params.fractal_type) {1} else {cli.aa_samples.unwrap_or(1).max(1)};
-    let png_jitter = (from_png && params.sampling.jitter_scale > 0.0)
+    // A PNG may carry an exact zero-width filter. Distinguish that from
+    // the historical zero default on files without a recorded sample count.
+    let saved_aa = params.sampling.aa_samples.take();
+    let aa_samples = if fractal::density::is_density(params.fractal_type) {
+        1
+    } else {
+        cli.aa_samples.or(saved_aa).unwrap_or(1).max(1)
+    };
+    let png_jitter = (from_png && (saved_aa.is_some() || params.sampling.jitter_scale > 0.0))
         .then_some(params.sampling.jitter_scale);
     let aa_jitter_scale = cli.jitter_scale.or(png_jitter).unwrap_or(1.0);
     if aa_samples > 1 {
@@ -1248,30 +1268,110 @@ fn apply_density_presentation(cli: &Cli, params: &mut FractalParams) -> Result<(
     if !params.density_presentation.gamma.is_finite() || params.density_presentation.gamma <= 0.0 || !params.density_presentation.exposure.is_finite() {return Err("invalid density exposure or gamma".into());}
     Ok(())
 }
-fn run_density(cli:&Cli,mut session:fractal::density::DensitySession,output:&std::path::Path) -> Result<(),Box<dyn std::error::Error>> {
-    if cli.export_iterations.is_some() {return Err("density has no iteration EXR; use --output-map for raw histograms".into());}
-    let duration = match cli.density_seconds {
-        Some(v) if v.is_finite() && v > 0.0 => Some(std::time::Duration::try_from_secs_f64(v)?),
-        Some(_) => return Err("density duration must be finite and positive".into()), None=>None,
+fn density_duration(seconds: f64) -> Result<std::time::Duration, String> {
+    std::time::Duration::try_from_secs_f64(seconds)
+        .ok()
+        .filter(|value| !value.is_zero())
+        .ok_or_else(|| "density duration must be finite and at least one nanosecond".into())
+}
+
+// The files are replaced by rename. Compare their directory entries even
+// when one path is relative or goes through a symlink to the parent.
+fn density_path_key(path: &std::path::Path) -> PathBuf {
+    let Some(name) = path.file_name() else {
+        return path.to_owned();
     };
-    let budget=cli.density_samples.unwrap_or_else(|| if duration.is_some() {u64::MAX-session.output.counters.proposals} else {session.initial_budget()});
-    session.accumulate(budget,duration,&Arc::new(AtomicBool::new(false)))?;
-    if let Some(path)=&cli.save_density {io::fdensity::save(path,&session)?;}
-    if let Some(path)=&cli.output_map {
-        io::fmap::save_fmap(&io::fmap::FractalMap {params:session.params.clone(),density:Some(session.output.clone()),iterations:Vec::new(),zs:Vec::new(),distances:None},path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    parent
+        .canonicalize()
+        .map(|dir| dir.join(name))
+        .unwrap_or_else(|_| path.to_owned())
+}
+
+fn run_density(
+    cli: &Cli,
+    mut session: fractal::density::DensitySession,
+    output: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if cli.export_iterations.is_some() {
+        return Err("density has no iteration EXR; use --output-map for raw histograms".into());
     }
-    let rgb=session.output.colorize(&session.params)?;
-    let mut image_params=session.params.clone();
-    image_params.density.budget=session.output.counters.proposals;
-    image_params.density.regime=if session.metropolis {fractal::density_params::DensityRegime::Metropolis} else {fractal::density_params::DensityRegime::Uniform};
-    let [cx,cy,sx,sy]=hp_strings(&image_params);
-    save_png_rgb_with_metadata(&image_params,&rgb,output,&cx,&cy,&sx,&sy)?;
-    println!("Density: {} warmup, {} measured proposals, {} useful",session.output.counters.warmup,session.output.counters.proposals,session.output.counters.useful);
+    let map = cli.output_map.as_deref();
+    let png_key = density_path_key(output);
+    let map_key = map.map(density_path_key);
+    if map_key.as_ref() == Some(&png_key)
+        || [cli.save_density.as_deref(), cli.from_density.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(density_path_key)
+            .any(|path| path == png_key || Some(&path) == map_key.as_ref())
+    {
+        return Err("use distinct paths for the PNG, density checkpoint and map".into());
+    }
+    session.validate()?;
+    let duration = cli.density_seconds.map(density_duration).transpose()?;
+    let interval = cli
+        .density_checkpoint_seconds
+        .map(density_duration)
+        .transpose()?;
+    let budget = cli.density_samples.unwrap_or_else(|| {
+        if duration.is_some() && (cli.from_density.is_some() || session.params.density.budget == 0)
+        {
+            u64::MAX - session.output.counters.proposals
+        } else if let Some(target) = session.resume_target {
+            target.saturating_sub(session.output.counters.proposals)
+        } else {
+            session.initial_budget()
+        }
+    });
+    let mut last_save = std::time::Instant::now();
+    let mut saved = None;
+    session.accumulate_with_progress(budget, duration, &Arc::new(AtomicBool::new(false)), |s| {
+        if let (Some(period), Some(path)) = (interval, &cli.save_density) {
+            if last_save.elapsed() >= period {
+                io::fdensity::save(path, s).map_err(|e| format!("{}: {e}", path.display()))?;
+                saved = Some((s.output.counters.warmup, s.output.counters.proposals));
+                eprintln!(
+                    "Checkpoint {}: {} warmup, {} measured proposals",
+                    path.display(),
+                    s.output.counters.warmup,
+                    s.output.counters.proposals
+                );
+                last_save = std::time::Instant::now();
+            }
+        }
+        Ok(())
+    })?;
+    let c = &session.output.counters;
+    if let Some(path) = &cli.save_density {
+        if saved != Some((c.warmup, c.proposals)) {
+            io::fdensity::save(path, &session)?;
+        }
+    }
+    let image_params = session.image_params();
+    if let Some(path) = map {
+        io::fmap::save_density_map(&image_params, &session.output, path)?;
+    }
+    let rgb = session.output.colorize(&session.params)?;
+    let [cx, cy, sx, sy] = hp_strings(&image_params);
+    save_png_rgb_with_metadata(&image_params, &rgb, output, &cx, &cy, &sx, &sy)?;
+    println!(
+        "Density: {} warmup, {} measured proposals, {} useful",
+        c.warmup, c.proposals, c.useful
+    );
     Ok(())
 }
 
 fn main() {
     let cli = Cli::parse();
+
+    if cli.save_density.is_some() && (cli.from_map.is_some() || cli.wisdom_bench) {
+        eprintln!("--save-density requires a density calculation");
+        std::process::exit(2);
+    }
 
     // Mode bench wisdom (G9.2) : mesure les débits par technique et persiste
     // le fichier wisdom machine, puis sort. Pas de rendu --output.
@@ -1289,10 +1389,28 @@ fn main() {
             use clap::CommandFactory;
             let matches=Cli::command().get_matches();
             for argument in Cli::command().get_arguments() {
-                let id=argument.get_id();
+                let id = argument.get_id();
                 if matches.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine)
-                    && !["from_density","save_density","output","output_map","density_samples","density_seconds","density_presentation","density_exposure","density_gamma","palette","color_repeat"].contains(&id.as_str()) {
-                    return Err(format!("--from-density restores calculation settings; {id} cannot override them").into());
+                    && ![
+                        "from_density",
+                        "save_density",
+                        "density_checkpoint_seconds",
+                        "output",
+                        "output_map",
+                        "density_samples",
+                        "density_seconds",
+                        "density_presentation",
+                        "density_exposure",
+                        "density_gamma",
+                        "palette",
+                        "color_repeat",
+                    ]
+                    .contains(&id.as_str())
+                {
+                    return Err(format!(
+                        "--from-density restores calculation settings; {id} cannot override them"
+                    )
+                    .into());
                 }
             }
             let mut session=io::fdensity::load(path)?;
@@ -1327,11 +1445,20 @@ fn main() {
     };
 
     if fractal::density::is_density(params.fractal_type) {
-        let result = fractal::density::DensitySession::new(&params,render::density_needs_mpc(&params))
-            .map_err(|e| -> Box<dyn std::error::Error> {e.into()})
-            .and_then(|session| run_density(&cli,session,&output_path));
-        if let Err(e)=result {eprintln!("Density: {e}");std::process::exit(1);}
+        let result =
+            fractal::density::DensitySession::new(&params, render::density_needs_mpc(&params))
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
+                .and_then(|session| run_density(&cli, session, &output_path));
+        if let Err(e) = result {
+            eprintln!("Density: {e}");
+            std::process::exit(1);
+        }
         return;
+    }
+
+    if cli.save_density.is_some() {
+        eprintln!("--save-density requires a density fractal");
+        std::process::exit(2);
     }
 
     // Le temps de rendu rapporté inclut la sonde d'itérations automatique.
@@ -1384,8 +1511,18 @@ fn main() {
     if let Some(gpu) = gpu_renderer.as_ref() {
         println!("GPU initialised ({})", gpu.precision_label());
     }
+    // Only the raw EXR needs a separate centered frame. Otherwise start
+    // directly with sample zero and consume it in the RGB average.
+    let first_is_sample = aa_samples > 1 && cli.export_iterations.is_none();
+    let mut first_params = params.clone();
+    if first_is_sample {
+        first_params.sampling.aa_jitter = Some((0, aa_jitter_scale));
+    }
     let planned = render::render_planned(
-        render::PlannedRenderRequest::new(final_plan, render::RenderRequest::new(&params, &cancel)),
+        render::PlannedRenderRequest::new(
+            final_plan,
+            render::RenderRequest::new(&first_params, &cancel).with_compact_orbits(),
+        ),
         gpu_renderer.as_ref(),
         &mut orbit_cache,
     );
@@ -1411,7 +1548,7 @@ fn main() {
         }
     };
 
-    let render_time = start_time.elapsed();
+    let mut render_time = start_time.elapsed();
 
     // Export EXR raw au format F3 si demandé (--export-iterations).
     if let Some(ref exr_path) = cli.export_iterations {
@@ -1425,42 +1562,46 @@ fn main() {
     }
 
     // Export PNG avec métadonnées.
-    let save_start = std::time::Instant::now();
+    let mut save_start = std::time::Instant::now();
     // Utiliser les strings HP si disponibles, sinon convertir f64
     let [center_x_hp, center_y_hp, span_x_hp, span_y_hp] = hp_strings(&params);
     let png_result = if aa_samples > 1 {
         let mut accum = io::png::AaAccumulator::new(&params, !rendered_on_gpu);
-        // Koch et Dragon décalent toute la courbe. Leur premier échantillon
-        // est centré et correspond exactement au rendu déjà disponible.
-        // Le jitter par pixel peut, lui, déplacer même le premier échantillon.
-        let reuse_centered_curve = matches!(
+        let reuse_first = first_is_sample || (matches!(
             params.fractal_type, FractalType::VonKoch | FractalType::Dragon
         ) && aa_jitter_scale.is_finite()
             && params.sampling.aa_subpixel_offset == [0.0, 0.0]
-            && params.sampling.aa_jitter.is_none();
+            && params.sampling.aa_jitter.is_none());
+        if !reuse_first {
+            // The centered EXR is on disk. Release its channels before AA.
+            out = Default::default();
+        }
         for k in 0..aa_samples as u64 {
             let mut p = params.clone();
             p.sampling.aa_jitter = Some((k, aa_jitter_scale));
-            let rendered = if k == 0 && reuse_centered_curve {
+            let rendered = if k == 0 && reuse_first {
                 // Les maps brutes sont exclusives du multi-échantillonnage.
                 Some(std::mem::take(&mut out))
             } else {
                 // Dispatcher COMPLET : les canaux distances/orbites sont requis par
                 // les modes Distance*/OrbitTraps/Wings (sinon retombée silencieuse
                 // sur Smooth — classe « colorisation unique », cf. CLAUDE.md).
-                let mut aa_cache = None;
+
                 if rendered_on_gpu {
                     render::render_planned(
                         render::PlannedRenderRequest::new(
                             final_plan,
-                            render::RenderRequest::new(&p, &cancel),
+                            render::RenderRequest::new(&p, &cancel).with_compact_orbits(),
                         ),
                         gpu_renderer.as_ref(),
-                        &mut aa_cache,
+                        &mut orbit_cache,
                     )
                     .map(|r| r.output)
                 } else {
-                    render::render_request(render::RenderRequest::new(&p, &cancel), &mut aa_cache)
+                    render::render_request(
+                        render::RenderRequest::new(&p, &cancel).with_compact_orbits(),
+                        &mut orbit_cache,
+                    )
                 }
             };
             let Some(sample) = rendered else {
@@ -1474,6 +1615,8 @@ fn main() {
             println!("[AA] sample {}/{}", k + 1, aa_samples);
         }
         let avg = accum.average();
+        render_time += save_start.elapsed();
+        save_start = std::time::Instant::now();
         io::png::save_png_rgb_with_metadata_aa(
             &params,
             &avg,
@@ -1523,11 +1666,11 @@ fn main() {
             params_to_save.span_x_hp = Some(span_x_hp.clone());
             params_to_save.span_y_hp = Some(span_y_hp.clone());
             let map = io::fmap::FractalMap {
-                density: out.density.clone(),
+                density: out.density,
                 params: params_to_save,
-                iterations: out.iterations.clone(),
-                zs: out.zs.clone(),
-                distances: (!out.distances.is_empty()).then(|| out.distances.clone()),
+                iterations: out.iterations,
+                zs: out.zs,
+                distances: (!out.distances.is_empty()).then_some(out.distances),
             };
             match io::fmap::save_fmap(&map, map_path) {
                 Ok(()) => println!("Map written: {}", map_path.display()),
@@ -1581,7 +1724,81 @@ mod tests {
     fn resolve(args: &[&str]) -> FractalParams {
         let mut argv = vec!["fractall-cli"];
         argv.extend_from_slice(args);
-        resolve_params(&Cli::parse_from(argv)).unwrap_or_else(|e| panic!("{}", e.msg)).params
+        resolve_params(&Cli::parse_from(argv))
+            .unwrap_or_else(|e| panic!("{}", e.msg))
+            .params
+    }
+
+    #[test]
+    fn periodic_checkpoint_and_map_match_the_final_render() {
+        let checkpoint = tmp("periodic.fdensity");
+        let map = tmp("periodic.fmap");
+        let png = tmp("periodic.png");
+        let mut cli = Cli::parse_from([
+            "fractall-cli",
+            "--type",
+            "16",
+            "--width",
+            "32",
+            "--height",
+            "24",
+            "--iterations",
+            "80",
+            "--density-samples",
+            "3107",
+            "--density-checkpoint-seconds",
+            "0.000000001",
+            "--save-density",
+            checkpoint.to_str().unwrap(),
+            "--output-map",
+            map.to_str().unwrap(),
+            "--output",
+            png.to_str().unwrap(),
+        ]);
+        let params = resolve_params(&cli)
+            .unwrap_or_else(|e| panic!("{}", e.msg))
+            .params;
+        let session = fractal::density::DensitySession::new(&params, false).unwrap();
+        run_density(&cli, session, &png).unwrap();
+        let saved = io::fdensity::load(&checkpoint).unwrap();
+        let restored = io::fmap::load_fmap(&map).unwrap();
+        assert_eq!(saved.output.counters.proposals, 3107);
+        assert_eq!(saved.resume_target, None);
+        assert_eq!(restored.params.density.budget, 3107);
+        assert_eq!(restored.density.as_ref(), Some(&saved.output));
+        assert_eq!(
+            io::png::load_png_metadata(&png).unwrap().density.budget,
+            3107
+        );
+        cli.density_samples = Some(0);
+        cli.density_gamma = Some(1.7);
+        cli.from_density = Some(checkpoint.clone());
+        assert!(run_density(&cli, saved, &checkpoint).is_err());
+        assert_eq!(
+            density_path_key(std::path::Path::new("x.fdensity")),
+            density_path_key(&std::env::current_dir().unwrap().join("x.fdensity"))
+        );
+        assert_eq!(
+            io::fdensity::load(&checkpoint)
+                .unwrap()
+                .output
+                .counters
+                .proposals,
+            3107
+        );
+        for path in [checkpoint, map, png] {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn periodic_checkpoints_require_a_path_and_a_positive_interval() {
+        assert!(
+            Cli::try_parse_from(["fractall-cli", "--density-checkpoint-seconds", "5"]).is_err()
+        );
+        for v in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e-20, f64::MAX] {
+            assert!(density_duration(v).is_err());
+        }
     }
 
     #[test]
@@ -1624,6 +1841,16 @@ mod tests {
         assert_eq!(p.center_x, 3.75);
         assert_eq!(p.center_y, 3.7);
         assert_eq!(p.span_x, 4e-24);
+    }
+
+    #[test]
+    fn decimal_fallback_roundtrips_even_at_high_precision() {
+        for v in [0.0, -0.0, 0.7, -1.25, 100.0, f64::from_bits(1), f64::MAX] {
+            let decimal = exact_decimal(v);
+            let restored = rug::Float::with_val(4096, rug::Float::parse(&decimal).unwrap());
+            assert_eq!(restored, rug::Float::with_val(4096, v));
+            assert_eq!(restored.to_f64().to_bits(), v.to_bits());
+        }
     }
 
     /// Rendu CPU + colorisation + PNG exactement comme `main` (hors AA).

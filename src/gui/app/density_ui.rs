@@ -3,6 +3,9 @@ use crate::fractal::density::{is_density, DensitySession};
 
 impl FractallApp {
     pub(super) fn start_density(&mut self, resume: bool) {
+        self.aa_recolor_due = None;
+        self.xaos.begin_render();
+        self.is_preview = false;
         self.render_cancel.store(true, Ordering::Relaxed);
         self.render_receiver = None;
         self.texture_ready_receiver = None;
@@ -10,14 +13,33 @@ impl FractallApp {
         self.render_thread.take();
         self.recolor_version.issue();
         self.rendering = false;
+        self.density_color_pending = false;
         self.density_error.clear();
         let session = if resume {
             match &self.density_session {
-                Some(s) => (**s).clone(),
+                Some(s) => {
+                    let mut resumed = (**s).clone();
+                    resumed.params.density.budget = self.params.density.budget;
+                    resumed
+                }
                 None => return,
             }
         } else {
             self.density_references = Default::default();
+            let channels = if self.params.fractal_type == FractalType::Nebulabrot {
+                3
+            } else {
+                1
+            };
+            if self
+                .params
+                .density_presentation
+                .locked_reference
+                .as_ref()
+                .is_some_and(|r| r.len() != channels)
+            {
+                self.params.density_presentation.locked_reference = None;
+            }
             let previous = self.density_session.take();
             match DensitySession::new(&self.params, crate::render::density_needs_mpc(&self.params))
             {
@@ -54,6 +76,9 @@ impl FractallApp {
         self.pending_final_pass=None;self.last_final_pass=None;
         let (sender, receiver) = mpsc::channel();
         self.render_receiver = Some(receiver);
+        // At most one preview waits in the UI queue. Completion never blocks.
+        self.density_preview_pending = Default::default();
+        let pending = self.density_preview_pending.clone();
         let target = self.density_target;
         let seconds = self.density_seconds;
         self.render_thread = Some(thread::spawn(move || {
@@ -73,7 +98,10 @@ impl FractallApp {
                         break;
                     }
                 }
-                if preview.elapsed() >= Duration::from_millis(200) {
+                if session.output.counters.proposals < target
+                    && preview.elapsed() >= Duration::from_millis(200)
+                    && !pending.swap(true, Ordering::Relaxed)
+                {
                     if sender
                         .send(RenderMessage::Density {
                             session: Arc::new(session.clone()),
@@ -98,13 +126,16 @@ impl FractallApp {
         let Some(session) = self.density_session.clone() else {
             return;
         };
-        let mut params = session.params.clone();
-        params.density.budget = session.output.counters.proposals;
-        params.density.regime = if session.metropolis {
-            crate::fractal::density_params::DensityRegime::Metropolis
-        } else {
-            crate::fractal::density_params::DensityRegime::Uniform
-        };
+        // While a frame is being colored, retain only the latest requested
+        // settings and snapshot on the UI thread.
+        if self.density_color_worker.upgrade().is_some() {
+            self.density_color_pending = true;
+            return;
+        }
+        self.density_color_pending = false;
+        let worker = Arc::new(());
+        self.density_color_worker = Arc::downgrade(&worker);
+        let mut params = session.image_params();
         params.color = self.params.color.clone();
         params.density_presentation = self.params.density_presentation.clone();
         let references = self.density_references.clone();
@@ -133,10 +164,98 @@ impl FractallApp {
                     version,
                     preview: false,
                 });
-                ctx.request_repaint();
             }
+            drop(worker);
+            ctx.request_repaint();
         });
     }
+
+    fn save_density_snapshot(&mut self) {
+        let Some(snapshot) = self.density_session.clone() else {
+            return;
+        };
+        if self.density_save.is_some() {
+            return;
+        }
+        let path = std::path::PathBuf::from(&self.density_path);
+        let target = (self.density_target != u64::MAX
+            && self.density_target > snapshot.output.counters.proposals)
+            .then_some(self.density_target);
+        let mut params = snapshot.params.clone();
+        params.density.budget = self.params.density.budget;
+        params.color = self.params.color.clone();
+        params.density_presentation = self.params.density_presentation.clone();
+        self.density_error.clear();
+        self.density_save = Some(thread::spawn(move || {
+            crate::io::fdensity::save_snapshot(&path, &snapshot, &params, target)
+                .map_err(|e| format!("Cannot save {}: {e}", path.display()))
+        }));
+    }
+
+    pub(super) fn finish_density_save(&mut self) {
+        let Some(job) = self.density_save.take() else {
+            return;
+        };
+        match job
+            .join()
+            .unwrap_or_else(|_| Err("Checkpoint worker stopped".into()))
+        {
+            Ok(()) => self.clipboard_feedback = Some(("Calculation saved", Instant::now())),
+            Err(error) => {
+                eprintln!("{error}");
+                self.density_error = error;
+            }
+        }
+    }
+
+    pub(super) fn open_density(&mut self, path: &std::path::Path, ctx: &Context) {
+        self.aa_recolor_due = None;
+        let session = match crate::io::fdensity::load(path) {
+            Ok(session) => session,
+            Err(e) => {
+                self.density_error = format!("Cannot open {}: {e}", path.display());
+                return;
+            }
+        };
+        self.xaos.begin_render();
+        self.is_preview = false;
+        self.render_cancel.store(true, Ordering::Relaxed);
+        self.render_receiver = None;
+        self.render_thread.take();
+        self.rendering = false;
+        self.texture_ready_receiver = None;
+        self.texture_ready_sender = None;
+        self.recolor_version.issue();
+        self.density_keep_resolution = true;
+        self.density_seconds = 0.0;
+        self.last_render_time = None;
+        self.last_render_device_label = None;
+        self.last_render_method_label = None;
+        self.density_path = path.to_string_lossy().into_owned();
+        self.params = session.params.clone();
+        self.view = crate::fractal::ViewHp::from_params(&self.params);
+        self.rendering_params = self.params.clone();
+        self.sync_ui_from_params();
+        self.iter_auto = false;
+        self.on_new_scene();
+        self.orbit_cache = None;
+        self.iterations = Default::default();
+        self.zs = Default::default();
+        self.distances = Default::default();
+        self.orbits = Default::default();
+        self.density_target = session
+            .resume_target
+            .unwrap_or_else(|| session.initial_budget())
+            .max(session.output.counters.proposals);
+        self.density_references = Default::default();
+        self.density_session = Some(Arc::new(session));
+        self.render_progress.begin(1, 1);
+        self.render_progress.pass_ready(0);
+        self.rendering_view = Some(self.current_view_snapshot());
+        self.recolor_density(ctx);
+        self.density_error.clear();
+    }
+
     pub(super) fn density_controls(&mut self, ui: &mut egui::Ui, ctx: &Context) {
         if !is_density(self.params.fractal_type) {
             return;
@@ -150,7 +269,11 @@ impl FractallApp {
             }
             if ui
                 .add_enabled(
-                    !self.rendering && self.density_session.is_some(),
+                    !self.rendering
+                        && self
+                            .density_session
+                            .as_ref()
+                            .is_some_and(|s| s.output.counters.proposals < self.density_target),
                     egui::Button::new("Resume"),
                 )
                 .clicked()
@@ -165,11 +288,13 @@ impl FractallApp {
                 .clicked()
             {
                 if let Some(s) = &self.density_session {
-                    self.density_target = s
-                        .output
-                        .counters
-                        .proposals
-                        .saturating_add(s.initial_budget());
+                    self.density_target = s.output.counters.proposals.saturating_add(
+                        if self.params.density.budget == 0 {
+                            s.default_budget()
+                        } else {
+                            self.params.density.budget
+                        },
+                    );
                 }
                 self.start_density(true);
             }
@@ -184,53 +309,26 @@ impl FractallApp {
             ui.text_edit_singleline(&mut self.density_path);
             if ui
                 .add_enabled(
-                    self.density_session.is_some(),
-                    egui::Button::new("Save calculation"),
+                    self.density_session.is_some() && self.density_save.is_none(),
+                    egui::Button::new(if self.density_save.is_some() {
+                        "Saving…"
+                    } else {
+                        "Save calculation"
+                    }),
                 )
                 .clicked()
             {
-                if let Some(s) = &self.density_session {
-                    let mut saved = (**s).clone();
-                    saved.params.color = self.params.color.clone();
-                    saved.params.density_presentation = self.params.density_presentation.clone();
-                    if let Err(e) =
-                        crate::io::fdensity::save(std::path::Path::new(&self.density_path), &saved)
-                    {
-                        self.density_error = e.to_string();
-                    }
-                }
+                self.save_density_snapshot();
             }
-            if ui.button("Open calculation").clicked() {
-                match crate::io::fdensity::load(std::path::Path::new(&self.density_path)) {
-                    Ok(s) => {
-                        self.render_cancel.store(true, Ordering::Relaxed);
-                        self.render_receiver = None;
-                        self.rendering = false;
-                        self.texture_ready_receiver = None;
-                        self.texture_ready_sender = None;
-                        self.density_keep_resolution = true;
-                        self.params = s.params.clone();
-                        self.view = crate::fractal::ViewHp::from_params(&self.params);
-                        self.rendering_params = s.params.clone();
-                        self.selected_type = s.params.fractal_type;
-                        self.palette_index = s.params.color.color_mode;
-                        self.color_repeat = s.params.color.color_repeat;
-                        self.iteration_input = s.params.iteration_max.to_string();
-                        self.density_target = s
-                            .output
-                            .counters
-                            .proposals
-                            .saturating_add(s.initial_budget());
-                        self.density_references = Default::default();
-                        self.density_session = Some(Arc::new(s));
-                        self.render_progress.begin(1, 1);
-                        self.render_progress.pass_ready(0);
-                        self.rendering_view = Some(self.current_view_snapshot());
-                        self.recolor_density(ctx);
-                        self.density_error.clear();
-                    }
-                    Err(e) => self.density_error = e.to_string(),
-                }
+            if ui
+                .add_enabled(
+                    self.density_save.is_none(),
+                    egui::Button::new("Open calculation"),
+                )
+                .clicked()
+            {
+                let path = std::path::PathBuf::from(&self.density_path);
+                self.open_density(&path, ctx);
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -379,11 +477,67 @@ mod tests {
         finish(&mut app, &ctx);
         let refined = &app.density_session.as_ref().unwrap().output;
         assert_eq!(refined.counters.proposals, 4096);
+        assert_eq!(app.export_params().density.budget, 4096);
         assert_eq!(refined.identity, first.output.identity);
         for (old, new) in first.output.channels[0].iter().zip(&refined.channels[0]) {
             assert!(new >= old);
         }
     }
+    #[test]
+    fn background_save_uses_the_snapshot_and_settings_at_click_time() {
+        let ctx = Context::default();
+        let mut app = app(&ctx);
+        app.start_density(false);
+        finish(&mut app, &ctx);
+        let path = std::env::temp_dir().join(format!("gui-save-{}.fdensity", std::process::id()));
+        app.density_path = path.to_string_lossy().into_owned();
+        app.params.density_presentation.gamma = 2.0;
+        app.density_target = 4096;
+        app.save_density_snapshot();
+        app.params.density_presentation.gamma = 1.5;
+        app.density_session = None;
+        app.finish_density_save();
+        assert!(app.density_error.is_empty());
+        let saved = crate::io::fdensity::load(&path).unwrap();
+        assert_eq!(saved.params.density_presentation.gamma, 2.0);
+        assert_eq!(saved.resume_target, Some(4096));
+        assert_eq!(saved.output.counters.proposals, 2048);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn opening_a_partial_checkpoint_restores_target_and_preserves_state_on_error() {
+        let ctx = Context::default();
+        let mut app = app(&ctx);
+        let path = std::env::temp_dir().join(format!("gui-open-{}.fdensity", std::process::id()));
+        let mut session = DensitySession::new(&app.params, false).unwrap();
+        session
+            .accumulate(777, None, &Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        session.resume_target = Some(3177);
+        crate::io::fdensity::save(&path, &session).unwrap();
+        app.open_density(&path, &ctx);
+        assert!(app.density_keep_resolution);
+        assert_eq!(app.density_target, 3177);
+        assert_eq!(app.density_session.as_ref().unwrap().output, session.output);
+        std::fs::write(&path, b"incomplete").unwrap();
+        app.open_density(&path, &ctx);
+        assert!(!app.density_error.is_empty());
+        assert_eq!(app.density_session.as_ref().unwrap().output, session.output);
+        app.start_density(true);
+        finish(&mut app, &ctx);
+        assert_eq!(
+            app.density_session
+                .as_ref()
+                .unwrap()
+                .output
+                .counters
+                .proposals,
+            3177
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn checkpoint_resolution_lock_prevents_implicit_restart() {
         let ctx=Context::default();let mut app=app(&ctx);

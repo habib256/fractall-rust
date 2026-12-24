@@ -1534,6 +1534,9 @@ pub fn render_perturbation_with_cache(
             }
             // G10.5 : streaming intra-passe — tuile terminée livrée au sink
             // (copies locales ; les buffers de sortie restent la vérité).
+            if let Some(report) = tiles.and_then(|t| t.progress) {
+                report(tw * th);
+            }
             if let Some(sink) = tile_sink {
                 sink(crate::render::tiles::TileUpdate {
                     x0,
@@ -2488,6 +2491,9 @@ fn render_perturbation_gmp_path(
                         glitch_mask[idx].store(true, Ordering::Relaxed);
                     }
                 }
+            }
+            if let Some(report) = tiles.and_then(|t| t.progress) {
+                report(tw * th);
             }
             if let Some(sink) = tile_sink {
                 sink(crate::render::tiles::TileUpdate {

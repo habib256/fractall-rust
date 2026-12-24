@@ -109,3 +109,45 @@ verified raw keyframes, shared colorization, target resolution and cache reuse.
 Binary tests and `cargo check --all-targets` passed. No golden images were changed.
 An existing unrelated quad-double test's seed arithmetic was corrected to wrap
 instead of overflowing in debug builds; renderer arithmetic was unchanged.
+
+## 2026-12-23 — progressive rendering and checkpoint exports
+
+Comparison with the pre-existing local release executable dated 2026-12-02.
+The new CLI was built with the repository release profile. Each invocation
+rendered a 1920×1080 image and wrote a PNG and a version 1 checkpoint to
+local temporary storage. The before/after order alternated. Timings are
+median wall times including process launch, rendering, colorization and disk
+writes. Memory is the median peak resident set reported by GNU time, in MiB.
+Every pair of PNGs and every pair of checkpoints matched byte for byte.
+
+| Family | Metropolis ×40, ms | Peak MiB | Uniform ×1, ms | Peak MiB |
+|---|---:|---:|---:|---:|
+| Buddhabrot | 86.5 → 46.5 | 37.9 → 37.7 | 325 → 305 | 50.9 → 43.9 |
+| Nebulabrot | 242 → 104 | 101.2 → 69.8 | 932 → 890 | 138.0 → 101.2 |
+| Anti-Buddhabrot | 138.5 → 96 | 38.1 → 37.7 | 420 → 416 | 37.5 → 37.7 |
+
+Metropolis used four runs per executable with 65,536 measured proposals
+after 40,960 warmup proposals. Avoiding full-frame scratch histograms during
+warmup matters particularly for these short runs. Uniform used three runs
+with 2,000,000 proposals and no warmup. Uniform Anti-Buddhabrot showed
+little change in elapsed time and a 0.25 MiB increase in peak RSS.
+
+Exposure selection counts nonzero bins while retaining the largest candidates
+in a bounded buffer. For a 7680×4320 plane this needs 518.4 KiB of scratch
+space even when all bins are occupied. The full copy previously required at
+least 253 MiB in that case. The selected value matched the full selection
+on ascending, descending, mixed and sparse synthetic 8K planes. An ascending
+plane is a worst case for this approach because each new value enters
+the retained set. It was slower than full selection in the isolated check.
+
+Reproduce the Metropolis case with each executable, substituting 16, 24 or
+33 for the type. For the uniform case change the regime to Uniform, zoom to
+1 and sample count to 2000000.
+
+```sh
+RAYON_NUM_THREADS=8 /usr/bin/time -f '%e seconds, %M KiB' \
+  target/release/fractall-cli --type 24 --width 1920 --height 1080 \
+  --density-samples 65536 --zoom 40 --iterations 120 \
+  --density-settings '{"regime":"Metropolis","nebula_thresholds":[8,32,120]}' \
+  --save-density run.fdensity --output run.png
+```

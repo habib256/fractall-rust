@@ -293,7 +293,7 @@ mod tests {
             2f64.powi(-484),
             2f64.powi(-483) * (1.0 - f64::EPSILON),
             2f64.powi(510),
-            2f64.powi(-537) * 1.6180339887,
+            2f64.powi(-537) * ((1.0 + 5.0_f64.sqrt()) / 2.0),
             3.0f64.sqrt() * 2f64.powi(-500),
         ];
         for &a in &edges {

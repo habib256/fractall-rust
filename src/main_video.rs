@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use fractall_cli::video;
-use video::assemble::{assemble_project, AssembleOptions};
+use video::assemble::{assemble_project, export_frame, AssembleOptions, FrameSelection};
 
 #[derive(Parser)]
 #[command(
@@ -43,6 +43,28 @@ enum Cmd {
         /// Project directory (containing manifest.toml).
         project: PathBuf,
     },
+    /// Validate every keyframe and report maps requiring a render. Read only.
+    Check {
+        /// Project directory with manifest.toml.
+        project: PathBuf,
+    },
+    /// Export one PNG from the assembled timeline, without running ffmpeg.
+    Frame {
+        /// Project directory with the required keyframe maps.
+        project: PathBuf,
+        /// Zero-based frame index (default 0).
+        #[arg(long, conflicts_with_all = ["time", "last"])]
+        index: Option<usize>,
+        /// Timestamp in seconds, rounded to the closest frame.
+        #[arg(long, conflicts_with = "last")]
+        time: Option<f64>,
+        /// Select the final frame.
+        #[arg(long)]
+        last: bool,
+        /// Output PNG file.
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Assemble the video: interpolate frames between keyframes and encode
     /// with ffmpeg (-o video.mp4) or write PNG frames (--frames-dir).
     Assemble {
@@ -65,17 +87,63 @@ fn main() {
     let result: Result<(), Box<dyn std::error::Error>> = match cli.cmd {
         Cmd::Plan { config, project } => video::plan_project(&config, &project).map(|m| {
             println!(
-                "Manifest written: {} ({} keyframes → zoom {})",
+                "Manifest written: {} ({} maps → zoom {})",
                 project.join("manifest.toml").display(),
-                m.video.keyframes,
+                m.video.keyframes + 1,
                 m.location.zoom
             );
         }),
         Cmd::Render { project } => video::render_project(&project).map(|(rendered, skipped)| {
             println!("Keyframes: {rendered} rendered, {skipped} reused");
         }),
-        Cmd::Assemble { project, output, frames_dir, ffmpeg } => {
-            let opts = AssembleOptions { output, frames_dir, ffmpeg };
+        Cmd::Check { project } => video::check_project(&project, |path, reason| {
+            eprintln!("{}: {reason}", path.display());
+        })
+        .and_then(|report| {
+            println!(
+                "{} valid, {} missing, {} unreadable, {} stale",
+                report.valid, report.missing, report.unreadable, report.stale
+            );
+            if report.complete() {
+                Ok(())
+            } else {
+                Err("project incomplete — run `fractall-video render` before assembly".into())
+            }
+        }),
+        Cmd::Frame {
+            project,
+            index,
+            time,
+            last,
+            output,
+        } => {
+            let selection = if last {
+                FrameSelection::Last
+            } else if let Some(t) = time {
+                FrameSelection::Seconds(t)
+            } else {
+                FrameSelection::Index(index.unwrap_or(0))
+            };
+            export_frame(&project, selection, &output).map(|ev| {
+                println!(
+                    "Frame {} of 0..={} written to {}",
+                    ev.frame,
+                    ev.total - 1,
+                    output.display()
+                );
+            })
+        }
+        Cmd::Assemble {
+            project,
+            output,
+            frames_dir,
+            ffmpeg,
+        } => {
+            let opts = AssembleOptions {
+                output,
+                frames_dir,
+                ffmpeg,
+            };
             assemble_project(&project, &opts).map(|stats| {
                 println!(
                     "Video assembled: {} frames ({:.1} s)",

@@ -7,7 +7,6 @@
 //! n'est pas `Send`) ; l'annulation passe par l'`Arc<AtomicBool>` partagé et
 //! est ACQUITTÉE par `VideoJobMsg::Cancelled` (maps conservées — reprise).
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
@@ -20,12 +19,12 @@ use crate::fractal::{default_params_for_type, ColorSpace, FractalParams, Fractal
 use crate::io::fmap::load_fmap;
 use crate::render::{render_request, RenderRequest};
 use crate::video::assemble::{
-    assemble_project_with_progress, colorize_keyframe, interpolate_frame, timeline_sample_count,
+    assemble_project_with_progress, KeyframeCache, interpolate_frame, timeline_sample_count,
     AssembleOptions, AssembleOutcome,
 };
 use crate::video::spline::Dynamic;
 use crate::video::{
-    self, bisection_order, keyframe_params, keyframe_path, map_fingerprint, plan_from_manifest,
+    self, bisection_order, keyframe_params, keyframe_path, plan_from_manifest,
     KeyframeEvent, Manifest, RenderOrder, RenderOutcome,
 };
 
@@ -248,7 +247,7 @@ pub fn estimates(
     let n = video::keyframe_count(zoom)?;
     let velocity = Dynamic::parse(velocity)?;
     let fps = fps.max(1);
-    let frames = timeline_sample_count(n, fps, &velocity)?;
+    let frames = timeline_sample_count(video::target_depth(zoom)?, fps, &velocity)?;
     let (w, h) = even_dims(w, h);
     let ss = ss.max(1) as u64;
     let render_w = (w as u64)
@@ -301,6 +300,7 @@ pub fn build_manifest(s: &StudioSettings, t: &TargetView) -> Manifest {
     m.lighting.beta = s.lighting_beta;
     if s.palette_scroll && s.palette_cycles != 0.0 {
         if let Ok(est) = estimates(&t.zoom, m.video.fps, &velocity, w, h, 1) {
+            if est.frames <= 1 { return m; }
             m.dynamics.palette_offset =
                 Some(palette_scroll_spline(est.duration_s, s.palette_cycles));
         }
@@ -310,7 +310,7 @@ pub fn build_manifest(s: &StudioSettings, t: &TargetView) -> Manifest {
 
 fn run_assemble(
     m: &Manifest,
-    project: &PathBuf,
+    project: &Path,
     use_ffmpeg: bool,
     cancel: &Arc<AtomicBool>,
     tx: &mpsc::Sender<VideoJobMsg>,
@@ -337,31 +337,30 @@ fn run_assemble(
     }
 }
 
-/// Charge la map de la keyframe `k` et émet sa miniature (canaux
-/// sous-échantillonnés). Silencieux si la map est illisible (mi-écriture,
-/// annulation) : la miniature arrivera au prochain passage.
 fn emit_thumb(
-    project: &Path,
+    map: &crate::io::fmap::FractalMap,
     k: u32,
     color_space: ColorSpace,
     tx: &mpsc::Sender<VideoJobMsg>,
-) {
-    if let Ok(map) = load_fmap(&keyframe_path(project, k)) {
-        let density=super::timeline::density_thumb(&map,THUMB_MAX_H);
-        let (w,h,iterations,zs)=if let Some((d,_))=&density {(d.width,d.height,Vec::new(),Vec::new())} else {thumb_channels(&map,THUMB_MAX_H)};
-        let _ = tx.send(VideoJobMsg::Thumb {
-            density,
-            k,
-            w,
-            h,
-            fractal_type: map.params.fractal_type,
-            color_space,
-            iter_max: map.params.iteration_max,
-            iterations,
-            zs,
-            provisional: false,
-        });
-    }
+) -> bool {
+    let density = super::timeline::density_thumb(map, THUMB_MAX_H);
+    let (w, h, iterations, zs) = if let Some((d, _)) = &density {
+        (d.width, d.height, Vec::new(), Vec::new())
+    } else {
+        thumb_channels(map, THUMB_MAX_H)
+    };
+    tx.send(VideoJobMsg::Thumb {
+        density,
+        k,
+        w,
+        h,
+        fractal_type: map.params.fractal_type,
+        color_space,
+        iter_max: map.params.iteration_max,
+        iterations,
+        zs,
+        provisional: false,
+    }).is_ok()
 }
 
 /// « Générer » : plan → render (progression par map) → assemble (progression
@@ -385,7 +384,7 @@ pub fn spawn_generate(
         };
         let total = m.video.keyframes + 1;
         let mut done = 0u32;
-        let render = video::render_project_with_progress_ordered(
+        let render = video::render_project_with_maps(
             &project,
             RenderOrder::Bisection,
             &cancel,
@@ -401,14 +400,15 @@ pub fn spawn_generate(
                         k,
                         seconds: Some(seconds),
                     });
-                    emit_thumb(&project, k, m.color.color_space, &tx);
                 }
                 KeyframeEvent::Skipped { k, .. } => {
                     done += 1;
                     let _ = tx.send(VideoJobMsg::RenderProgress { done, total, k, seconds: None });
-                    emit_thumb(&project, k, m.color.color_space, &tx);
                 }
                 KeyframeEvent::Invalidated { .. } => {}
+            },
+            &mut |k, map| {
+                emit_thumb(map, k, m.color.color_space, &tx);
             },
         );
         match render {
@@ -437,13 +437,15 @@ pub fn spawn_thumb_scan(
 ) -> mpsc::Receiver<VideoJobMsg> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
+        let Ok(m) = Manifest::load(&project.join("manifest.toml")) else { return };
+        if video::validate_project_keyframes(&m) != Ok(n) { return; }
         for k in bisection_order(n) {
-            if keyframe_path(&project, k).exists() {
-                emit_thumb(&project, k, color_space, &tx);
+            let Ok(map) = load_fmap(&keyframe_path(&project, k)) else { continue };
+            let Ok(expected) = keyframe_params(&m, k) else { continue };
+            if video::map_matches(&map, &expected) && !emit_thumb(&map, k, color_space, &tx) {
+                break;
             }
         }
-        // Boucle bornée : le thread se termine seul, même si le récepteur
-        // est parti (les send échouent silencieusement).
     });
     rx
 }
@@ -508,14 +510,15 @@ pub enum ScrubReply {
     Missing { k: u32, version: u64 },
 }
 
-/// Worker de scrub : possède un petit cache de keyframes colorisées (LRU 4,
-/// éviction de la plus éloignée) et répond à la DERNIÈRE demande reçue
+/// Worker de scrub : partage les règles de cache et de validation de
+/// l’assembleur et répond à la DERNIÈRE demande reçue
 /// (drain du canal = debounce naturel pendant un drag). Le thread s'arrête
 /// quand l'émetteur est droppé (respawn au changement de palette/projet).
 pub fn spawn_scrub_worker(
     project: PathBuf,
     manifest: Manifest,
 ) -> (mpsc::Sender<ScrubRequest>, mpsc::Receiver<ScrubReply>) {
+    let animated = manifest.dynamics.palette_offset.is_some();
     let (tx_req, rx_req) = mpsc::channel::<ScrubRequest>();
     let (tx_rep, rx_rep) = mpsc::channel();
     std::thread::spawn(move || {
@@ -527,59 +530,25 @@ pub fn spawn_scrub_worker(
             Err(_) => return,
         };
         let n = manifest.video.keyframes;
-        let mut cache: HashMap<u32, (u64, Arc<Vec<u8>>)> = HashMap::new();
-
-        // Colorise (ou ressort du cache) la keyframe k. None si la map est
-        // absente/illisible ou de géométrie inattendue (projet obsolète).
-        fn colorized(
-            cache: &mut HashMap<u32, (u64, Arc<Vec<u8>>)>,
-            project: &Path,
-            manifest: &Manifest,
-            offset: f64,
-            src_w: usize,
-            src_h: usize,
-            k: u32,
-        ) -> Option<Arc<Vec<u8>>> {
-            let offset_bits = offset.to_bits();
-            if let Some((bits, c)) = cache.get(&k) {
-                if *bits == offset_bits {
-                    return Some(c.clone());
-                }
-            }
-            let map = load_fmap(&keyframe_path(project, k)).ok()?;
-            if map.params.width as usize != src_w || map.params.height as usize != src_h {
-                return None;
-            }
-            let rgb = Arc::new(colorize_keyframe(&map, manifest, offset).ok()?);
-            if cache.len() >= 4 {
-                if let Some(&far) = cache.keys().max_by_key(|&&kk| kk.abs_diff(k)) {
-                    cache.remove(&far);
-                }
-            }
-            cache.insert(k, (offset_bits, rgb.clone()));
-            Some(rgb)
-        }
+        let mut cache = KeyframeCache::new(&project, &manifest, animated);
 
         while let Ok(first) = rx_req.recv() {
             let mut req = first;
             while let Ok(newer) = rx_req.try_recv() {
                 req = newer;
             }
-            let mut k = (req.p.floor() as u32).min(n);
-            let mut frac = (req.p - k as f64).clamp(0.0, 1.0 - 1e-9);
-            if k >= n {
-                k = n;
-                frac = 0.0;
-            }
-            let z = 2f64.powf(frac);
+            let p = if req.p.is_finite() { req.p.clamp(0.0, f64::from(n)) } else { 0.0 };
+            let k = p.floor() as u32;
+            let z = 2f64.powf(p - f64::from(k));
             let offset = req.palette_offset;
-            let Some(curr) = colorized(&mut cache, &project, &manifest, offset, src_w, src_h, k)
+            cache.select(k);
+            let Ok(curr) = cache.colorized(k, offset)
             else {
                 let _ = tx_rep.send(ScrubReply::Missing { k, version: req.version });
                 continue;
             };
             let next = (z > 1.0 && k < n)
-                .then(|| colorized(&mut cache, &project, &manifest, offset, src_w, src_h, k + 1))
+                .then(|| cache.colorized(k + 1, offset).ok())
                 .flatten();
             let missing_next = z > 1.0 && k < n && next.is_none();
             let rgb = interpolate_frame(
@@ -664,7 +633,7 @@ pub(crate) fn check_assemble_only(manifest: &Manifest, project: &Path) -> Result
     }
     let expected = keyframe_params(&probe, 0)?;
     match load_fmap(&keyframe_path(project, 0)) {
-        Ok(map0) if map_fingerprint(&map0.params) == map_fingerprint(&expected) => Ok(()),
+        Ok(map0) if video::map_matches(&map0, &expected) => Ok(()),
         Ok(_) => Err("the existing keyframes no longer match the settings \
              (target, dimensions or iterations changed) — use Generate"
             .into()),
@@ -676,7 +645,8 @@ pub(crate) fn check_assemble_only(manifest: &Manifest, project: &Path) -> Result
 mod tests {
     use super::*;
     use std::time::Duration;
-    use crate::video::assemble::timeline;
+    use crate::video::assemble::{timeline, colorize_keyframe};
+    use crate::video::map_fingerprint;
 
     #[test]
     fn even_dims_rounds_down_with_floor() {

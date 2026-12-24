@@ -19,7 +19,7 @@ use crate::fractal::{
 use crate::gpu::GpuRenderer;
 use crate::gui::hq_render_state::{HqRenderEvent, HqRenderResult, HqRenderState};
 use crate::gui::nav;
-use crate::gui::progressive::{upscale_nearest, ProgressiveConfig, RenderMessage};
+use crate::gui::progressive::{upscale_rgb_nearest, ProgressiveConfig, RenderMessage};
 use crate::gui::sage::{self, IterAction};
 use crate::gui::texture::rgb_image_to_color_image;
 use crate::gui::view_history::{self, ViewHistory};
@@ -122,10 +122,14 @@ fn cpu_precision_label(params: &FractalParams, mode: AlgorithmMode) -> String {
 pub struct FractallApp {
     density_session: Option<Arc<crate::fractal::density::DensitySession>>,
     density_target: u64,
+    density_preview_pending: Arc<AtomicBool>,
+    density_color_worker: std::sync::Weak<()>,
+    density_color_pending: bool,
     density_keep_resolution: bool,
     density_references: Arc<std::sync::Mutex<Vec<f64>>>,
     density_seconds: f64,
     density_path: String,
+    density_save: Option<thread::JoinHandle<Result<(), String>>>,
     density_error: String,
     // État fractale
     params: FractalParams,
@@ -140,7 +144,7 @@ pub struct FractallApp {
     texture: Option<TextureHandle>,
     displayed_frame: Option<DisplayedFrame>,
     rendering_params: FractalParams,
-    raw_preview: bool,
+    raw_preview: Option<(u32, u32)>,
     /// Overlay partiel de navigation (RGBA, transparent là où le rendu en cours
     /// n'a pas encore calculé) + la vue à laquelle il correspond. Composé
     /// PAR-DESSUS la texture principale warpée : port de la « dynamic
@@ -224,7 +228,11 @@ pub struct FractallApp {
     // Fenêtre de rendu haute résolution
     show_render_dialog: bool,
     render_resolution_preset: RenderResolutionPreset,
+    custom_resolution: [u32; 2],
+    export_directory: String,
+    hq_dimensions: (u32, u32),
     hq_render_state: HqRenderState,
+    hq_cancel: Arc<AtomicBool>,
     hq_render_receiver: Option<mpsc::Receiver<HqRenderEvent>>,
 
     // Canal dédié pour les recolorisations asynchrones (changement palette/color_repeat)
@@ -233,6 +241,7 @@ pub struct FractallApp {
     recolor_receiver: mpsc::Receiver<RecolorReadyMessage>,
     /// Compteur de version pour ignorer les recolorisations obsolètes (si l'utilisateur change le slider rapidement)
     recolor_version: crate::gui::async_version::AsyncVersion,
+    aa_recolor_due: Option<Instant>,
 
     // Zone de texte pour le nombre d'itérations
     iteration_input: String,
@@ -331,14 +340,16 @@ enum RenderResolutionPreset {
     Window,
     Res4K,
     Res8K,
+    Custom,
 }
 
 impl RenderResolutionPreset {
-    fn resolution(self, window_w: u32, window_h: u32) -> (u32, u32) {
+    fn resolution(self, window_w: u32, window_h: u32, custom: [u32; 2]) -> (u32, u32) {
         match self {
             RenderResolutionPreset::Window => (window_w, window_h),
             RenderResolutionPreset::Res4K => (3840, 2160),
             RenderResolutionPreset::Res8K => (7680, 4320),
+            RenderResolutionPreset::Custom => (custom[0], custom[1]),
         }
     }
 }
@@ -384,7 +395,7 @@ struct TextureReadyMessage {
     zs: Arc<Vec<Complex64>>,
     distances: Vec<f64>,
     orbits: Vec<Option<crate::fractal::orbit_traps::OrbitData>>,
-    is_preview: bool,
+    preview_size: Option<(u32, u32)>,
     effective_mode: AlgorithmMode,
     precision_label: String,
 }
@@ -490,9 +501,17 @@ impl FractallApp {
         let (julia_preview_tx, julia_preview_rx) = mpsc::channel();
 
         let mut app = Self {
+            density_preview_pending: Default::default(),
+            density_color_worker: Default::default(),
+            density_color_pending: false,
             density_references: Default::default(),
-            density_session: None, density_target: 0, density_keep_resolution: false, density_seconds: 0.0,
-            density_path: "calculation.fdensity".into(), density_error: String::new(),
+            density_session: None,
+            density_target: 0,
+            density_keep_resolution: false,
+            density_seconds: 0.0,
+            density_save: None,
+            density_path: "calculation.fdensity".into(),
+            density_error: String::new(),
             params: params.clone(),
             iterations: Arc::new(Vec::new()),
             zs: Arc::new(Vec::new()),
@@ -501,7 +520,7 @@ impl FractallApp {
             texture: None,
             displayed_frame: None,
             rendering_params: params.clone(),
-            raw_preview: false,
+            raw_preview: None,
             nav_overlay_texture: None,
             nav_overlay_view: None,
             texture_view: None,
@@ -543,11 +562,16 @@ impl FractallApp {
             last_render_finished: None,
             show_render_dialog: false,
             render_resolution_preset: RenderResolutionPreset::Res4K,
+            custom_resolution: [1920, 1080],
+            export_directory: ".".to_owned(),
+            hq_dimensions: (0, 0),
             hq_render_state: Default::default(),
+            hq_cancel: Default::default(),
             hq_render_receiver: None,
             recolor_sender: recolor_tx,
             recolor_receiver: recolor_rx,
             recolor_version: Default::default(),
+            aa_recolor_due: None,
 
             iteration_input: params.iteration_max.to_string(),
             iteration_input_has_focus: false,
@@ -603,6 +627,7 @@ impl FractallApp {
         self.palette_index = self.params.color.color_mode;
         self.color_repeat = self.params.color.color_repeat;
         self.out_coloring_mode = self.params.color.out_coloring_mode;
+        self.restore_aa_controls();
         if self.params.fractal_type == FractalType::Lyapunov {
             self.selected_lyapunov_preset = self.params.formula.lyapunov_preset;
         }
@@ -818,9 +843,23 @@ impl FractallApp {
         self.edit_view_hp(|view| view.zoom_at(0.5, 0.5, 1.0 / factor));
     }
 
+    fn restore_aa_controls(&mut self) {
+        let sampling = &self.params.sampling;
+        self.aa_samples = sampling.aa_samples.unwrap_or(1).max(1);
+        self.aa_jitter_scale = if sampling.aa_samples.is_some() || sampling.jitter_scale > 0.0 {
+            crate::gui::render_state::normalized_jitter_scale(sampling.jitter_scale)
+        } else {
+            1.0
+        };
+    }
+
     /// Charge l'état de la fractale depuis un fichier PNG contenant des métadonnées.
     fn load_from_png(&mut self, path: &std::path::Path) {
-        match crate::io::png::load_png_metadata(path) {
+        match crate::io::png::params_for_rerender(
+            path,
+            Some(self.params.width),
+            Some(self.params.height),
+        ) {
             Ok(params) => {
                 // Restaurer le type de fractale
                 self.selected_type = params.fractal_type;
@@ -830,12 +869,8 @@ impl FractallApp {
                 self.color_repeat = params.color.color_repeat;
                 self.out_coloring_mode = params.color.out_coloring_mode;
 
-                // Restaurer les params (mais garder les dimensions actuelles de la fenêtre)
-                let current_width = self.params.width;
-                let current_height = self.params.height;
                 self.params = params;
-                self.params.width = current_width;
-                self.params.height = current_height;
+                self.restore_aa_controls();
 
                 // Fractales densité: color_repeat limité à 1..=8
                 let is_density = matches!(
@@ -965,139 +1000,45 @@ impl FractallApp {
         let (window_width, window_height) = self.view.dimensions();
         let (render_width, render_height) = self
             .render_resolution_preset
-            .resolution(window_width, window_height);
+            .resolution(window_width, window_height, self.custom_resolution);
 
         // Params du rendu haute résolution : dimensions, aspect et invariant
         // mode → canaux, dans une fonction PURE (donc verrouillée par tests).
-        let render_params = crate::gui::hq_render_state::hq_render_params(
+        let mut render_params = crate::gui::hq_render_state::hq_render_params(
             &self.params,
             render_width,
             render_height,
         );
 
-        // Copier les coordonnées HP pour le thread
-        let (center_x_hp, center_y_hp, span_x_hp, span_y_hp) = self.view.decimal_parts();
-
         // Canal de communication
         let (tx, rx) = mpsc::channel();
         self.hq_render_receiver = Some(rx);
         self.hq_render_state.begin();
+        self.hq_cancel = Default::default();
+        let cancel = self.hq_cancel.clone();
 
         println!("Rendering at {}x{}...", render_width, render_height);
 
-        // Configuration progressive (même logique que le rendu fenêtre)
-        let allow_intermediate = !matches!(
-            render_params.fractal_type,
-            FractalType::VonKoch
-                | FractalType::Dragon
-                | FractalType::Buddhabrot
-                | FractalType::Nebulabrot
-                | FractalType::AntiBuddhabrot
-                | FractalType::Lyapunov
-        );
-        let render_plan = crate::fractal::wisdom::plan(&render_params);
-        let will_use_perturbation = allow_intermediate
-            && render_plan.algorithm == crate::fractal::wisdom::Algorithm::Perturbation;
-        let config = if crate::fractal::density::is_density(render_params.fractal_type) {ProgressiveConfig::single_pass()} else {ProgressiveConfig::for_params_with_intermediate(
-            render_width,
-            render_height,
-            render_params.engine.use_gmp,
-            allow_intermediate,
-            will_use_perturbation,
-        )};
-
-        // Lancer le rendu progressif dans un thread séparé (multi-passes pour barre de progression)
+        self.hq_dimensions = (render_width, render_height);
+        let samples = self.aa_samples.max(1);
+        render_params.sampling.jitter_scale =
+            crate::gui::render_state::normalized_jitter_scale(self.aa_jitter_scale);
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let filename = format!("fractal_{render_width}x{render_height}_{timestamp}.png");
+        let path = std::path::Path::new(self.export_directory.trim()).join(filename);
         thread::spawn(move || {
-            let cancel = Arc::new(AtomicBool::new(false));
-            let total_passes = config.passes.len() as f32;
-            let mut previous_pass: Option<(Vec<u32>, Vec<Complex64>, u32, u32)> = None;
-            /// Résultat final du rendu HQ : sortie typée du dispatcher (G5).
-            type HqFinal = crate::render::RenderOutput;
-            let mut final_result: Option<HqFinal> = None;
-
-            for (pass_index, &scale_divisor) in config.passes.iter().enumerate() {
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = tx.send(HqRenderEvent::Error("Render cancelled".to_string()));
-                    return;
-                }
-                let pass_width = (render_width / scale_divisor as u32).max(1);
-                let pass_height = (render_height / scale_divisor as u32).max(1);
-                let mut pass_params = render_params.clone();
-                pass_params.width = pass_width;
-                pass_params.height = pass_height;
-
-                // ⚠️ PAS de réutilisation grossière inter-passes : elle copie le
-                // pixel (i/r, j/r) de la passe précédente dont le centre est
-                // décalé de (r−1)/2 px (1,5 px à r=4) → treillis 1/16 de pixels
-                // FAUX dans l'image finale (mesuré : 559/65536 px à 256², vue
-                // par défaut). Gain ≤ 6 % pour une sortie inexacte — supprimé
-                // (bug 2026-08-23). Le dispatcher garde le mécanisme pour
-                // d'autres appelants/tests.
-                let _ = &previous_pass;
-                let result = render_request(RenderRequest::new(&pass_params, &cancel), &mut None);
-
-                match result {
-                    Some(out) => {
-                        // Progression : 5% au début, puis 5–90% répartis sur les passes, 90–95% sauvegarde
-                        let pass_progress = (pass_index + 1) as f32 / total_passes * 0.85f32; // 0.85 * (1/5..5/5)
-                        let progress = 0.05f32 + pass_progress; // 5% -> 90%
-                        let _ = tx.send(HqRenderEvent::Progress(progress));
-
-                        if pass_index + 1 == config.passes.len() {
-                            // Canaux annexes conservés : sans eux le PNG HQ des
-                            // modes Distance*/OrbitTraps/Wings retombe sur Smooth.
-                            final_result = Some(out);
-                            break;
-                        }
-                        previous_pass = Some((out.iterations, out.zs, pass_width, pass_height));
-                    }
-                    None => {
-                        let _ = tx.send(HqRenderEvent::Error("Render cancelled".to_string()));
-                        return;
-                    }
-                }
-            }
-
-            if let Some(out) = final_result {
-                let _ = tx.send(HqRenderEvent::Progress(0.92));
-
-                use std::path::Path;
-                let timestamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let filename = format!(
-                    "fractal_{}x{}_{}.png",
-                    render_width, render_height, timestamp
-                );
-
-                // Colorisation VÉRIFIÉE (G5) : un canal requis absent = erreur
-                // affichée, pas un PNG HQ silencieusement retombé sur Smooth.
-                let buffer = match crate::io::png::colorize_output(&render_params, &out) {
-                    Ok(rgb) => rgb,
-                    Err(e) => {
-                        let _ = tx.send(HqRenderEvent::Error(format!(
-                            "Colorization error: {e}"
-                        )));
-                        return;
-                    }
-                };
-                if let Err(e) = crate::io::png::save_png_rgb_with_metadata(
-                    &render_params,
-                    &buffer,
-                    Path::new(&filename),
-                    &center_x_hp,
-                    &center_y_hp,
-                    &span_x_hp,
-                    &span_y_hp,
-                ) {
-                    let _ = tx.send(HqRenderEvent::Error(format!("Error saving PNG: {}", e)));
-                } else {
-                    let _ = tx.send(HqRenderEvent::Progress(1.0));
-                    println!("High quality render saved: {}", filename);
-                    let _ = tx.send(HqRenderEvent::Done(filename));
-                }
-            }
+            let result = crate::gui::hq_render_state::export_png(
+                render_params, samples, &path, &cancel,
+                |value| { let _ = tx.send(HqRenderEvent::Progress(value)); },
+            );
+            let event = match result {
+                Ok(()) => HqRenderEvent::Done(path.display().to_string()),
+                Err(error) => HqRenderEvent::Error(error),
+            };
+            let _ = tx.send(event);
         });
     }
 
@@ -1114,8 +1055,15 @@ impl FractallApp {
     }
 
     fn start_render_with(&mut self, refine: bool) {
-        if crate::fractal::density::is_density(self.params.fractal_type) { self.start_density(false); return; }
+        self.aa_recolor_due = None;
+        if crate::fractal::density::is_density(self.params.fractal_type) {
+            self.start_density(false);
+            return;
+        }
         self.density_session = None;
+        self.density_color_pending = false;
+        self.density_keep_resolution = false;
+        self.density_error.clear();
         // Annuler tout rendu en cours
         if self.rendering {
             self.render_cancel.store(true, Ordering::Relaxed);
@@ -1256,8 +1204,9 @@ impl FractallApp {
         self.rendering_view = Some(self.current_view_snapshot());
         self.render_start_time = Some(Instant::now());
 
-        // Créer le channel de communication
-        let (sender, receiver) = mpsc::channel();
+        // Borner les images en attente si le rendu devance l'affichage.
+        // Seul le thread de rendu peut attendre, jamais un worker Rayon.
+        let (sender, receiver) = mpsc::sync_channel(2);
         self.render_receiver = Some(receiver);
 
         // Canal pour les textures pré-colorisées (évite de bloquer l'UI)
@@ -1273,7 +1222,6 @@ impl FractallApp {
         let full_width = self.params.width;
         let full_height = self.params.height;
         let gpu_renderer = self.gpu_renderer.clone();
-        let use_gpu = use_gpu;
         let orbit_cache = self.orbit_cache.clone();
         // Anti-aliasing multi-sample : jitter F3 par pixel sur CPU et GPU.
         let aa_samples = self.aa_samples.max(1);
@@ -1308,7 +1256,6 @@ impl FractallApp {
 
         // Spawner le thread de rendu progressif
         let handle = thread::spawn(move || {
-            let mut previous_pass: Option<(Arc<Vec<u32>>, Arc<Vec<Complex64>>, u32, u32)> = None;
             // G10.5 : dernière passe colorisée (base du streaming tuiles).
             let mut last_colored: Option<(Vec<u8>, u32, u32)> = None;
             let mut current_orbit_cache = orbit_cache;
@@ -1379,14 +1326,14 @@ impl FractallApp {
                     ) {
                     None
                 } else {
-                    last_colored.as_ref().map(|(rgb, w, h)| {
-                        let base = if (*w, *h) == (pass_width, pass_height) {
-                            rgb.clone()
+                    last_colored.take().map(|(rgb, w, h)| {
+                        let base = if (w, h) == (pass_width, pass_height) {
+                            rgb
                         } else {
                             crate::gui::progressive::upscale_rgb_nearest(
-                                rgb,
-                                *w,
-                                *h,
+                                &rgb,
+                                w,
+                                h,
                                 pass_width,
                                 pass_height,
                             )
@@ -1444,7 +1391,7 @@ impl FractallApp {
                             }
                             if last_sent.elapsed() >= Duration::from_millis(100) {
                                 *last_sent = Instant::now();
-                                let _ = tx.send(RenderMessage::TileProgress {
+                                let _ = tx.try_send(RenderMessage::TileProgress {
                                     display_buffer: base.clone(),
                                     width: pass_width,
                                     height: pass_height,
@@ -1466,7 +1413,7 @@ impl FractallApp {
                             }
                             if last_sent.elapsed() >= NAV_STREAM_INTERVAL {
                                 *last_sent = Instant::now();
-                                let _ = tx.send(RenderMessage::NavProgress {
+                                let _ = tx.try_send(RenderMessage::NavProgress {
                                     rgba: rgba.clone(),
                                     width: pass_width,
                                     height: pass_height,
@@ -1476,6 +1423,7 @@ impl FractallApp {
                     }
                 });
                 let tile_opts = Some(crate::render::tiles::TileOpts {
+                    progress: None,
                     priority: tile_priority,
                     sink: sink_closure
                         .as_ref()
@@ -1489,7 +1437,6 @@ impl FractallApp {
                 // XaoS marquait ensuite `col_exact` (map None) → jamais
                 // raffinés, propagés par l'écho de zoom en zoom (bug 2026-08-23).
                 let reuse: Option<(&[u32], &[Complex64], u32, u32)> = None;
-                let _ = &previous_pass;
                 // Le plan global choisit le backend ; sa spécialisation CPU
                 // reste disponible pour le libellé en cas de choix/fallback CPU.
                 let cpu_plan = crate::render::CpuRenderPlan::for_params(&pass_params);
@@ -1499,7 +1446,7 @@ impl FractallApp {
                     crate::fractal::wisdom::Device::Cpu
                 };
                 let plan = crate::render::RenderPlan::for_device(&pass_params, device);
-                let mut request = RenderRequest::new(&pass_params, &cancel);
+                let mut request = RenderRequest::new(&pass_params, &cancel).with_compact_orbits();
                 if let Some(previous) = reuse {
                     request = request.with_progressive_reuse(previous.into());
                 }
@@ -1570,20 +1517,9 @@ impl FractallApp {
                             distances,
                         } = out;
                         // Buffers bruts en Arc : partagés (sans memcpy) entre la
-                        // passe suivante, la frame source XaoS et l'état de l'app.
+                        // frame source XaoS et l'état de l'app.
                         let iterations = Arc::new(iterations);
                         let zs = Arc::new(zs);
-                        if pass_index + 1 < config.passes.len() {
-                            previous_pass = Some((
-                                Arc::clone(&iterations),
-                                Arc::clone(&zs),
-                                pass_width,
-                                pass_height,
-                            ));
-                        } else {
-                            previous_pass = None;
-                        }
-
                         // G10.4 : frame source XaoS pour les rendus suivants
                         // (positions vraies héritées du mapping si des pixels
                         // ont été copiés, zéro sinon). Passes GPU exclues (le
@@ -1667,7 +1603,10 @@ impl FractallApp {
                             pass_height,
                         );
                         // G10.5 : base du streaming tuiles de la passe suivante.
-                        last_colored = Some((colored_buffer.clone(), pass_width, pass_height));
+                        last_colored = (!is_final_pass
+                            && !refine
+                            && !params.color.out_coloring_mode.requires_orbit_channel())
+                            .then(|| (colored_buffer.clone(), pass_width, pass_height));
 
                         let _ = sender.send(RenderMessage::PassComplete {
                             pass_index: pass_index as u8,
@@ -1686,12 +1625,6 @@ impl FractallApp {
                             final_pass,
                         });
 
-                        // Délai pour laisser l'UI afficher cette passe avant de continuer
-                        // Sans ce délai, les passes rapides s'empilent et l'affichage progressif
-                        // ne fonctionne pas (ex: passe 3 et 4 quasi simultanées)
-                        if pass_index + 1 < config.passes.len() {
-                            thread::sleep(Duration::from_millis(16)); // ~1 frame à 60fps
-                        }
                     }
                     None => {
                         let _ = sender.send(RenderMessage::Cancelled);
@@ -1715,7 +1648,10 @@ impl FractallApp {
                     if k > 0 || !reused_center {
                         p.sampling.aa_jitter = Some((u64::from(k), aa_jitter_scale));
                         let rendered = render_planned(
-                            PlannedRenderRequest::new(render_plan, RenderRequest::new(&p, &cancel)),
+                            PlannedRenderRequest::new(
+                                render_plan,
+                                RenderRequest::new(&p, &cancel).with_compact_orbits(),
+                            ),
                             gpu_renderer.as_deref(),
                             &mut current_orbit_cache,
                         );
@@ -1729,13 +1665,15 @@ impl FractallApp {
                             return;
                         }
                     }
-                    let _ = sender.send(RenderMessage::AaProgress {
+                    if sender.send(RenderMessage::AaProgress {
                         display_buffer: accum.average(),
                         width: full_width,
                         height: full_height,
                         sample: k + 1,
                         total: aa_samples,
-                    });
+                    }).is_err() {
+                        return;
+                    }
                 }
             }
 
@@ -1762,6 +1700,10 @@ impl FractallApp {
             // Message obsolète, on continue à vider le channel
         }
 
+        if self.density_color_pending && self.density_color_worker.upgrade().is_none() {
+            self.recolor_density(ctx);
+        }
+
         // Traiter d'abord une texture prête (calcul faite hors thread principal)
         if let Some(ref rx) = self.texture_ready_receiver {
             if let Ok(tex) = rx.try_recv() {
@@ -1778,7 +1720,7 @@ impl FractallApp {
                 });
                 self.iterations = tex.iterations;
                 self.zs = tex.zs;
-                self.raw_preview = tex.is_preview;
+                self.raw_preview = tex.preview_size;
                 self.distances = Arc::new(tex.distances);
                 self.orbits = Arc::new(tex.orbits);
                 // Le brut reste disponible pour recoloriser, même quand la
@@ -1791,8 +1733,10 @@ impl FractallApp {
                     self.update_texture(ctx);
                 } else {
                     self.recolor_version.issue();
-                    self.is_preview = tex.is_preview;
-                    self.load_texture_from_buffer(ctx, tex.display_buffer, tex.params, (!tex.is_preview).then_some(1));
+                    self.is_preview = tex.preview_size.is_some();
+                    self.load_texture_from_buffer(
+                        ctx, tex.display_buffer, tex.params, tex.preview_size.is_none().then_some(1),
+                    );
                 }
                 ctx.request_repaint();
                 return;
@@ -1812,7 +1756,11 @@ impl FractallApp {
                 Some(r) => r,
                 None => return, // Pas de receiver, mais on a déjà demandé le repaint
             };
-            receiver.try_recv().ok()
+            match receiver.try_recv() {
+                Ok(msg) => Some(msg),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(RenderMessage::Cancelled),
+            }
         };
 
         let Some(msg) = msg else {
@@ -1820,7 +1768,12 @@ impl FractallApp {
         };
 
         match msg {
-            RenderMessage::Density {session,done,error} => {
+            RenderMessage::Density {
+                session,
+                done,
+                error,
+            } => {
+                self.density_preview_pending.store(false, Ordering::Relaxed);
                 self.density_session = Some(session);
                 self.render_progress.pass_ready(0);
                 if done { self.rendering=false; self.last_render_time=self.render_start_time.map(|t| t.elapsed().as_secs_f64()); }
@@ -1839,7 +1792,7 @@ impl FractallApp {
                 orbits,
                 width,
                 height,
-                colored_buffer: _, // ignoré : on re-colorise avec la palette actuelle (params)
+                colored_buffer,
                 xaos_frame,
                 xaos_approx,
                 final_pass,
@@ -1868,39 +1821,20 @@ impl FractallApp {
                 let mut params = self.rendering_params.clone();
                 params.color = self.params.color.clone();
                 let repaint_ctx = ctx.clone();
-                let (total_width, total_height) = (params.width, params.height);
-                thread::spawn(move || {
-                    let (iterations, zs, distances, orbits, disp_w, disp_h, is_preview) =
-                        if scale_divisor > 1 {
-                            let (upscaled_iter, upscaled_zs) = upscale_nearest(
-                                &iterations,
-                                &zs,
-                                width,
-                                height,
-                                total_width,
-                                total_height,
-                            );
-                            (
-                                Arc::new(upscaled_iter),
-                                Arc::new(upscaled_zs),
-                                Vec::new(),
-                                Vec::new(),
-                                total_width,
-                                total_height,
-                                true,
-                            )
-                        } else {
-                            (iterations, zs, distances, orbits, width, height, false)
-                        };
-                    let display_buffer = colorize_buffer(
-                        &iterations,
-                        &zs,
-                        &distances,
-                        &orbits,
-                        &params,
-                        disp_w,
-                        disp_h,
-                    );
+                let recolor = !same_colors(&self.rendering_params, &params);
+                let preview_size = (scale_divisor > 1).then_some((width, height));
+                let prepare = move || {
+                    // Conserver les canaux bruts à leur résolution native.
+                    let rgb = if recolor {
+                        colorize_buffer(&iterations, &zs, &distances, &orbits, &params, width, height)
+                    } else {
+                        colored_buffer
+                    };
+                    let display_buffer = if preview_size.is_some() {
+                        upscale_rgb_nearest(&rgb, width, height, params.width, params.height)
+                    } else {
+                        rgb
+                    };
                     let _ = tx.send(TextureReadyMessage {
                         params,
                         pass_index,
@@ -1909,12 +1843,17 @@ impl FractallApp {
                         zs,
                         distances,
                         orbits,
-                        is_preview,
+                        preview_size,
                         effective_mode,
                         precision_label,
                     });
                     repaint_ctx.request_repaint();
-                });
+                };
+                if preview_size.is_some() || recolor {
+                    thread::spawn(prepare);
+                } else {
+                    prepare();
+                }
                 ctx.request_repaint();
             }
 
@@ -1923,6 +1862,9 @@ impl FractallApp {
                 width,
                 height,
             } => {
+                if !same_colors(&self.params, &self.rendering_params) {
+                    return;
+                }
                 // Buffer à la taille de la PASSE : upscaler vers la vue pleine
                 // (comme PassComplete) — l'affichage dimensionne sur la texture
                 // (scale ≤ 1), une passe ¼ s'affichait rétrécie (bug 2026-08-23).
@@ -1947,6 +1889,9 @@ impl FractallApp {
                 width,
                 height,
             } => {
+                if !same_colors(&self.params, &self.rendering_params) {
+                    return;
+                }
                 // Overlay partiel : composé sur la texture warpée, il ne
                 // REMPLACE pas l'image courante (les zones non calculées sont
                 // transparentes). Sa vue de référence est celle du rendu en
@@ -2136,22 +2081,21 @@ impl FractallApp {
     /// Utilisé pour les changements de palette/couleur (re-colorisation nécessaire).
     /// La colorisation est faite de manière asynchrone pour ne pas bloquer l'UI.
     fn update_texture(&mut self, ctx: &Context) {
+        // La recolorisation immédiate n'a que le brut centré. Recalculer
+        // la moyenne RGB une fois les réglages de palette stabilisés.
+        if self.aa_samples > 1 && !crate::fractal::density::is_density(self.params.fractal_type) {
+            let delay = Duration::from_millis(250);
+            self.aa_recolor_due = Some(Instant::now() + delay);
+            ctx.request_repaint_after(delay);
+        }
         if self.density_session.is_some() { self.recolor_density(ctx); return; }
         if self.render_progress.passes().0 == 0 {
             return;
         }
         let mut params = self.rendering_params.clone();
-        let (width, height) = (params.width, params.height);
+        let (width, height) = self.raw_preview.unwrap_or((params.width, params.height));
         if self.iterations.len() != width as usize * height as usize || self.iterations.len() != self.zs.len() {
             return;
-        }
-
-        // S'assurer que orbits a la même taille que iterations/zs.
-        // `make_mut` : copy-on-write si un thread de recolor précédent tient encore
-        // l'Arc (rare) ; sinon mutation en place.
-        let target_len = self.iterations.len();
-        if self.orbits.len() != target_len {
-            Arc::make_mut(&mut self.orbits).resize(target_len, None);
         }
 
         // Cloner les Arc (bump de refcount, ~gratuit) pour le thread de colorisation.
@@ -2166,7 +2110,7 @@ impl FractallApp {
         params.color.out_coloring_mode = self.out_coloring_mode;
 
         let tx = self.recolor_sender.clone();
-        let preview = self.raw_preview;
+        let preview = self.raw_preview.is_some();
 
         // Incrémenter la version pour ignorer les résultats obsolètes
         let version = self.recolor_version.issue();
@@ -2183,6 +2127,11 @@ impl FractallApp {
                 width,
                 height,
             );
+            let display_buffer = if preview {
+                upscale_rgb_nearest(&display_buffer, width, height, params.width, params.height)
+            } else {
+                display_buffer
+            };
             let _ = tx.send(RecolorReadyMessage {
                 params,
                 display_buffer,
@@ -2248,7 +2197,7 @@ impl FractallApp {
                 return;
             }
 
-            let result = render_request(RenderRequest::new(&params, &cancel), &mut None);
+            let result = render_request(RenderRequest::new(&params, &cancel).with_compact_orbits(), &mut None);
 
             if cancel.load(Ordering::Relaxed) {
                 return;
@@ -2533,6 +2482,11 @@ impl FractallApp {
     /// chaînes HP de la vue, dimensions de la fenêtre.
     fn export_params(&self) -> FractalParams {
         let mut p = self.params.clone();
+        if let Some(session) = &self.density_session {
+            if session.output.counters.proposals > 0 {
+                session.set_image_budget(&mut p);
+            }
+        }
         p.color.color_mode = self.palette_index;
         p.color.color_repeat = self.color_repeat;
         p.color.out_coloring_mode = self.out_coloring_mode;
@@ -2613,6 +2567,21 @@ impl eframe::App for FractallApp {
 
         // Vérifier si le rendu est terminé
         self.check_render_complete(ctx);
+        if let Some(due) = self.aa_recolor_due {
+            if let Some(delay) = due.checked_duration_since(Instant::now()) {
+                ctx.request_repaint_after(delay);
+            } else {
+                self.aa_recolor_due = None;
+                self.start_render_refine();
+            }
+        }
+        if let Some(job) = &self.density_save {
+            if job.is_finished() {
+                self.finish_density_save();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
         // Mode souris : appliquer la décision du sage hors geste.
 
         // G10.4 : raffinement idle — la dernière frame contient des pixels
@@ -2642,18 +2611,22 @@ impl eframe::App for FractallApp {
         self.check_julia_preview_complete(ctx);
 
         // Détection des fichiers déposés (drag-and-drop)
-        ctx.input(|i| {
-            for file in &i.raw.dropped_files {
-                {
-                    let path = file.path();
-                    match path.extension().and_then(|e| e.to_str()) {
-                        Some("png") => self.load_from_png(path),
-                        Some("toml") => self.load_from_toml(path),
-                        _ => {}
-                    }
-                }
+        // Release egui's input lock before loading or requesting a repaint.
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            let path = file.path();
+            match path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("png") => self.load_from_png(path),
+                Some("toml") => self.load_from_toml(path),
+                Some("fdensity") => self.open_density(path, ctx),
+                _ => {}
             }
-        });
+        }
 
         // Gestion des raccourcis clavier — inhibés quand un champ texte a le
         // focus (itérations, coordonnées…) : taper `-`, `+`, `c`… dans le champ
@@ -2777,11 +2750,17 @@ impl eframe::App for FractallApp {
                     let timestamp = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
-                        .as_secs();
+                        .as_nanos();
                     let filename = format!("fractal_{timestamp}.png");
                     match frame.save(std::path::Path::new(&filename)) {
-                        Ok(()) => println!("Screenshot saved with metadata: {filename}"),
-                        Err(e) => eprintln!("PNG export error: {e}"),
+                        Ok(()) => {
+                            println!("Screenshot saved with metadata: {filename}");
+                            self.clipboard_feedback = Some(("Screenshot saved", Instant::now()));
+                        }
+                        Err(e) => {
+                            eprintln!("PNG export error: {e}");
+                            self.clipboard_feedback = Some(("Screenshot failed", Instant::now()));
+                        }
                     }
                 } else {
                     self.clipboard_feedback = Some(("Screenshot needs a complete frame of this view", Instant::now()));
@@ -3178,9 +3157,11 @@ impl eframe::App for FractallApp {
                             })
                             .response
                             .on_hover_text(
-                                "Anti-aliasing: averaged jittered sub-pixel samples (CPU). Off = disabled.",
+                                "Average jittered sub-pixel samples. Off disables anti-aliasing.",
                             );
                         if self.aa_samples != prev_aa {
+                            self.params.sampling.aa_samples = Some(self.aa_samples);
+                            self.params.sampling.jitter_scale = self.aa_jitter_scale;
                             self.start_render();
                         }
 
@@ -3195,6 +3176,7 @@ impl eframe::App for FractallApp {
                             "AA jitter amplitude in pixels: 0 = pixel center, 1 = full tent filter.",
                         );
                         if self.aa_jitter_scale != prev_jitter_scale {
+                            self.params.sampling.jitter_scale = self.aa_jitter_scale;
                             self.start_render();
                         }
                     });
@@ -3463,6 +3445,19 @@ impl eframe::App for FractallApp {
             sticky_bar_record(&mut self.bar_heights[3],response.response.rect.height());
         }
 
+        if !self.density_error.is_empty()
+            && !crate::fractal::density::is_density(self.params.fractal_type)
+        {
+            egui::Panel::top("density_open_error").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(egui::Color32::RED, &self.density_error);
+                    if ui.button("Dismiss").clicked() {
+                        self.density_error.clear();
+                    }
+                });
+            });
+        }
+
         // Traiter les messages du rendu HQ en cours
         if let Some(ref receiver) = self.hq_render_receiver {
             while let Ok(msg) = receiver.try_recv() {
@@ -3480,14 +3475,8 @@ impl eframe::App for FractallApp {
                 .show(ctx, |ui| {
                     if self.hq_render_state.is_running() {
                         // Afficher la barre de progression pendant le rendu
-                        let resolution_label = match self.render_resolution_preset {
-                            RenderResolutionPreset::Window => {
-                                format!("{}×{}", window_width, window_height)
-                            }
-                            RenderResolutionPreset::Res4K => "4K".to_string(),
-                            RenderResolutionPreset::Res8K => "8K".to_string(),
-                        };
-                        ui.heading(format!("Rendering with {} precision...", resolution_label));
+                        let (width, height) = self.hq_dimensions;
+                        ui.heading(format!("Rendering {width} × {height}"));
                         ui.add_space(10.0);
 
                         let progress_bar = egui::ProgressBar::new(self.hq_render_state.progress())
@@ -3496,13 +3485,22 @@ impl eframe::App for FractallApp {
                         ui.add(progress_bar);
 
                         ui.add_space(10.0);
-                        ui.label("Please wait...");
+                        if self.hq_render_state.progress() >= 0.95 {
+                            ui.label("Writing PNG…");
+                        } else if self.hq_cancel.load(Ordering::Relaxed) {
+                            ui.label("Cancelling…");
+                        } else if ui.button("Cancel render").clicked() {
+                            self.hq_cancel.store(true, Ordering::Relaxed);
+                        }
 
                         // Demander un repaint pour mettre à jour la barre
                         ctx.request_repaint();
                     } else if let Some(result) = self.hq_render_state.result() {
                         // Afficher le résultat
-                        ui.heading("Complete");
+                        ui.heading(match result {
+                            HqRenderResult::Saved(_) => "Complete",
+                            HqRenderResult::Error(_) => "Render stopped",
+                        });
                         ui.add_space(10.0);
                         match result {
                             HqRenderResult::Saved(filename) => {
@@ -3547,9 +3545,35 @@ impl eframe::App for FractallApp {
                             );
                         });
 
-                        ui.add_space(20.0);
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.render_resolution_preset, RenderResolutionPreset::Custom, "Custom");
+                            for axis in 0..2 {
+                                if axis == 1 { ui.label("×"); }
+                                if ui.add(egui::DragValue::new(&mut self.custom_resolution[axis]).range(1..=32768)).changed() {
+                                    self.render_resolution_preset = RenderResolutionPreset::Custom;
+                                }
+                            }
+                        });
+                        let (w, h) = self.render_resolution_preset.resolution(
+                            window_width, window_height, self.custom_resolution,
+                        );
+                        let samples = if crate::fractal::density::is_density(self.params.fractal_type) {
+                            1
+                        } else {
+                            self.aa_samples.max(1)
+                        };
+                        ui.label(format!("{w} × {h} px  ·  {samples} sample(s) per pixel"));
+                        ui.label("Output folder");
+                        ui.text_edit_singleline(&mut self.export_directory);
+                        let valid_folder = std::path::Path::new(self.export_directory.trim()).is_dir();
+                        let fits = u64::from(w) * u64::from(h) <= 7680 * 4320;
+                        if !fits {
+                            ui.colored_label(egui::Color32::RED, "Choose at most 33,177,600 pixels (8K).");
+                        }
+                        if !valid_folder {
+                            ui.colored_label(egui::Color32::RED, "Choose an existing folder.");
+                        }
                         ui.separator();
-                        ui.add_space(10.0);
 
                         // Boutons d'action
                         ui.horizontal(|ui| {
@@ -3559,7 +3583,7 @@ impl eframe::App for FractallApp {
 
                             ui.add_space(20.0);
 
-                            if ui.button("✓ Render & Save").clicked() {
+                            if ui.add_enabled(valid_folder && fits, egui::Button::new("Render & Save")).clicked() {
                                 self.render_high_quality();
                             }
                         });
@@ -3701,7 +3725,7 @@ impl eframe::App for FractallApp {
                     if let Some((message, at)) = self.clipboard_feedback {
                         let shown_for = at.elapsed();
                         if shown_for < CLIPBOARD_FEEDBACK_DURATION {
-                            ui.label(egui::RichText::new(format!("✔ {message}")).weak());
+                            ui.label(egui::RichText::new(message).weak());
                             ctx.request_repaint_after(CLIPBOARD_FEEDBACK_DURATION - shown_for);
                         } else {
                             self.clipboard_feedback = None;
@@ -4331,6 +4355,7 @@ impl eframe::App for FractallApp {
     /// Fermeture : la vue courante et l'historique sont sauvegardés pour la
     /// reprise au prochain démarrage (`fractall-gui --fresh` les ignore).
     fn on_exit(&mut self) {
+        self.finish_density_save();
         let Some(path) = self.session_path.clone() else {
             return;
         };
@@ -4344,6 +4369,38 @@ impl eframe::App for FractallApp {
 #[cfg(test)]
 mod screenshot_tests {
     use super::*;
+
+    #[test]
+    fn png_in_a_square_window_restores_filter_and_recolors_native_previews() {
+        let ctx = Context::default();
+        let mut app = FractallApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        let mut p = default_params_for_type(FractalType::Mandelbrot, 80, 40);
+        p.sampling.jitter_scale = 0.0;
+        p.iteration_max = 32;
+        let path = std::env::temp_dir().join(format!("fractall-square-{}.png", std::process::id()));
+        crate::gui::hq_render_state::export_png(p, 3, &path, &Default::default(), |_| {}).unwrap();
+        app.params.width = 40;
+        app.params.height = 40;
+        app.load_from_png(&path);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!((app.aa_samples, app.aa_jitter_scale), (3, 0.0));
+        assert_eq!(app.params.span_x, app.params.span_y);
+        app.render_cancel.store(true, Ordering::Relaxed);
+        app.render_receiver = None;
+        app.raw_preview = Some((2, 1));
+        app.iterations = Arc::new(vec![2, 3]);
+        app.zs = Arc::new(vec![Complex64::new(4.0, 0.1); 2]);
+        app.render_progress.pass_ready(0);
+        app.palette_index = 7;
+        app.params.color.color_mode = 7;
+        app.update_texture(&ctx);
+        assert!(app.aa_recolor_due.is_some());
+        let recolor = app.recolor_receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(recolor.preview);
+        let rgb = colorize_buffer(&app.iterations, &app.zs, &[], &[], &recolor.params, 2, 1);
+        assert_eq!(recolor.display_buffer, upscale_rgb_nearest(&rgb, 2, 1, 40, 40));
+        assert!(app.orbits.is_empty());
+    }
 
     #[test]
     fn curve_aa_progress_matches_independent_full_resolution_samples() {
@@ -4418,7 +4475,7 @@ mod screenshot_tests {
             tex_tx.send(TextureReadyMessage {
                 params: params.clone(), pass_index, display_buffer: vec![99; 18],
                 iterations: Arc::new(vec![pass_index as u32; 6]), zs: Arc::new(vec![Complex64::default(); 6]),
-                distances: Vec::new(), orbits: Vec::new(), is_preview: pass_index == 0,
+                distances: Vec::new(), orbits: Vec::new(), preview_size: (pass_index == 0).then_some((1, 1)),
                 effective_mode: AlgorithmMode::Auto, precision_label: String::new(),
             }).unwrap();
             app.check_render_complete(&ctx);
@@ -4439,6 +4496,7 @@ mod screenshot_tests {
         app.params.width = 200;
         app.update_texture(&ctx);
         let recolor = app.recolor_receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(app.orbits.is_empty());
         assert_eq!(recolor.params.width, 3);
         assert_eq!(recolor.params.center_x_hp, params.center_x_hp);
     }

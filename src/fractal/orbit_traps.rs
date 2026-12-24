@@ -47,6 +47,10 @@ impl OrbitTrapType {
 pub struct OrbitData {
     /// Points de l'orbite (stockés jusqu'à escape ou max_iterations)
     pub points: Vec<Complex64>,
+    // Prefix of the orbit already reduced for RGB rendering. Raw requests
+    // retain every point and leave this prefix empty.
+    wings_sum: f64,
+    reduced_points: usize,
     /// Distance minimale à l'orbit trap détectée
     pub min_distance: f64,
     /// Itération à laquelle la distance minimale a été atteinte
@@ -59,12 +63,39 @@ impl OrbitData {
     pub fn new(trap_type: OrbitTrapType) -> Self {
         Self {
             points: Vec::new(),
+            wings_sum: 0.0,
+            reduced_points: 0,
             min_distance: f64::INFINITY,
             min_distance_iter: 0,
             trap_type,
         }
     }
     
+    pub fn is_empty(&self) -> bool {
+        self.reduced_points == 0 && self.points.is_empty()
+    }
+
+    fn wings_stats(&self) -> (f64, usize) {
+        let mut sum = self.wings_sum;
+        for z in &self.points {
+            let re = z.re.sinh();
+            let im = z.im.sinh();
+            sum += (re * re + im * im).sqrt();
+        }
+        (sum, self.reduced_points + self.points.len())
+    }
+
+    pub(crate) fn wings_average(&self) -> Option<f64> {
+        let (sum, count) = self.wings_stats();
+        (count > 0).then(|| sum / count as f64)
+    }
+
+    pub(crate) fn reduce_for_color(mut self) -> Self {
+        (self.wings_sum, self.reduced_points) = self.wings_stats();
+        self.points = Vec::new();
+        self
+    }
+
     /// Ajoute un point à l'orbite et calcule la distance à l'orbit trap
     pub fn add_point(&mut self, z: Complex64, iteration: u32) {
         self.points.push(z);
