@@ -23,7 +23,9 @@
 //! des versions scalaires (renormalisation qd sans branchement, ordre des
 //! produits), pas le modèle d'erreur.
 //!
-//! Trois étages : dd (Sin seul), **td** ([`td_stage`], 2026-12-24 : ~98 % des
+//! Pas algébriques (Magnet, Alpha Mandelbrot, Mandelbulb) : `scalar_lanes_steps`.
+//!
+//! Trois étages : dd (Sin, Alpha, Mandelbulb — pas Magnet), **td** ([`td_stage`], 2026-12-24 : ~98 % des
 //! pixels Sin que le dd refuse, au tiers du prix du qd), qd. Les fils tirent
 //! leurs points d'une file commune ([`lanes_par`]).
 //!
@@ -44,6 +46,10 @@ use crate::fractal::perturbation::dd::DoubleDouble as Dd;
 use crate::fractal::perturbation::qd::Qd;
 use crate::fractal::{FractalParams, FractalType};
 use crate::render::scalar_qd::{step_ok, Cqd, UQ};
+
+#[path = "scalar_lanes_steps.rs"]
+mod steps;
+use steps::{alpha_step, magnet_step, mandelbulb_step};
 
 const SIN_MAX_ARG: f64 = 1e9;
 const HYP_MAX_ARG: f64 = 700.0;
@@ -136,6 +142,16 @@ where
     /// Produit par des puissances de 2 (signées) par voie : EXACT,
     /// composante par composante.
     fn scale(self, f: V<L>) -> Self;
+    /// Somme à erreur relative aux OPÉRANDES (≤ `U·(|a| + |b|)`) : le dd y
+    /// gagne un `two_sum` sur deux (cf. `dd_trig::dd_add_fast`).
+    #[inline(always)]
+    fn add_fast(self, o: Self) -> Self {
+        self.add(o)
+    }
+    #[inline(always)]
+    fn sub_fast(self, o: Self) -> Self {
+        self.add_fast(o.neg())
+    }
 }
 
 impl<const L: usize, const M: u8> SinNum<L> for DdV<L, M> {
@@ -146,6 +162,15 @@ impl<const L: usize, const M: u8> SinNum<L> for DdV<L, M> {
     #[inline(always)]
     fn scale(self, f: V<L>) -> Self {
         DdV::from_parts(self.hi() * f, self.lo() * f)
+    }
+    #[inline(always)]
+    fn add_fast(self, o: Self) -> Self {
+        let (a, b) = (self.hi(), o.hi());
+        let s = a + b;
+        let bb = s - a;
+        let e = (a - (s - bb)) + (b - bb) + (self.lo() + o.lo());
+        let hi = s + e;
+        DdV::from_parts(hi, e - (hi - s))
     }
     const SIN_ERR: f64 = 16.0;
     const HYP_ERR: f64 = 16.0;
@@ -272,8 +297,8 @@ where
     while n > 1 {
         let half = n / 2;
         for i in 0..half {
-            a[i] = a[2 * i].add(a[2 * i + 1].mul(p));
-            b[i] = b[2 * i].add(b[2 * i + 1].mul(p));
+            a[i] = a[2 * i].add_fast(a[2 * i + 1].mul(p));
+            b[i] = b[2 * i].add_fast(b[2 * i + 1].mul(p));
         }
         if n % 2 == 1 {
             a[half] = a[n - 1];
@@ -323,13 +348,13 @@ where
         k[l] = if ok[l] { (xh.0[l] * (64.0 / std::f64::consts::PI)).round() } else { 0.0 };
         j[l] = (k[l] as i64).rem_euclid(128) as usize;
     }
-    let tt = x.sub(N::splat(t.pi64).mul(N::from_hi(V(k))));
+    let tt = x.sub_fast(N::splat(t.pi64).mul(N::from_hi(V(k))));
     let u = tt.sqr();
     let (s, c) = series_pair::<N, L>(&t.sin_coef, &t.cos_coef, N::SIN_FULL, u);
     let s = s.mul(tt);
     let sj: N = gather(&t.sin_tab, j);
     let cj: N = gather(&t.cos_tab, j);
-    (sj.mul(c).add(cj.mul(s)), cj.mul(c).sub(sj.mul(s)), ok)
+    (sj.mul(c).add_fast(cj.mul(s)), cj.mul(c).sub_fast(sj.mul(s)), ok)
 }
 
 /// `(exp a, exp −a)` par voie, `0 ≤ a < 700`.
@@ -341,12 +366,12 @@ where
     let t = N::tables();
     let m = vmap(a.hi(), |h| (h * std::f64::consts::LOG2_E).round());
     let mut s = a
-        .sub(N::from_hi(vmap(m, |m| m * t.ln2_hi)))
-        .sub(N::splat(t.ln2_lo).mul(N::from_hi(m)));
+        .sub_fast(N::from_hi(vmap(m, |m| m * t.ln2_hi)))
+        .sub_fast(N::splat(t.ln2_lo).mul(N::from_hi(m)));
     let mut pos: Option<(N, N)> = None;
     for (scale, jmax, tab) in &t.exp_levels {
         let jf = vmap(s.hi(), |h| (h * scale).round().clamp(-(*jmax as f64), *jmax as f64));
-        s = s.sub(N::from_hi(vmap(jf, |j| j / scale)));
+        s = s.sub_fast(N::from_hi(vmap(jf, |j| j / scale)));
         let mut ip = [0usize; L];
         let mut im = [0usize; L];
         for l in 0..L {
@@ -363,7 +388,7 @@ where
     let r2 = s.sqr();
     let (ev, od) = series_pair::<N, L>(&t.exp_even, &t.exp_odd, N::EXP_FULL, r2);
     let od = od.mul(s);
-    (ev.add(od).mul(tp).scale(exp2i(m)), ev.sub(od).mul(tm).scale(exp2i(-m)))
+    (ev.add_fast(od).mul(tp).scale(exp2i(m)), ev.sub_fast(od).mul(tm).scale(exp2i(-m)))
 }
 
 /// `(sinh y, cosh y)` par voie ; voies hors domaine (`|y| ≥ 700`) : `ok = false`.
@@ -388,8 +413,8 @@ where
     }
     let (e, ie) = exp_pm::<N, L>(a);
     let half = V::splat(0.5);
-    let sh = e.sub(ie).scale(half * V(sign));
-    let ch = e.add(ie).scale(half);
+    let sh = e.sub_fast(ie).scale(half * V(sign));
+    let ch = e.add_fast(ie).scale(half);
     (sh, ch, ok)
 }
 
@@ -447,8 +472,8 @@ where
     let (sh, ch, ok2) = sinh_cosh::<N, L>(*y);
     let wr = sx.mul(ch);
     let wi = cx.mul(sh);
-    let nx = kx.mul(wr).sub(ky.mul(wi));
-    let ny = kx.mul(wi).add(ky.mul(wr));
+    let nx = kx.mul(wr).sub_fast(ky.mul(wi));
+    let ny = kx.mul(wi).add_fast(ky.mul(wr));
     let (xh, yh) = (x.hi(), y.hi());
     let (sv, cv, shv, chv) = (sx.hi(), cx.hi(), sh.hi(), ch.hi());
     let (kxh, kyh) = (kx.hi(), ky.hi());
@@ -483,76 +508,7 @@ where
     norm
 }
 
-/// Pas Magnet vectoriel (cf. `magnet_dd_step` / `scalar_qd::magnet_qd_step`,
-/// arrondis relatifs aux OPÉRANDES) : `n = z² + (k − 1)`, `q = 2z + (k − 2)`,
-/// `z' = (n/q)²` avec UNE division (`1/|q|²`). `k` = la graine (Julia) ou le
-/// pixel (Mandelbrot, erreur `e_k` additive dans `k − 1`, `k − 2`).
-/// `E' = ∞` si `|q|` n'est pas séparé de 0 (le GMP décide la sortie au pôle).
-#[inline(always)]
-fn magnet_step<N: SinNum<L>, const L: usize>(
-    x: &mut N,
-    y: &mut N,
-    kx: &N,
-    ky: &N,
-    e: &mut [f64; L],
-    e_k: &[f64; L],
-) -> [f64; L]
-where
-    N::Scalar: Send + Sync + 'static,
-{
-    let u = N::U;
-    let one = N::from_hi(V::splat(1.0));
-    let two = N::from_hi(V::splat(2.0));
-    let (s1x, s2x) = (kx.sub(one), kx.sub(two));
-    let nr = x.sqr().sub(y.sqr()).add(s1x);
-    let ni = x.mul(*y).twice().add(*ky);
-    let qr = x.twice().add(s2x);
-    let qi = y.twice().add(*ky);
-    let qq = qr.sqr().add(qi.sqr());
-    let pr = nr.mul(qr).add(ni.mul(qi));
-    let pi = ni.mul(qr).sub(nr.mul(qi));
-    let iqq = div::<N, L>(one, qq);
-    let rr = pr.mul(iqq);
-    let ri = pi.mul(iqq);
-    let nx = rr.sqr().sub(ri.sqr());
-    let ny = rr.mul(ri).twice();
-    let (xh, yh) = (x.hi(), y.hi());
-    let (nrh, nih, qqh) = (nr.hi(), ni.hi(), qq.hi());
-    let (s1h, s2h, kyh) = (s1x.hi(), s2x.hi(), ky.hi());
-    let (rrh, rih) = (rr.hi(), ri.hi());
-    let (nxh, nyh) = (nx.hi(), ny.hi());
-    *x = nx;
-    *y = ny;
-    let mut norm = [0.0; L];
-    for l in 0..L {
-        let (zr, zi) = (xh.0[l], yh.0[l]);
-        let z2 = zr * zr + zi * zi;
-        let n_abs = (nrh.0[l] * nrh.0[l] + nih.0[l] * nih.0[l]).sqrt();
-        let s1a = (s1h.0[l] * s1h.0[l] + kyh.0[l] * kyh.0[l]).sqrt();
-        let s2a = (s2h.0[l] * s2h.0[l] + kyh.0[l] * kyh.0[l]).sqrt();
-        let q_abs = qqh.0[l].sqrt();
-        let (r0, r1) = (rrh.0[l], rih.0[l]);
-        let r_abs = (r0 * r0 + r1 * r1).sqrt();
-        let el = e[l];
-        let rho_n = u * (3.0 * z2 + n_abs + s1a) + e_k[l];
-        let rho_q = u * (2.0 * z2.sqrt() + q_abs + s2a) + e_k[l];
-        let den = q_abs - 2.0 * el - rho_q;
-        let (wr, wi) = (zr - r0, zi - r1);
-        let w = (wr * wr + wi * wi).sqrt();
-        let er = (el * (2.0 * w + el) + rho_n + r_abs * rho_q + 8.0 * u * r_abs * (2.0 * el + rho_q)) / den
-            + 8.0 * u * r_abs;
-        e[l] = if den > 1e-10 && qqh.0[l] >= 1e-20 {
-            er * (2.0 * r_abs + er) + 2.0 * u * r_abs * r_abs
-        } else {
-            f64::INFINITY
-        };
-        let (h, v) = (nxh.0[l], nyh.0[l]);
-        norm[l] = (h * h + v * v).sqrt();
-    }
-    norm
-}
-
-/// Itération tracée de `points`, `L` pixels de front, par le pas Magnet ou Sin.
+/// Itération tracée de `points`, `L` pixels de front, par le pas `KIND`.
 /// `julia` : le point est `z₀` (borne initiale `U·|z₀|`) et `k` = `other` ;
 /// sinon `z₀` = `other` et `k` = le point (erreur `e_k = U·|k|`).
 /// Les points sont tirés de `queue`, partagée par les fils ([`lanes_par`]) ;
@@ -563,7 +519,7 @@ where
     all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))),
     inline(always)
 )]
-fn drive<N, const L: usize, const MAGNET: bool>(
+fn drive<N, const L: usize, const KIND: u8>(
     points: &[(N::Scalar, N::Scalar)],
     queue: &AtomicUsize,
     other: (N::Scalar, N::Scalar),
@@ -640,10 +596,11 @@ where
         // ⚠️ Appel DIRECT, jamais un `impl Fn` : l'enveloppe `Fn::call` d'une
         // fonction passée en valeur est compilée à part, SANS les cibles de
         // `kind_lanes_avx2` — le pas y tournait en SSE2 (étages ×2-3).
-        let norm = if MAGNET {
-            magnet_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k)
-        } else {
-            sin_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k)
+        let norm = match KIND {
+            SIN => sin_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
+            MAGNET => magnet_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
+            ALPHA => alpha_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
+            _ => mandelbulb_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
         };
         for l in 0..L {
             if idx[l] == FREE {
@@ -667,7 +624,15 @@ where
 pub(crate) enum LaneKind {
     Sin,
     Magnet,
+    Alpha,
+    Mandelbulb,
 }
+
+/// [`LaneKind`] en constante de monomorphisation de [`drive`].
+const SIN: u8 = 0;
+const MAGNET: u8 = 1;
+const ALPHA: u8 = 2;
+const MANDELBULB: u8 = 3;
 
 /// Itération tracée des points de `queue` par le pas `kind` (cf. [`drive`]).
 #[cfg_attr(
@@ -688,8 +653,10 @@ where
     N::Scalar: Send + Sync + 'static,
 {
     match kind {
-        LaneKind::Sin => drive::<N, L, false>(points, queue, other, julia, iteration_max, bailout),
-        LaneKind::Magnet => drive::<N, L, true>(points, queue, other, julia, iteration_max, bailout),
+        LaneKind::Sin => drive::<N, L, SIN>(points, queue, other, julia, iteration_max, bailout),
+        LaneKind::Magnet => drive::<N, L, MAGNET>(points, queue, other, julia, iteration_max, bailout),
+        LaneKind::Alpha => drive::<N, L, ALPHA>(points, queue, other, julia, iteration_max, bailout),
+        LaneKind::Mandelbulb => drive::<N, L, MANDELBULB>(points, queue, other, julia, iteration_max, bailout),
     }
 }
 
@@ -734,6 +701,8 @@ pub(crate) fn kind_for(params: &FractalParams) -> Option<(LaneKind, bool, Comple
         FractalType::JuliaSin => (LaneKind::Sin, true, params.seed),
         FractalType::MagnetMandelbrot => (LaneKind::Magnet, false, Complex64::new(0.0, 0.0)),
         FractalType::MagnetJulia => (LaneKind::Magnet, true, params.seed),
+        FractalType::AlphaMandelbrot => (LaneKind::Alpha, false, params.seed),
+        FractalType::Mandelbulb => (LaneKind::Mandelbulb, false, params.seed),
         _ => return None,
     })
 }

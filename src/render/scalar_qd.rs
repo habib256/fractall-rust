@@ -617,8 +617,13 @@ pub fn qd_stage(params: &FractalParams, points: &[Cqd]) -> Option<Vec<(u32, Comp
         };
     }
     match params.fractal_type {
-        // Sin et Magnet : voies vectorielles (`scalar_lanes`).
-        FractalType::MandelbrotSin | FractalType::JuliaSin | FractalType::MagnetMandelbrot | FractalType::MagnetJulia
+        // Voies vectorielles (`scalar_lanes`).
+        FractalType::MandelbrotSin
+        | FractalType::JuliaSin
+        | FractalType::MagnetMandelbrot
+        | FractalType::MagnetJulia
+        | FractalType::AlphaMandelbrot
+        | FractalType::Mandelbulb
             if crate::render::scalar_lanes::enabled() =>
         {
             use crate::fractal::bytecode::direct_simd::{QdV, TP_FMA};

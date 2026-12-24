@@ -129,14 +129,21 @@ fn sin_lanes_trig_matches_mpfr_within_bounds() {
     assert!(s < 0.125 && h < 0.125, "qd : {s} {h}");
 }
 
-/// Points déterministes autour du bord Mandelbrot Sin (×2600).
-fn edge_points(n: usize) -> Vec<(f64, f64)> {
-    (0..n)
+/// Graine et points déterministes autour d'un bord ×2600 du type `kind`
+/// (Magnet : la vue du sinus lui convient aussi).
+fn edge_scene(kind: LaneKind, n: usize) -> (f64, Vec<(f64, f64)>) {
+    let (seed, cx, cy) = match kind {
+        LaneKind::Sin | LaneKind::Magnet => (1.0, -1.9899086401850268, -0.5337651978513115),
+        LaneKind::Alpha => (0.0, -1.260833740234375, -0.350164794921875),
+        LaneKind::Mandelbulb => (0.0, -0.7341842651367188, -0.23336334228515626),
+    };
+    let pts = (0..n)
         .map(|i| {
             let (a, b) = ((i as f64 * 0.754_877_666).fract(), (i as f64 * 0.569_840_291).fract());
-            (-1.9899086401850268 + (a - 0.5) * 1.5e-3, -0.5337651978513115 + (b - 0.5) * 1.5e-3)
+            (cx + (a - 0.5) * 1.5e-3, cy + (b - 0.5) * 1.5e-3)
         })
-        .collect()
+        .collect();
+    (seed, pts)
 }
 
 fn same(a: &[(u32, Complex64, bool)], b: &[(u32, Complex64, bool)]) -> bool {
@@ -148,17 +155,17 @@ fn same(a: &[(u32, Complex64, bool)], b: &[(u32, Complex64, bool)]) -> bool {
 /// de la voie, ni des voisins (1 fil == 16 fils == pixel seul, au bit près).
 #[test]
 fn lanes_par_is_independent_of_threads_and_neighbours() {
-    let pts: Vec<(Td, Td)> = edge_points(300).iter().map(|p| (Td::from_f64(p.0), Td::from_f64(p.1))).collect();
-    let run = |threads: usize, kind: LaneKind, pts: &[(Td, Td)]| {
+    let run = |threads: usize, kind: LaneKind, seed: f64, pts: &[(Td, Td)]| {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
-        pool.install(|| lanes_par::<TdV<8>, TdV<8, TP_FMA>, 8>(kind, pts, (Td::from_f64(1.0), Td::ZERO), false, 1500, 4.0))
+        pool.install(|| lanes_par::<TdV<8>, TdV<8, TP_FMA>, 8>(kind, pts, (Td::from_f64(seed), Td::ZERO), false, 1500, 4.0))
     };
-    for kind in [LaneKind::Sin, LaneKind::Magnet] {
-        // Sin part de z₀ = 0 (point fixe) : graine non nulle inutile ici, le
-        let one = run(1, kind, &pts);
+    for kind in [LaneKind::Sin, LaneKind::Magnet, LaneKind::Alpha, LaneKind::Mandelbulb] {
+        let (seed, pts) = edge_scene(kind, 300);
+        let pts: Vec<(Td, Td)> = pts.iter().map(|p| (Td::from_f64(p.0), Td::from_f64(p.1))).collect();
+        let one = run(1, kind, seed, &pts);
         assert!(one.iter().any(|r| r.0 > 20), "{kind:?} : scène vide");
-        assert!(same(&one, &run(16, kind, &pts)), "{kind:?} : 1 fil ≠ 16 fils");
-        let alone: Vec<_> = pts.iter().take(40).map(|&p| run(1, kind, &[p])[0]).collect();
+        assert!(same(&one, &run(16, kind, seed, &pts)), "{kind:?} : 1 fil ≠ 16 fils");
+        let alone: Vec<_> = pts.iter().take(40).map(|&p| run(1, kind, seed, &[p])[0]).collect();
         assert!(same(&one[..40], &alone), "{kind:?} : dépend des voisins");
     }
 }
@@ -171,17 +178,21 @@ fn avx2_scalar_lanes_match_baseline_lanes() {
     if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
         return;
     }
-    let pts = edge_points(200);
     let sorted = |mut v: Vec<(usize, (u32, Complex64, bool))>| {
         v.sort_by_key(|r| r.0);
         v.into_iter().map(|r| r.1).collect::<Vec<_>>()
     };
     macro_rules! check {
         ($n:ty, $nf:ty, $l:expr, $of:expr) => {
-            for kind in [LaneKind::Sin, LaneKind::Magnet] {
+            for kind in [LaneKind::Sin, LaneKind::Magnet, LaneKind::Alpha, LaneKind::Mandelbulb] {
+                let (seed, pts) = edge_scene(kind, 200);
                 for julia in [false, true] {
+                    // Alpha et Mandelbulb : pas de variante Julia suivie.
+                    if julia && matches!(kind, LaneKind::Alpha | LaneKind::Mandelbulb) {
+                        continue;
+                    }
                     let p: Vec<_> = pts.iter().map(|p| ($of(p.0), $of(p.1))).collect();
-                    let k = ($of(1.0), $of(0.1));
+                    let k = ($of(seed), $of(0.1 * seed));
                     let q = AtomicUsize::new(0);
                     let a = sorted(kind_lanes::<$n, $l>(kind, &p, &q, k, julia, 800, 50.0));
                     let q = AtomicUsize::new(0);

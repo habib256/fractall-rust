@@ -122,6 +122,19 @@ tests lib, goldens, navigation profonde verts.
    Magnet M 0,81 → 0,54 s. Reste la phase f64 tracée (~50 %) ; en release,
    l'étage dd Magnet scalaire n'a pas de copie AVX2 (0,69 s contre 0,16 s
    en natif).
+   *2026-12-24 (suite)* : Alpha Mandelbrot et Mandelbulb passent eux aussi en
+   voies (dd, td, qd) ; `add_fast` dans les voies dd (Sin compris). 640×400,
+   bord : Mandelbrot Sin 5,66 → 5,22 s (étage dd −23 %) ; release x86-64
+   Alpha 2,08 → 1,23 s, Mandelbulb 1,71 → 0,86 s ; en natif −2 à −6 %
+   seulement. ⚠️ Le banc à un fil annonçait ×3 sur l'étage dd : la boucle
+   scalaire du binaire natif est déjà vectorisée et profite du SMT. Juger un
+   étage à 16 fils, dans le CLI.
+   ❌ **Impasse mesurée : entrelacer la boucle f64 tracée du sinus** (2 à 16
+   pixels de front, mêmes appels libm, donc mêmes bits) : ×1,03 au mieux sur
+   un fil, ×1,00 à ×0,76 sur 16 fils — la boucle est bornée par le débit de
+   `sincos` + `expm1`, pas par leur latence. Seul un sincos/expm1 maison
+   vectorisé la débloquerait ; il change les bits du z final (pas les
+   comptes des pixels fiables) : décision à prendre avant.
 2. **Binaires de RELEASE sans FMA** : `perturbation/dd.rs` et `qd.rs`
    utilisent `mul_add`, appel libm en `target-cpu=x86-64` ; le harness mesure
    en natif et ne le voit pas. À mesurer en baseline ; dispatch à l'exécution

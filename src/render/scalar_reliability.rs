@@ -111,7 +111,7 @@ use rug::Float;
 
 use crate::fractal::bytecode::direct_dd::{dd_from_gmp, qd_from_gmp};
 use crate::render::scalar_qd::{qd_stage, Cqd};
-use crate::render::scalar_lanes::{self, LaneKind};
+use crate::render::scalar_lanes;
 use crate::render::dd_trig::{self, dd_add_fast, DdTrig};
 use crate::fractal::bytecode::reliability::{self as rel, ReliabilityMode};
 use crate::fractal::perturbation::dd::DoubleDouble as Dd;
@@ -1108,14 +1108,20 @@ fn dd_stage(params: &FractalParams, points: &[(Dd, Dd)]) -> Option<Vec<(u32, Com
     let seed_c = Cdd { re: seed.0, im: seed.1 };
     let pts = || -> Vec<Cdd> { points.iter().map(|&(re, im)| Cdd { re, im }).collect() };
     match params.fractal_type {
-        // Sin : voies vectorielles (`scalar_lanes`, ×3 sur l'étage dd). PAS
+        // Sin, Alpha, Mandelbulb : voies vectorielles (`scalar_lanes` : Sin ×3 ;
+        // les deux autres surtout en binaire x86-64 baseline, ×1,6-1,9). PAS
         // Magnet : son pas dd est court (~30 opérations dd) et la borne par
         // voie (racines, division) domine — mesuré 26 → 46-52 ns/itération
         // en voies ; il reste sur les voies entrelacées scalaires.
-        FractalType::MandelbrotSin | FractalType::JuliaSin if scalar_lanes::enabled() => {
+        FractalType::MandelbrotSin
+        | FractalType::JuliaSin
+        | FractalType::AlphaMandelbrot
+        | FractalType::Mandelbulb
+            if scalar_lanes::enabled() =>
+        {
             use crate::fractal::bytecode::direct_simd::{DdV, TP_FMA};
-            let julia = params.fractal_type == FractalType::JuliaSin;
-            Some(scalar_lanes::lanes_par::<DdV<8>, DdV<8, TP_FMA>, 8>(LaneKind::Sin, points, seed, julia, n, r))
+            let (kind, julia, _) = scalar_lanes::kind_for(params)?;
+            Some(scalar_lanes::lanes_par::<DdV<8>, DdV<8, TP_FMA>, 8>(kind, points, seed, julia, n, r))
         }
         // Barnsley : `z₀` = le point (julia = true) ; la variante Mandelbrot
         // reçoit aussi le point comme `c`, la Julia prend la graine exacte.
@@ -1783,7 +1789,7 @@ mod tests {
         }
     }
 
-    /// Étage triple-double (Sin, Magnet) : tout pixel qu'il déclare fiable a
+    /// Étage triple-double (Sin, Magnet, Alpha, Mandelbulb) : tout pixel qu'il déclare fiable a
     /// le compte du dd et du qd fiables — et celui du GMP pur 256 b sur les
     /// pixels au-delà du dd —, et il règle la majorité de ceux-ci. Les scènes
     /// Julia signalent trop peu de pixels : on y passe un pixel sur trois de
@@ -1796,6 +1802,8 @@ mod tests {
             FractalType::JuliaSin,
             FractalType::MagnetMandelbrot,
             FractalType::MagnetJulia,
+            FractalType::AlphaMandelbrot,
+            FractalType::Mandelbulb,
         ];
         for &(ft, view) in SCENES.iter().filter(|s| s.1.is_some() && types.contains(&s.0)) {
             let julia = matches!(ft, FractalType::JuliaSin | FractalType::MagnetJulia);
@@ -1811,6 +1819,26 @@ mod tests {
             let q = |z: &Complex64| Cqd { re: Qd::from_f64(z.re), im: Qd::from_f64(z.im) };
             let dd = dd_stage(&p, &dd_points(&pts)).unwrap();
             let td = scalar_lanes::td_stage(&p, &pts.iter().map(q).collect::<Vec<_>>()).unwrap();
+            // Alpha, Mandelbulb : voies vectorielles contre voies scalaires.
+            let step: Option<fn(Cdd, f64, Cdd) -> (Cdd, f64, f64)> = match ft {
+                FractalType::AlphaMandelbrot => Some(alpha_dd_step),
+                FractalType::Mandelbulb => Some(mandelbulb_dd_step),
+                _ => None,
+            };
+            if let Some(step) = step {
+                let seed = Cdd { re: Dd::from_f64(p.seed.re), im: Dd::from_f64(p.seed.im) };
+                let cp: Vec<Cdd> = dd_points(&pts).iter().map(|&(re, im)| Cdd { re, im }).collect();
+                let old = dd_lanes(&cp, seed, false, p.iteration_max, p.bailout, step);
+                let (mut both, mut lost) = (0usize, 0usize);
+                for (o, d) in old.iter().zip(&dd) {
+                    if o.2 && d.2 {
+                        assert_eq!(o.0, d.0, "{ft:?} : voies vectorielles ≠ scalaires");
+                        both += 1;
+                    }
+                    lost += (o.2 && !d.2) as usize;
+                }
+                assert!(both > 300 && lost * 100 <= both, "{ft:?} : {both} communs, {lost} perdus");
+            }
             let mut judged = 0;
             for (d, t) in dd.iter().zip(&td) {
                 if d.2 {
@@ -1839,7 +1867,8 @@ mod tests {
             }
             eprintln!("{ft:?} : {judged} px td == dd ; au-delà du dd : {ok}/{} réglés, == qd == GMP", beyond.len());
             assert!(2 * ok >= beyond.len(), "{ft:?} : le td n'en règle que {ok}/{}", beyond.len());
-            assert!(julia || ok >= 50, "{ft:?} : scène vide");
+            // Alpha, Mandelbulb : le dd suffit presque toujours (~2 % de refus).
+            assert!(julia || ok >= if step.is_some() { 5 } else { 50 }, "{ft:?} : scène vide ({ok})");
         }
     }
 
