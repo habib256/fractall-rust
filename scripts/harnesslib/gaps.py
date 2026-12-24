@@ -288,3 +288,32 @@ def _gap_mag(g: dict) -> float:
 
 def sort_gaps(gaps: list[dict]) -> list[dict]:
     return sorted(gaps, key=lambda g: (g["severity"], -_gap_mag(g)))
+
+
+# Axes de CORRECTION dont chaque cas porte {status, verdict} : un gate qui ne
+# regarderait que les gaps passerait au vert le jour où l'axe ne juge plus rien
+# (binaire absent, tous les cas hors délai, corpus vidé).
+GATED_VERDICT_AXES = ("precision", "truth", "wisdom", "types")
+
+
+def gate_failures(card: dict, max_severity: int) -> list[str]:
+    """Raisons pour lesquelles `score --gate N` doit sortir en erreur : tout gap
+    de sévérité ≤ N, et tout axe de correction DEMANDÉ qui n'a jugé aucun cas
+    (verdict vide = aucune preuve, pas un succès). Fonction pure : la CI et les
+    verrous du harness l'appellent sur un card."""
+    out = []
+    for g in sort_gaps(card.get("gaps") or []):
+        if g["severity"] <= max_severity:
+            out.append(f"[sév. {g['severity']}] {g['axis']}/{g['case']} "
+                       f"{g['metric']}={g['value']} — {g['note']}")
+    axes = (card.get("meta") or {}).get("axes") or []
+    for axis in GATED_VERDICT_AXES:
+        if axis not in axes:
+            continue
+        cases = (card.get(axis) or {}).get("cases") or {}
+        judged = [c for c in cases.values()
+                  if c.get("status") == "ok" and c.get("verdict")]
+        if not judged:
+            out.append(f"axe `{axis}` demandé mais AUCUN cas jugé "
+                       f"({len(cases)} cas, aucun verdict)")
+    return out

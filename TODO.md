@@ -10,7 +10,41 @@
 
 ---
 
-## 🧭 État actuel (2026-11-20) — lire ceci en premier
+## 🧭 État au 2026-12-04 — lire ceci en premier
+
+Session « 3 axes » (CI, prix de la justesse, statut CHAOS). 725 tests lib,
+goldens (natif ET baseline x86-64), verrous du harness verts ; micro
+`--gate 1` vert.
+
+- **CI** : `score --tier micro --gate 1` à chaque push + job `test-baseline`
+  (`target-cpu=x86-64`). Le harness plantait à HEAD depuis le `.fmap` v2 des
+  densités (2026-12-02) derrière un scorecard « aucun gap » : corrigé.
+- **Prix de la justesse** : AUCUN gain de vitesse livré. Ventilation mesurée
+  (éléphants 1e7 720p : 32 s dont dd 8,7 / qd 15 / GMP 5,4) et un levier
+  réfuté (descente de précision le long de l'orbite, cf. CLAUDE.md).
+- **CHAOS** : juge par pixel — 11 CHAOS → 8 FAIL connus + 2 WARN + 1 PASS.
+
+**Ouverts, à DÉCIDER (par priorité)** :
+1. **Buffalo / Burning Ship à l'accueil : 1,3 % de pixels faux par défaut**
+   (5000 it.). `FRACTALL_RELIABILITY_STD=all` les ramène à 2-4 px pour ×2 à
+   ×3,5 sur le rendu. Passer ces familles en suivi par défaut, ou relever
+   `FOLD_FLAG_BUDGET` (2 %) ? Décision produit, pas technique.
+2. **Multibrot non entier : aucun suivi de fiabilité**, bord faux à 74 % là où
+   le juge converge dès 512 b. Boucle tracée à écrire
+   (`scalar_reliability::plan`).
+3. Bords ×4096 des familles à pliage : 83-86 % des pixels décidés faux.
+   Burning Ship / Buffalo / Celtic ne sont PAS suivis par défaut (rien n'est
+   signalé, donc rien ne peut avertir) ; Perp. BS (mode `Budgeted`) avertit
+   désormais sur stderr, une fois par processus, quand il laisse des pixels
+   en f64. Un avertissement pour les trois autres exige leur suivi (point 1).
+4. Étage triple-double entre dd et qd (le dd abandonne à 84-87 % de l'orbite
+   des pixels qu'il refuse) ; voies vectorielles du traqueur Phoenix.
+5. `cargo fmt --check` : 1 120 écarts, `clippy` non mesuré — pas de gate
+   possible sans un commit de formatage dédié.
+
+---
+
+## État au 2026-11-20
 
 **Nuit du 2026-11-19 au 20 — campagne à agents parallèles (qualité / vitesse /
 sagesse).** Scorecard micro `d2f0f54` : **gaps 6 → 1** ; axe `types`

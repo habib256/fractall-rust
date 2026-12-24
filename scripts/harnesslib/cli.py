@@ -14,7 +14,7 @@ from .hotspots import cmd_hotspots
 from .commands_insight import cmd_doctor, cmd_trend
 from .commands_guard import cmd_preflight, cmd_quarantine, cmd_slow_safe
 from .config import ALL_AXES, FUZZ_SEED_DEFAULT
-from .guard import install_signal_handlers
+from .guard import clear_inflight_after_harness_error, install_signal_handlers
 from .wisdom_opt import cmd_wisdom_opt
 from .axes_types import cmd_types_scout
 
@@ -33,8 +33,7 @@ F3 auto-détecté (F3_BIN sinon fraktaler-3-3.1/) ; sans lui speed/parity sont
 
 
 
-def main() -> None:
-    install_signal_handlers()  # Ctrl-C/SIGTERM → pas de fausse quarantaine
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description=USAGE,
         formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -69,6 +68,12 @@ def main() -> None:
                     help="désactive le cap mémoire (⚠️ risque plantage OS)")
     sc.add_argument("--no-quarantine", action="store_true",
                     help="ne pas skipper les cas en quarantaine")
+    sc.add_argument("--gate", type=int, default=None, metavar="SEV",
+                    choices=[1, 2, 3, 4],
+                    help="code de sortie 1 s'il reste un gap de sévérité ≤ SEV "
+                         "ou si un axe de correction demandé n'a rien jugé "
+                         "(CI : --gate 1 = correction seule ; la vitesse d'un "
+                         "runner partagé n'est pas un gate)")
     sc.set_defaults(func=cmd_score)
 
     pf = sub.add_parser("preflight",
@@ -216,5 +221,14 @@ def main() -> None:
     tr.add_argument("--out", default=None, help="écrire le markdown ici")
     tr.set_defaults(func=cmd_trend)
 
-    args = ap.parse_args()
-    args.func(args)
+    return ap
+
+
+def main() -> None:
+    install_signal_handlers()  # Ctrl-C/SIGTERM → pas de fausse quarantaine
+    args = build_parser().parse_args()
+    try:
+        args.func(args)
+    except Exception as exc:   # SystemExit / KeyboardInterrupt passent
+        clear_inflight_after_harness_error(exc)
+        raise

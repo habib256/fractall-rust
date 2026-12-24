@@ -321,6 +321,27 @@ def _on_interrupt(signum, _frame):
               f"(pas de fausse quarantaine).", flush=True)
     raise SystemExit(128 + signum)
 
+def clear_inflight_after_harness_error(exc: BaseException) -> None:
+    """Exception PYTHON non rattrapée dans le harness lui-même : le cas en vol
+    n'a pas planté, c'est l'outil qui a une erreur (ex. 2026-12-04 : lecteur
+    `.fmap` ignorant la version 2 → `16:Buddhabrot:home` mis en quarantaine
+    comme « OOM probable »). On trace sous `harness_error` — hors
+    HARD_CRASH_OUTCOMES, donc jamais de quarantaine — et on retire le
+    breadcrumb."""
+    if not INFLIGHT.exists():
+        return
+    try:
+        rec = json.loads(INFLIGHT.read_text())
+    except Exception:
+        rec = {}
+    rec = dict(rec)
+    rec["outcome"] = "harness_error"
+    rec["ended_utc"] = _now_iso()
+    rec["error"] = f"{type(exc).__name__}: {exc}"[:300]
+    _append_journal(rec)
+    INFLIGHT.unlink(missing_ok=True)
+
+
 def install_signal_handlers() -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:

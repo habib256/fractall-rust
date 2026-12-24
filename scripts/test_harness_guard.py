@@ -118,6 +118,7 @@ def run():
     run_wisdom_axis()
     run_levers()
     run_types_axis()
+    run_gate()
 
     print("\nTOUS LES TESTS PASSENT ✅")
 
@@ -665,6 +666,48 @@ def run_types_axis():
     _check(sev({**base, "verdict": "CHAOS", "judge_frac": 0.8}) is None,
            "types : scène chaotique → aucun gap")
     _check(sev({"status": "timeout"}) == 2, "types : rendu hors délai → robustesse")
+    # juge PAR PIXEL : une scène dont le juge ne converge pas en entier est
+    # jugée sur ses pixels décidés, plus étiquetée CHAOS en bloc.
+    cap = 100
+    prod = [10, 11, 99, 100, 50, 100]
+    j256 = [10, 12, 100, 100, 40, 100]
+    j512 = [10, 12, 100, 100, 41, 100]
+    d = T.classify_pixels(prod, [j256, j512], cap)
+    _check(d == {"decided_escaped": 2, "wrong_escaped": 1, "decided_capped": 3,
+                 "leak": 1, "undecided": 1, "levels": 2},
+           "types : décidés évadés / décidés plafonnés (fuites) / indécis")
+    big = {"decided_escaped": 2000, "wrong_escaped": 26, "decided_capped": 500,
+           "leak": 0, "undecided": 60, "levels": 3}
+    _check(T.scene_verdict(0.03, None, False, 0.02, big, 2560) == "FAIL",
+           "types : juge partiel, 1,3 % des décidés faux → FAIL (plus CHAOS)")
+    _check(T.scene_verdict(0.03, None, False, 0.02,
+                           {**big, "wrong_escaped": 0}, 2560) == "PASS",
+           "types : juge partiel, décidés tous justes → PASS")
+    _check(T.scene_verdict(0.9, None, False, 0.8,
+                           {**big, "decided_escaped": 40}, 2560) == "CHAOS",
+           "types : trop peu de pixels décidés → CHAOS (rien n'est jugé)")
+    _check(T.scene_verdict(0.9, None, False, 0.8, {**big, "levels": 1}, 2560)
+           == "CHAOS", "types : un seul barreau de juge ne décide rien")
+    def sevk(known, wrong=26):
+        c = {**base, "verdict": "FAIL", "judge_frac": 0.02,
+             "decided": {**big, "wrong_escaped": wrong}}
+        card = {"meta": {}, "types": {"cases": {"13:BurningShip:home": c}}}
+        return T.types_gaps(card, known)[0]
+    k = {"13:BurningShip:home": {"max_frac": 0.015, "reason": "opt-in"}}
+    _check(sevk({})["severity"] == 1 and sevk({})["metric"] == "decided_frac",
+           "types : FAIL sur pixels décidés, non enregistré → correction")
+    _check(sevk(k)["severity"] == 4 and "CONNU" in sevk(k)["note"],
+           "types : défaut connu sous son plafond → listé, sévérité 4")
+    _check(sevk(k, wrong=80)["severity"] == 1
+           and "AGGRAVÉ" in sevk(k, wrong=80)["note"],
+           "types : défaut connu AGGRAVÉ au-delà du plafond → correction")
+    known = T.load_known()
+    scenes = {f"{t}:{v['name']}:{w}" for t, v in sc.items()
+              for w in ("home", "edge")}
+    _check(known and all(n in scenes and 0 < e["max_frac"] <= 1
+                         and e["measured"] <= e["max_frac"] and e.get("reason")
+                         for n, e in known.items()),
+           "types-known.json : scènes existantes, plafond ≥ mesure, raison")
     _check(T.ns_per_px_iter(1.0, 1000.0, 1000, 4) == 4000.0,
            "types : ns par pixel·itération·thread")
     micro = config.tier_config("micro")
@@ -672,6 +715,78 @@ def run_types_axis():
            and "quality" not in micro["axes"] and "types" in micro["axes"]
            and "wisdom" in micro["axes"],
            "tier micro : petites images, axes essentiels (cycle d'A/B léger)")
+
+
+def run_gate():
+    """Verrous du gate CI (`score --gate N`) : il échoue sur un gap de
+    correction, ignore ce qui est moins grave que son seuil, et refuse un axe
+    demandé qui n'a rien jugé."""
+    print("\n== gate CI ==")
+    ok_case = {"status": "ok", "verdict": "PASS"}
+    def card(gaps, axes=("truth",), truth=None):
+        return {"meta": {"axes": list(axes)}, "gaps": gaps,
+                "truth": {"cases": {"a": ok_case} if truth is None else truth}}
+    g1 = {"axis": "truth", "case": "e50", "metric": "diff_px", "value": 3,
+          "severity": 1, "note": "pixels faux"}
+    g3 = {**g1, "axis": "speed", "severity": 3}
+    _check(gaps_mod.gate_failures(card([]), 1) == [],
+           "gate : card sans gap et axe jugé → vert")
+    _check(len(gaps_mod.gate_failures(card([g1, g3]), 1)) == 1,
+           "gate 1 : seul le gap de correction fait échouer")
+    _check(len(gaps_mod.gate_failures(card([g1, g3]), 3)) == 2,
+           "gate 3 : la vitesse compte aussi")
+    _check(gaps_mod.gate_failures(card([g3]), 1) == [],
+           "gate 1 : un gap de vitesse seul ne fait pas échouer")
+    _check(len(gaps_mod.gate_failures(card([], truth={}), 1)) == 1,
+           "gate : axe demandé sans aucun cas → échec (pas un succès vide)")
+    _check(len(gaps_mod.gate_failures(
+               card([], truth={"a": {"status": "timeout"}}), 1)) == 1,
+           "gate : axe dont tous les cas sont hors délai → échec")
+    _check(gaps_mod.gate_failures(card([], axes=("speed",), truth={}), 1) == [],
+           "gate : un axe NON demandé n'est pas exigé")
+    # lecteur .fmap : les deux versions écrites par io/fmap.rs (la v2 densité,
+    # arrivée le 2026-12-02, faisait planter l'axe types sur un IndexError).
+    import struct, zlib
+    with tempfile.TemporaryDirectory() as d:
+        raw = struct.pack("<4I", 7, 8, 9, 10)
+        blob = zlib.compress(raw)
+        v1 = Path(d) / "v1.fmap"
+        v1.write_bytes(b"FMAP" + struct.pack("<II", 1, 2) + b"{}"
+                       + struct.pack("<I", 1) + bytes([0])
+                       + struct.pack("<QQ", len(raw), len(blob)) + blob)
+        _check(axes_precision.read_fmap_iterations(v1) == [7, 8, 9, 10],
+               "fmap v1 : canal itérations relu")
+        payload = json.dumps([{}, {"width": 2, "height": 1,
+                                   "channels": [[1, 2], [10, 20], [100, 200]]}]
+                             ).encode()
+        v2 = Path(d) / "v2.fmap"
+        v2.write_bytes(b"FMAP" + struct.pack("<IQ", 2, len(payload)) + payload)
+        _check(axes_precision.read_fmap_iterations(v2) == [111, 222],
+               "fmap v2 (densité) : somme des histogrammes par pixel")
+        v9 = Path(d) / "v9.fmap"
+        v9.write_bytes(b"FMAP" + struct.pack("<I", 9) + b"\0" * 32)
+        try:
+            axes_precision.read_fmap_iterations(v9)
+            refused = False
+        except ValueError:
+            refused = True
+        _check(refused, "fmap de version inconnue : erreur explicite, pas un "
+                        "IndexError")
+    # une exception du harness n'est pas un crash du moteur
+    with tempfile.TemporaryDirectory() as d:
+        _use_tmp(Path(d))
+        guard.INFLIGHT = Path(d) / "inflight.json"
+        guard.journal_begin("types", "16:Buddhabrot:home")
+        guard.clear_inflight_after_harness_error(IndexError("index out of range"))
+        _check(not guard.INFLIGHT.exists(),
+               "erreur du harness : breadcrumb retiré")
+        _check(guard.check_stale_inflight() is None
+               and guard.reconcile_quarantine_from_journal() == []
+               and guard.load_quarantine() == {},
+               "erreur du harness : journalisée, JAMAIS de quarantaine")
+    args = harnesslib_cli.build_parser().parse_args(
+        ["score", "--tier", "micro", "--gate", "1"])
+    _check(args.gate == 1, "gate : option --gate du sous-commande score")
 
 
 if __name__ == "__main__":
