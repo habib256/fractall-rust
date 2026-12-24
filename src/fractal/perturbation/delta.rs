@@ -530,6 +530,52 @@ pub fn prewarm_bla_entry(params: &FractalParams, ref_orbit: &ReferenceOrbit) {
     let _ = get_or_build_bla_entry(params, ref_orbit, c_norm, Some(&formula));
 }
 
+/// Frame dd (`use_dd_tier`) itérée par tuiles en voies vectorielles
+/// (`pixel_loop_dd::lanes`).
+pub(crate) struct DdLanesFrame {
+    z_ref: Vec<[f64; 4]>,
+    entry: Arc<BlaUnifiedCacheEntry>,
+    limits: crate::fractal::bytecode::pixel_loop::PixelLoopLimits,
+}
+
+impl DdLanesFrame {
+    /// `None` si l'orbite ou les réglages sortent du domaine des voies
+    /// (chaque pixel passe alors par `iterate_pixel_with_dd`).
+    pub(crate) fn new(params: &FractalParams, ref_orbit: &ReferenceOrbit) -> Option<Self> {
+        use crate::fractal::bytecode::pixel_loop_dd::lanes;
+        let limits = crate::fractal::bytecode::pixel_loop::PixelLoopLimits::from(params);
+        if !lanes::supported(ref_orbit, &[], &limits) {
+            return None;
+        }
+        let entry = get_or_build_bla_entry(params, ref_orbit, bla_c_norm(params), None)?;
+        Some(Self { z_ref: lanes::plain_orbit(&ref_orbit.z_ref_dd), entry: Arc::clone(&entry), limits })
+    }
+
+    /// Pixels de `dcs` sur le fil appelant : `(itérations, z, borne dd)`.
+    /// Un `dc` hors du domaine des voies fait passer le lot par la boucle
+    /// mono-pixel.
+    pub(crate) fn iterate(
+        &self,
+        ref_orbit: &ReferenceOrbit,
+        dcs: &[crate::fractal::perturbation::dd::ComplexDDExp],
+    ) -> Vec<(u32, Complex64, f32)> {
+        use crate::fractal::bytecode::pixel_loop_dd as pdd;
+        let table = self.entry.dd_table.as_ref();
+        if pdd::lanes::supported(ref_orbit, dcs, &self.limits) {
+            return pdd::lanes::iterate(&self.z_ref, table, dcs, &self.limits, false, |_| false);
+        }
+        dcs.iter()
+            .map(|&dc| {
+                let zero = crate::fractal::perturbation::dd::ComplexDDExp::ZERO;
+                let (r, bound) = pdd::iterate_pixel_unified_ddexp_mandelbrot_tracked(
+                    ref_orbit, table, dc, zero, self.limits, true,
+                );
+                (r.iteration, r.z_final, bound)
+            })
+            .collect()
+    }
+}
+
 /// Tente le path bytecode unifié si toutes les conditions sont remplies.
 /// Renvoie `Some(DeltaResult)` si le path a été appliqué, `None` sinon
 /// (le caller fallback sur le path historique).

@@ -596,91 +596,100 @@ fn correct_pixels_dd(
     // toute la distance du pan (sel-et-poivre silencieux parmi les pixels
     // corrigés ; invisible en CLI/QA, qui n'ont pas de cache d'orbite).
     let offset_dd = ref_offset.map(|(re, im)| (DdE::from_gmp(re), DdE::from_gmp(im)));
-    Some(
-        indices
-            .par_iter()
-            .map(|&idx| {
-                let (i, j) = (idx % width, idx / width);
-                let mut re = x_range.mul(
-                    DdE::from_f64(i as f64 + 0.5 + aa_uniform[0])
-                        .div(width_dd)
-                        .sub(half),
-                );
-                let mut im = y_range.mul(
-                    DdE::from_f64(j as f64 + 0.5 + aa_uniform[1])
-                        .div(height_dd)
-                        .sub(half),
-                );
-                if let Some((k, scale)) = aa_jitter {
-                    let (jx, jy) = crate::fractal::jitter::pixel_offset(width, i, j, k, scale);
-                    re = re.add(jit_re.mul(DdE::from_f64(jx)));
-                    im = im.add(jit_im.mul(DdE::from_f64(jy)));
-                }
-                // Décalage vers la référence AVANT la rotation, comme le
-                // plein cadre (la réutilisation hors centre est gatée sans
-                // rotation : l'ordre est sans effet, on garde le même).
-                if let Some((off_re, off_im)) = offset_dd {
-                    re = re.add(off_re);
-                    im = im.add(off_im);
-                }
-                // Rotation/transform K (coefficients f64, comme le plein
-                // cadre) appliquée au dc dd : sans elle, une scène tournée
-                // (olbaid3) partait au GMP par pixel — 11 s pour 1 pixel.
-                let (re, im) = match rot {
-                    Some((a, b, c, d)) => (
-                        re.mul_f64(a).add(im.mul_f64(b)),
-                        re.mul_f64(c).add(im.mul_f64(d)),
-                    ),
-                    None => (re, im),
-                };
-                let dc_dd = ComplexDDExp { re, im };
-                // Boucle dd appelée DIRECTEMENT (c'est la branche que prend
-                // `iterate_pixel_with_dd` pour un Mandelbrot `use_dd_tier` à
-                // orbite dd : mêmes arguments, `glitched` = `ref_exhausted`,
-                // toujours faux en dd).
-                // Détecteur de fiabilité au niveau dd : un pixel dont la borne
-                // dd s'emballe ENCORE (sensibilité > 106 b) est rendu
-                // « encore glitché » → l'appelant le recalcule en GMP.
-                let (mut r, mut bound) =
-                    crate::fractal::bytecode::pixel_loop_dd::iterate_pixel_unified_ddexp_mandelbrot_tracked(
+    let dcs: Vec<ComplexDDExp> = indices
+        .par_iter()
+        .map(|&idx| {
+            let (i, j) = (idx % width, idx / width);
+            let mut re = x_range.mul(
+                DdE::from_f64(i as f64 + 0.5 + aa_uniform[0])
+                    .div(width_dd)
+                    .sub(half),
+            );
+            let mut im = y_range.mul(
+                DdE::from_f64(j as f64 + 0.5 + aa_uniform[1])
+                    .div(height_dd)
+                    .sub(half),
+            );
+            if let Some((k, scale)) = aa_jitter {
+                let (jx, jy) = crate::fractal::jitter::pixel_offset(width, i, j, k, scale);
+                re = re.add(jit_re.mul(DdE::from_f64(jx)));
+                im = im.add(jit_im.mul(DdE::from_f64(jy)));
+            }
+            // Décalage vers la référence AVANT la rotation, comme le
+            // plein cadre (la réutilisation hors centre est gatée sans
+            // rotation : l'ordre est sans effet, on garde le même).
+            if let Some((off_re, off_im)) = offset_dd {
+                re = re.add(off_re);
+                im = im.add(off_im);
+            }
+            // Rotation/transform K (coefficients f64, comme le plein
+            // cadre) appliquée au dc dd : sans elle, une scène tournée
+            // (olbaid3) partait au GMP par pixel — 11 s pour 1 pixel.
+            let (re, im) = match rot {
+                Some((a, b, c, d)) => (
+                    re.mul_f64(a).add(im.mul_f64(b)),
+                    re.mul_f64(c).add(im.mul_f64(d)),
+                ),
+                None => (re, im),
+            };
+            ComplexDDExp { re, im }
+        })
+        .collect();
+    // Vue peu profonde : détermination RELATIVE de l'évasion (cf.
+    // `shallow_dd_escape_rel`).
+    let undetermined = |it: u32, z: Complex64, b: f32| {
+        shallow_rel.is_some_and(|rel| it < limits.iteration_max && b < runaway && (b as f64) >= rel * z.norm().max(1.0))
+    };
+    use crate::fractal::bytecode::pixel_loop_dd as pdd;
+    // Détecteur de fiabilité au niveau dd : un pixel dont la borne dd
+    // s'emballe ENCORE (sensibilité > 106 b) est rendu « encore glitché » →
+    // l'appelant le recalcule en qd / GMP.
+    let results: Vec<(u32, Complex64, f32, bool)> = if track_dd && pdd::lanes::supported(orbit, &dcs, &limits) {
+        let z_ref = pdd::lanes::plain_orbit(&orbit.z_ref_dd);
+        pdd::lanes::iterate(&z_ref, Some(&dd_table), &dcs, &limits, true, |r| undetermined(r.0, r.1, r.2))
+            .into_iter()
+            .map(|(it, z, b)| (it, z, b, false))
+            .collect()
+    } else {
+        // Boucle dd appelée DIRECTEMENT (c'est la branche que prend
+        // `iterate_pixel_with_dd` pour un Mandelbrot `use_dd_tier` à orbite
+        // dd : mêmes arguments, `glitched` = `ref_exhausted`, toujours faux
+        // en dd).
+        dcs.par_iter()
+            .map(|&dc_dd| {
+                let run = |bla| {
+                    pdd::iterate_pixel_unified_ddexp_mandelbrot_tracked(
                         orbit,
-                        Some(&dd_table),
+                        bla,
                         dc_dd,
                         ComplexDDExp::ZERO,
                         limits,
                         track_dd,
-                    );
-                // Vue peu profonde : détermination RELATIVE de l'évasion
-                // (cf. `shallow_dd_escape_rel`). Second essai sans BLA, puis
-                // « non fiable » si la borne reste comparable à |z|.
-                if let Some(rel) = shallow_rel {
-                    let undetermined = |r: &crate::fractal::bytecode::pixel_loop_exp::UnifiedPixelResultExp, b: f32| {
-                        r.iteration < limits.iteration_max
-                            && b < runaway
-                            && (b as f64) >= rel * r.z_final.norm().max(1.0)
-                    };
-                    if undetermined(&r, bound) {
-                        let (r2, b2) =
-                            crate::fractal::bytecode::pixel_loop_dd::iterate_pixel_unified_ddexp_mandelbrot_tracked(
-                                orbit,
-                                None,
-                                dc_dd,
-                                ComplexDDExp::ZERO,
-                                limits,
-                                track_dd,
-                            );
-                        bound = if undetermined(&r2, b2) { f32::INFINITY } else { b2 };
-                        r = r2;
-                    }
+                    )
+                };
+                let (mut r, mut bound) = run(Some(&dd_table));
+                if undetermined(r.iteration, r.z_final, bound) {
+                    let (r2, b2) = run(None);
+                    bound = if undetermined(r2.iteration, r2.z_final, b2) { f32::INFINITY } else { b2 };
+                    r = r2;
                 }
-                let status = if r.ref_exhausted {
+                (r.iteration, r.z_final, bound, r.ref_exhausted)
+            })
+            .collect()
+    };
+    Some(
+        indices
+            .iter()
+            .zip(&results)
+            .map(|(&idx, &(iteration, z_final, bound, ref_exhausted))| {
+                let status = if ref_exhausted {
                     DdFix::RefExhausted
                 } else if !(bound < runaway) {
                     DdFix::Unreliable
                 } else {
                     DdFix::Ok
                 };
-                (idx, r.iteration, r.z_final, status)
+                (idx, iteration, z_final, status)
             })
             .collect::<Vec<_>>(),
     )
@@ -1394,6 +1403,17 @@ pub fn render_perturbation_with_cache(
     {
         cache.prewarm_conformal_bla();
     }
+    // Frame dd : tuiles itérées en voies vectorielles quand elles s'y prêtent.
+    let dd_lanes = if build_dc_dd
+        && cache.hybrid_refs.is_none()
+        && cache.orbit.has_dd()
+        && crate::fractal::bytecode::reliability::reliability_tracks_dd()
+        && bytecode_path_label(params).is_some()
+    {
+        delta::DdLanesFrame::new(params, &cache.orbit)
+    } else {
+        None
+    };
     let t_bla = t_bla_start.elapsed();
 
     // ── COMPRESS phase 2 (FRACTALL_COMPRESS_REF=1) : la boucle pixel lit la
@@ -1436,7 +1456,68 @@ pub fn render_perturbation_with_cache(
             let (mut it_rows, mut z_rows, mut dist_rows) = tile_bufs;
             let reuse_row = reuse.as_ref();
             let (x0, y0, tw, th) = grid.rect(tile_id);
-            for dj in 0..th {
+            // Pixel copié d'une frame ou d'une passe précédente : son index
+            // dans la source XaoS (écho/refine) ou la passe grossière.
+            let copied = |i: usize, j: usize| -> Option<(u32, Complex64)> {
+                // G10.4 : copie inter-frame XaoS (écho produit ou refine
+                // union). Les pixels copiés sont absolus (iterations + z à
+                // l'échappement) : valides quelle que soit l'orbite référence.
+                if let Some(x) = xaos {
+                    if let Some(sidx) = x.source_index(i, j) {
+                        if let Some(&it) = x.iterations.get(sidx) {
+                            return Some((it, x.zs[sidx]));
+                        }
+                    }
+                }
+                let reuse = reuse_row?;
+                let ratio = reuse.ratio as usize;
+                if j % ratio == 0 && i % ratio == 0 {
+                    let src_idx = (j / ratio) * reuse.width as usize + i / ratio;
+                    if src_idx < reuse.iterations.len() {
+                        return Some((reuse.iterations[src_idx], reuse.zs[src_idx]));
+                    }
+                }
+                None
+            };
+            // dc dd du pixel. AA par pixel en dd : ajoute jx·(span/width),
+            // jy·(span/height), gaté → dd non-AA bit-identique.
+            let dc_dd_at = |i: usize, j: usize| {
+                use crate::fractal::perturbation::dd::DoubleDoubleExp as DdE;
+                let (mut re, mut im) = (dc_re_dd[i], dc_im_dd[j]);
+                if let Some((k, scale)) = aa_jit {
+                    let (jx, jy) = crate::fractal::jitter::pixel_offset(img_w, i, j, k, scale);
+                    re = re.add(jit_re_dd.mul(DdE::from_f64(jx)));
+                    im = im.add(jit_im_dd.mul(DdE::from_f64(jy)));
+                }
+                crate::fractal::perturbation::dd::ComplexDDExp { re, im }
+            };
+            if let Some(frame) = &dd_lanes {
+                let todo: Vec<(usize, usize)> = (0..th)
+                    .flat_map(|dj| (0..tw).map(move |di| (di, dj)))
+                    .filter(|&(di, dj)| match copied(x0 + di, y0 + dj) {
+                        Some((it, z)) => {
+                            it_rows[dj][di] = it;
+                            z_rows[dj][di] = z;
+                            false
+                        }
+                        None => true,
+                    })
+                    .collect();
+                // Par bandes : l'annulation est relevée entre deux.
+                for band in todo.chunks(256) {
+                    if cancel.load(Ordering::Relaxed) {
+                        cancelled.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    let dcs: Vec<_> = band.iter().map(|&(di, dj)| dc_dd_at(x0 + di, y0 + dj)).collect();
+                    for (&(di, dj), (it, z, bound)) in band.iter().zip(frame.iterate(&cache_ref.orbit, &dcs)) {
+                        it_rows[dj][di] = it;
+                        z_rows[dj][di] = z;
+                        error_bounds[(y0 + dj) * width + x0 + di].store(bound.to_bits(), Ordering::Relaxed);
+                    }
+                }
+            }
+            for dj in 0..if dd_lanes.is_some() { 0 } else { th } {
                 // Les pixels perturbation sont lourds en deep zoom : poll
                 // d'annulation par ligne de tuile (en plus du poll par tuile
                 // de l'exécuteur).
@@ -1450,32 +1531,12 @@ pub fn render_perturbation_with_cache(
                     let iter = &mut it_rows[dj][di];
                     let z = &mut z_rows[dj][di];
                     let dist = &mut dist_rows[dj][di];
-                    // G10.4 : copie inter-frame XaoS (écho produit ou refine
-                    // union). Les pixels copiés sont absolus (iterations + z à
-                    // l'échappement) : valides quelle que soit l'orbite référence.
-                    if let Some(x) = xaos {
-                        if let Some(sidx) = x.source_index(i, j) {
-                            if let Some(&it) = x.iterations.get(sidx) {
-                                *iter = it;
-                                *z = x.zs[sidx];
-                                continue;
-                            }
-                        }
+                    if let Some((it, zc)) = copied(i, j) {
+                        *iter = it;
+                        *z = zc;
+                        continue;
                     }
                     let dc_im = dc_im_fexp[j];
-                    if let Some(reuse) = reuse_row {
-                        let ratio = reuse.ratio as usize;
-                        if j % ratio == 0 && i % ratio == 0 {
-                            let src_x = i / ratio;
-                            let src_y = j / ratio;
-                            let src_idx = (src_y * reuse.width as usize + src_x) as usize;
-                            if src_idx < reuse.iterations.len() {
-                                *iter = reuse.iterations[src_idx];
-                                *z = reuse.zs[src_idx];
-                                continue;
-                            }
-                        }
-                    }
 
                     // AA par pixel (Cranley-Patterson F3) : offset décorrélé du
                     // pixel, en unités de pixel. `(0,0)` hors AA per-pixel.
@@ -1527,19 +1588,7 @@ pub fn render_perturbation_with_cache(
                     // You need one BLA table per reference.
                     // Tier dd : `dc` du pixel en ~106 b (Mandelbrot, précompute plus
                     // haut). `None` → le dispatch retombe sur le dc ComplexExp 53 b.
-                    let dc_dd = if build_dc_dd {
-                        use crate::fractal::perturbation::dd::DoubleDoubleExp as DdE;
-                        let (mut re, mut im) = (dc_re_dd[i], dc_im_dd[j]);
-                        // AA par pixel en dd : ajoute jx·(span/width), jy·(span/height).
-                        // Gaté sur l'AA per-pixel → dd non-AA bit-identique.
-                        if aa_jit.is_some() {
-                            re = re.add(jit_re_dd.mul(DdE::from_f64(jx)));
-                            im = im.add(jit_im_dd.mul(DdE::from_f64(jy)));
-                        }
-                        Some(crate::fractal::perturbation::dd::ComplexDDExp { re, im })
-                    } else {
-                        None
-                    };
+                    let dc_dd = build_dc_dd.then(|| dc_dd_at(i, j));
                     let result = if let Some(ref hybrid) = cache_ref.hybrid_refs {
                         iterate_pixel_hybrid_bla(
                             params,

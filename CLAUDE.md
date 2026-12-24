@@ -211,6 +211,7 @@ src/
 │   │   ├── pixel_loop_exp.rs # idem ComplexExp (tier exp, boucle FloatExp de référence)
 │   │   ├── pixel_loop_scaled.rs # tier exp en « double mis à l'échelle » (défaut)
 │   │   ├── pixel_loop_dd.rs # tier double-double ~106b (float128-like), opt-in
+│   │   ├── pixel_loop_dd_lanes.rs # tier dd en voies : 8 pixels de front (correction ET frame dd)
 │   │   ├── pixel_loop_qd.rs # tier quad-double ~212b : pixels au-delà du dd, avant le GMP
 │   │   └── bla_dd.rs       # table BLA à coefficients dd (skip sans perte 106b)
 │   └── perturbation/    # Path GMP + ponts vers bytecode
@@ -1401,6 +1402,20 @@ Mo) ; partie basse capturée PARESSEUSEMENT (un Z GMP toutes les 1024
 itérations dans `high_precision_data`, relecture parallèle seulement si un
 pixel est flaggé ; `FRACTALL_LAZY_LO=0`).
 
+**Tier dd de la perturbation en voies vectorielles (2026-12-25)** —
+`pixel_loop_dd_lanes.rs` : 8 pixels de front, chacun à son propre indice de
+référence ; pas direct et saut BLA sont le MÊME calcul `δ' = P·δ + Q·dc`
+(`(2Z+δ, 1)` ou `(A, B)`), donc des voies qui divergent avancent ensemble.
+Mêmes décisions et même traqueur que la boucle mono-pixel, pas les mêmes bits
+(sommes à erreur relative aux opérandes) : comptes identiques sur e227,
+dragon, e50, PNG à l'octet. Sert la correction (`correct_pixels_dd`) et la
+frame dd (`--dd-tier`, `[DD-ESCALATION]`, par tuile : `delta::DdLanesFrame`).
+Étage dd e227 320×200 3,86 → 0,75 s (total 6,35 → 3,30) ; `--dd-tier` e50
+29,3 → 6,1 s, e227 25,6 → 8,7. Repli mono-pixel : sans FMA, dc < 2⁻⁹⁰⁰,
+suivi coupé ou en `observe`, orbite à période de Brent.
+Verrous `dd_lanes_agree_with_single_pixel_loop` (bord parabolique, spirale,
+dragon ; indépendant du nombre de fils), `avx2_dd_lanes_match_baseline_lanes`.
+
 ### Interrupteurs d'environnement (A/B et diagnostic)
 
 Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
@@ -1442,6 +1457,7 @@ Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
 | `FRACTALL_DIRECT_DD=0` | correction des familles sans tier dd (Julia, Tricorn) et correction `GmpCapped` du path standard : pas d'étage double-double direct, les pixels signalés partent droit au GMP pur (sortie identique, ×5-8 plus lent sur un bord) |
 | `FRACTALL_DD_ESCAPE_SHALLOW=0\|f` | correction dd des vues PEU PROFONDES (pixel ≥ 1e-13) : `0` coupe le test d'évasion relatif (défaut 0,01·\|z\|), une valeur le remplace. Sans lui, bord parabolique à fort plafond (éléphants 1e7, 60 000 it.) : 1,2 % de pixels faux |
 | `FRACTALL_DD_ESCAPE_REL=0.1` | tier dd : pixel non fiable si sa borne ≥ 0,1·\|z\| à l'évasion (opt-in — corrige le dernier pixel faux de seahorse-valley 256², coûte ×2 sur e227 pour 0 pixel changé) |
+| `FRACTALL_DD_LANES=0` | tier dd de la perturbation : boucle mono-pixel au lieu des voies vectorielles |
 | `FRACTALL_DD_FAST=0` | boucle `DoubleDoubleExp` au lieu du chemin rapide dd |
 | `FRACTALL_LAZY_LO=0` | capture eager de la partie basse de l'orbite |
 | `FRACTALL_HARMONIC_LA=auto\|1\|0` | routage Harmonic LA |
