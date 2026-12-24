@@ -1036,20 +1036,27 @@ et les familles à pliage ; le plafond GMP ne s'applique plus qu'au reste
 1-lipschitzien, la borne absolue lui survit (verrou
 `direct_dd_stage_agrees_with_gmp_on_fold_families`). **Suivies par défaut** :
 variantes Julia de Burning Ship / Tricorn / Buffalo / Perp. BS (Perp. BS
-Julia bord 9 px faux → 0). **Mode `StdCorrection::Budgeted`** (Perp. BS
-Mandelbrot-like, accueil 2 px faux → 0) : rien n'est corrigé au-delà de 2 %
+Julia bord 9 px faux → 0). **Accueils des familles à pliage suivis par défaut (2026-12-24)** — Burning
+Ship, Buffalo et Celtic rejoignent Perp. BS en mode `Budgeted`, seuil
+`FOLD_FLAG_BUDGET` 2 % → 12 % : pixels faux à l'accueil (96×60, 5000 it.,
+juges 256 = 512 = 1024 b) 47 → 2, 56 → 12, 32 → 0, pour +30 à +60 ms en 720p
+(×1,6 ; `all` coûtait ×6 à ×9 en menant les orbites PLAFONNÉES dans les étages
+dd/td/qd pour rien). Avant la frame, `budgeted_probe_gives_up` itère < 1 % des
+pixels et renonce au traqueur si la part signalée dépasse deux fois le budget :
+les vues ×8 à ×4096 ne paient que 0-6 % (elles restent fausses, avec
+avertissement) et le bord Perp. BS gagne 23 %. Verrous
+`fold_home_views_match_gmp_by_default`, `budgeted_probe_gives_up_only_on_edges`.
+**Mode `StdCorrection::Budgeted`** (Perp. BS
+Mandelbrot-like, accueil 2 px faux → 0) : rien n'est corrigé au-delà de 12 %
 de pixels signalés (`FOLD_FLAG_BUDGET`), seuls les pixels ÉVADÉS sont tentés
 (86 % des signalés sont des orbites chaotiques bornées que le dd ne garantit
 jamais : les tenter coûtait ×3 pour rien), GMP sous le seul plafond en
-pixels (le budget de 5 % des itérations y coûtait ×4). Restent en opt-in
-`all` : BS / Celtic / Buffalo Mandelbrot-like (accueil 5-10 % de signalés,
-bord CHAOS) et Celtic Julia (intérieur à attracteur chaotique borné : borne
+pixels (le budget de 5 % des itérations y coûtait ×4). Reste en opt-in
+`all` : Celtic Julia (intérieur à attracteur chaotique borné : borne
 emballée sur 52 % du bord sans compte faux, ×7). **Le mode `Budgeted`
 avertit depuis le 2026-12-04** (`warn_budgeted_left`, stderr, UNE fois par
 processus) quand il laisse des pixels signalés en f64 — Perp. BS bord ×4096 :
-98 % ; il ne corrige rien de plus. ⚠️ BS / Buffalo / Celtic Mandelbrot-like
-n'étant pas suivis du tout par défaut, rien n'y est signalé ni averti :
-l'axe `types` y mesure 1,3 % de pixels faux à l'accueil (5000 it.). ⚠️ Le z final d'un pixel
+98 % ; il ne corrige rien de plus. ⚠️ Le z final d'un pixel
 corrigé par le dd n'est garanti qu'à `max(E_MAX, 0,01·|z|)` : un verrou ne
 compare à l'octet que les ITÉRATIONS.
 **Boucles scalaires suivies (`render/scalar_reliability.rs`, 2026-11-19)** —
@@ -1355,7 +1362,7 @@ Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
 | `FRACTALL_SCALAR_QD=0` | boucles scalaires suivies : pas d'étage quad-double avant le GMP |
 | `FRACTALL_SIN_LANES=0` | étages dd/qd du sinus en boucle scalaire au lieu des voies vectorielles |
 | `FRACTALL_STD_BATCH=0` | path f64 standard : interpréteur scalaire au lieu du noyau par lots |
-| `FRACTALL_RELIABILITY_STD=0\|all` | path f64 standard : `0` coupe le traqueur et la correction ; défaut Mandelbrot + Julia (correction par perturbation) ; `all` ajoute BS / Tricorn / Celtic / Buffalo / PerpBS (GMP pur sous plafond) |
+| `FRACTALL_RELIABILITY_STD=0\|all` | path f64 standard : `0` coupe le traqueur et la correction ; défaut Mandelbrot + Julia + Tricorn (correction par perturbation), variantes Julia à pliage, et BS / Celtic / Buffalo / PerpBS budgétés (≤ 12 % de signalés, pixels évadés seulement) ; `all` lève ces budgets et ajoute Celtic Julia |
 | `FRACTALL_STD_MARGIN=0` | path f64 standard : pas de test de détermination à l'évasion (emballement seul — moitié moins de pixels signalés, ~15× plus de pixels faux résiduels sur le volet `std:*`) |
 | `FRACTALL_STD_CYCLE=0` | path f64 standard (lots ET boucles scalaires) : pas de raccourci des cycles exacts — chaque point intérieur itère jusqu'au plafond |
 | `FRACTALL_ORBIT_PAR=0` | orbite de référence : itération GMP sur un seul cœur |

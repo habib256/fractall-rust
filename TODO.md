@@ -25,20 +25,15 @@ goldens (natif ET baseline x86-64), verrous du harness verts ; micro
 - **CHAOS** : juge par pixel — 11 CHAOS → 8 FAIL connus + 2 WARN + 1 PASS.
 
 **Ouverts, à DÉCIDER (par priorité)** :
-1. **Buffalo / Burning Ship à l'accueil : 1,3 % de pixels faux par défaut**
-   (5000 it.). `FRACTALL_RELIABILITY_STD=all` les ramène à 2-4 px pour ×2 à
-   ×3,5 sur le rendu. Passer ces familles en suivi par défaut, ou relever
-   `FOLD_FLAG_BUDGET` (2 %) ? Décision produit, pas technique.
-2. **Multibrot non entier : aucun suivi de fiabilité**, bord faux à 74 % là où
-   le juge converge dès 512 b. Boucle tracée à écrire
-   (`scalar_reliability::plan`).
-3. Bords ×4096 des familles à pliage : 83-86 % des pixels décidés faux.
-   Burning Ship / Buffalo / Celtic ne sont PAS suivis par défaut (rien n'est
-   signalé, donc rien ne peut avertir) ; Perp. BS (mode `Budgeted`) avertit
-   désormais sur stderr, une fois par processus, quand il laisse des pixels
-   en f64. Un avertissement pour les trois autres exige leur suivi (point 1).
-4. Étage triple-double entre dd et qd (le dd abandonne à 84-87 % de l'orbite
-   des pixels qu'il refuse) ; voies vectorielles du traqueur Phoenix.
+1. ✅ (2026-12-24) **Buffalo / Burning Ship / Celtic à l'accueil** : suivis par
+   défaut en mode `Budgeted` (seuil 12 %, sonde préalable) — 47 → 2, 56 → 12,
+   32 → 0 pixels faux à 96×60, +30 à +60 ms en 720p.
+2. ✅ Multibrot demi-entier suivi ; son bord reste faux à 63 %.
+3. Bords ×8 à ×4096 des familles à pliage : 80 à 86 % des pixels décidés faux.
+   Plus de 24 % de pixels signalés : la sonde renonce, f64 gardé avec
+   avertissement. `all` divise les faux par 3 à 7 pour ×5 à ×14. Levier : le
+   prix des orbites chaotiques, pas le détecteur.
+4. ✅ Étage triple-double livré ; restent les voies du traqueur Phoenix.
 5. `cargo fmt --check` : 1 120 écarts, `clippy` non mesuré — pas de gate
    possible sans un commit de formatage dédié.
 
