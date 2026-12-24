@@ -624,6 +624,8 @@ pub fn iterate_lanes<N: LaneNum<L>, const L: usize>(
     let mut cy = y;
     let mut c_abs = V::<L>::splat(0.0);
     let mut e = V::<L>::splat(0.0);
+    // Facteur du dernier `Store` : valeur et borne d'erreur.
+    let (mut sx, mut sy, mut se) = (x, y, e);
     let mut it = [0u32; L];
     loop {
         // Sorties par la condition de boucle, puis recharge des voies libres.
@@ -668,6 +670,16 @@ pub fn iterate_lanes<N: LaneNum<L>, const L: usize>(
         // rien : sa sortie n'est jamais lue).
         for op in &phase.ops {
             match op {
+                Op::Store => (sx, sy, se) = (x, y, e),
+                Op::Mul => {
+                    let (xh, yh, sxh, syh) = (x.hi(), y.hi(), sx.hi(), sy.hi());
+                    let n = (xh * xh + yh * yh).sqrt();
+                    let s = (sxh * sxh + syh * syh).sqrt();
+                    e = e * (s + se) + n * se + V::splat(2.0 * N::UNIT) * (n * s);
+                    let re = x.mul(sx).sub(y.mul(sy));
+                    y = x.mul(sy).add(y.mul(sx));
+                    x = re;
+                }
                 Op::Sqr => {
                     let (xh, yh) = (x.hi(), y.hi());
                     let n = xh * xh + yh * yh;

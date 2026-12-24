@@ -232,9 +232,20 @@ fn iterate_direct<N: DirectNum>(
     if n0 >= b2 || n0.sqrt() * (1.0 + NORM_REL) >= bailout {
         return out(0, x, y, n0 >= b2 && n0.sqrt() * (1.0 - NORM_REL) >= bailout);
     }
+    // Facteur du dernier `Store` : valeur et borne d'erreur.
+    let (mut sx, mut sy, mut se) = (x, y, 0.0f64);
     while iter < iteration_max {
         for op in &phase.ops {
             match op {
+                Op::Store => (sx, sy, se) = (x, y, e),
+                Op::Mul => {
+                    let n = (x.hi() * x.hi() + y.hi() * y.hi()).sqrt();
+                    let s = (sx.hi() * sx.hi() + sy.hi() * sy.hi()).sqrt();
+                    e = e * (s + se) + n * se + 2.0 * N::UNIT * (n * s);
+                    let re = x.mul(sx).sub(y.mul(sy));
+                    y = x.mul(sy).add(y.mul(sx));
+                    x = re;
+                }
                 Op::Sqr => {
                     let n = x.hi() * x.hi() + y.hi() * y.hi();
                     e = e * (2.0 * n.sqrt() + e) + N::UNIT * n;

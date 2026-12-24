@@ -417,6 +417,7 @@ fn render_escape_time_f64_cancellable_with_reuse(
                 plan == (StdCorrection::Budgeted, true) && sr::budgeted_probe_gives_up(params, phase);
             (!hopeless).then_some(plan)
         });
+    let tracks_plane = tracking.is_some() && params.plane_transform != PlaneTransform::Mu;
     let flagged_all: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     // Types à boucle scalaire suivie (Barnsley — `render::scalar_reliability`).
     let scalar_track = if batch_phase.is_none() && !need_orbits && !need_distances {
@@ -461,6 +462,8 @@ fn render_escape_time_f64_cancellable_with_reuse(
             // Points de la tuile à itérer par lot + leur case (ligne, colonne).
             let mut batch_points: Vec<Complex64> = Vec::new();
             let mut batch_cells: Vec<(u32, u32)> = Vec::new();
+            // Erreur de la transformation de plan (vide si Mu ou sans suivi).
+            let mut batch_err: Vec<f64> = Vec::new();
             let mut scalar_flagged: Vec<usize> = Vec::new();
             if batched {
                 batch_points.reserve(tw * th);
@@ -517,6 +520,9 @@ fn render_escape_time_f64_cancellable_with_reuse(
                         None => (dx, dy),
                     };
                     let z_pixel = Complex64::new(params.center_x + dx_r, params.center_y + dy_r);
+                    if tracks_plane {
+                        batch_err.push(crate::render::std_reliability::plane_error(params.plane_transform, z_pixel));
+                    }
                     let z_pixel = params.plane_transform.transform(z_pixel);
                     if batched {
                         batch_points.push(z_pixel);
@@ -589,6 +595,7 @@ fn render_escape_time_f64_cancellable_with_reuse(
                         &mut batch_iter,
                         &mut batch_z,
                         &mut unreliable,
+                        &batch_err,
                     );
                     let flagged: Vec<usize> = batch_cells
                         .iter()

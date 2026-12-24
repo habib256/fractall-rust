@@ -45,7 +45,7 @@ use crate::fractal::bytecode::reliability::{self as rel, ReliabilityMode};
 use crate::fractal::bytecode::Phase;
 use crate::fractal::gmp::{complex_from_xy, complex_to_complex64, iterate_point_mpc, MpcParams};
 use crate::fractal::perturbation::{
-    compute_perturbation_precision_bits, direct_dd_phase, direct_fixed_applies, direct_stages, perf_enabled,
+    compute_perturbation_precision_bits, direct_dd_phase, direct_fixed_applies, direct_point, direct_stages, perf_enabled,
     recompute_pixels_cpu, DcGmpContext,
 };
 use crate::fractal::perturbation::ReferenceOrbitCache;
@@ -156,7 +156,7 @@ pub fn budgeted_probe_gives_up(params: &FractalParams, phase: &Phase) -> bool {
                 Some((a, b, c, d)) => (a * dx + b * dy, c * dx + d * dy),
                 None => (dx, dy),
             };
-            Complex64::new(params.center_x + dx, params.center_y + dy)
+            params.plane_transform.transform(Complex64::new(params.center_x + dx, params.center_y + dy))
         })
         .collect();
     let bad: usize = points
@@ -175,6 +175,7 @@ pub fn budgeted_probe_gives_up(params: &FractalParams, phase: &Phase) -> bool {
                 &mut it,
                 &mut z,
                 &mut unreliable,
+                &[],
             );
             unreliable.iter().filter(|&&u| u).count()
         })
@@ -191,6 +192,41 @@ pub fn budgeted_probe_gives_up(params: &FractalParams, phase: &Phase) -> bool {
         warn_budgeted_left((frac * n as f64) as usize, n, params);
     }
     give_up
+}
+
+/// Erreur absolue que la transformation de plan f64 ajoute au point `p` :
+/// arrondi du pixel (`e_p`, centre + décalage) transporté par la dérivée,
+/// plus l'arrondi des opérations de [`PlaneTransform::transform`].
+pub fn plane_error(plane: PlaneTransform, p: Complex64) -> f64 {
+    const U4: f64 = 4.0 * rel::U;
+    let l1 = |z: Complex64| z.re.abs() + z.im.abs();
+    let e_p = U4 * l1(p);
+    let one = Complex64::new(1.0, 0.0);
+    // 4p(1 − p) : dérivée 4(1 − 2p), reste 4e² ; trois produits, une somme.
+    let lambda = || {
+        let e = 4.0 * l1(one - p * 2.0) * e_p + 4.0 * e_p * e_p + 4.0 * U4 * l1(p) * (1.0 + l1(p));
+        (p * (one - p) * 4.0, e)
+    };
+    // 1/w connu à `e` près : |1/w − 1/ŵ| = |w − ŵ| / (|w|·|ŵ|).
+    let inverse = |w: Complex64, e: f64| {
+        let n = w.norm();
+        if n > e { e / (n * (n - e)) + 2.0 * U4 / n } else { f64::INFINITY }
+    };
+    let shifted = |a: f64| {
+        let w = p + Complex64::new(a, 0.0);
+        inverse(w, e_p + U4 * l1(w))
+    };
+    match plane {
+        PlaneTransform::Mu => 0.0,
+        PlaneTransform::Inversion => shifted(0.0),
+        PlaneTransform::InversionShifted => shifted(0.25),
+        PlaneTransform::InversionSpecial => shifted(-1.40115),
+        PlaneTransform::Lambda => lambda().1,
+        PlaneTransform::InversionLambda | PlaneTransform::InversionLambdaMinus1 => {
+            let (w, e) = lambda();
+            inverse(w, e) + U4
+        }
+    }
 }
 
 /// Plan de suivi du path standard pour ce rendu : `Some((correction,
@@ -212,9 +248,7 @@ fn plan_for(
     if !mode.tracks() || scope == StdScope::Off || !phase_trackable(phase) {
         return None;
     }
-    // La correction recalcule c depuis le centre HP : le plan doit être Mu
-    // (la transformation de plan n'est appliquée que par le path f64).
-    if params.plane_transform != PlaneTransform::Mu || params.is_hybrid_formula() {
+    if params.is_hybrid_formula() {
         return None;
     }
     let mandelbrot_like = !crate::fractal::bytecode::Formula::is_julia_for(params.fractal_type);
@@ -231,13 +265,23 @@ fn plan_for(
         params.fractal_type,
         FractalType::Mandelbrot | FractalType::Julia | FractalType::Tricorn
     ) && params.engine.use_bytecode_engine
+        && params.plane_transform == PlaneTransform::Mu
         && params.transform_matrix().is_none()
         && params.sampling.aa_subpixel_offset == [0.0, 0.0];
     if perturbable {
         return Some((StdCorrection::Perturbation, escalate));
     }
-    // Mandelbrot / Julia tournés : GMP pur sous plafond (DcGmpContext porte K).
-    if matches!(params.fractal_type, FractalType::Mandelbrot | FractalType::Julia)
+    // Mandelbrot / Julia / Tricorn tournés ou dans un autre plan que Mu, et
+    // Multibrot entier : étages directs, puis GMP pur sous plafond
+    // (DcGmpContext porte K, `direct_point` la transformation de plan).
+    if matches!(
+        params.fractal_type,
+        FractalType::Mandelbrot
+            | FractalType::Julia
+            | FractalType::Tricorn
+            | FractalType::Multibrot
+            | FractalType::MultibrotJulia
+    )
         || fold_julia_tracked_by_default(params.fractal_type)
         || scope == StdScope::All
     {
@@ -345,12 +389,12 @@ pub fn correct_std_pixels_cached(
             // Étages DIRECTS d'abord — double-double (~10-15 ns/itération)
             // puis quad-double, contre ~150 en GMP pur : ils ne rendent que
             // des pixels garantis, le reste seul passe au GMP sous plafond.
-            // Budgeted : un pixel que les 476 b n'ont pas garanti ne l'est
-            // pas davantage par le GMP à 256 b — il garde sa valeur f64.
+            // Un pixel que les 476 b n'ont pas garanti ne l'est pas
+            // davantage par le GMP à 256 b — il garde sa valeur f64.
             let mut gmp_useful = true;
             let (mut fixed, rest) = match direct_dd_phase(params, true) {
                 Some(phase) => {
-                    gmp_useful = !quiet_over_budget || !direct_fixed_applies(params, &phase);
+                    gmp_useful = !direct_fixed_applies(params, &phase) || ctx.prec > 476;
                     direct_stages(params, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, flagged)
                 }
                 None => (Vec::new(), flagged.to_vec()),
@@ -482,11 +526,7 @@ fn gmp_pixels(
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            let dc = ctx.dc_ctx.compute_dc(idx % width, idx / width);
-            let mut re = ctx.cx.clone();
-            re += dc.real();
-            let mut im = ctx.cy.clone();
-            im += dc.imag();
+            let (re, im) = direct_point(params, &ctx.cx, &ctx.cy, &ctx.dc_ctx, idx, width);
             let (it, z) = iterate_point_mpc(&ctx.gmp_params, &complex_from_xy(prec, re, im));
             Some((idx, it, complex_to_complex64(&z)))
         })
@@ -778,6 +818,54 @@ mod tests {
         assert_eq!(parse_scope(Some("1")), StdScope::MandelbrotJulia);
     }
 
+    /// Bords ×1e5 des Multibrot entiers et des plans ≠ Mu : aucun pixel faux
+    /// contre le GMP 1024 b. Sans suivi (jusqu'au 2026-12-25), 3 à 14 % des
+    /// pixels étaient faux, sans avertissement.
+    #[test]
+    fn plane_and_multibrot_edges_match_gmp() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (w, h) = (96u32, 60u32);
+        let p3 = |power: f64, x: f64, y: f64| {
+            let mut p = default_params_for_type(FractalType::Multibrot, w, h);
+            p.formula.multibrot_power = power;
+            (p.center_x, p.center_y) = (x, y);
+            p
+        };
+        let pl = |plane: PlaneTransform, x: f64, y: f64| {
+            let mut p = default_params_for_type(FractalType::Mandelbrot, w, h);
+            p.plane_transform = plane;
+            (p.center_x, p.center_y) = (x, y);
+            p
+        };
+        for mut p in [
+            p3(3.0, 0.540981, -0.346966),
+            p3(4.0, -1.119216, -0.009057),
+            p3(5.0, 0.283814, 0.697299),
+            pl(PlaneTransform::Inversion, -1.251792, 0.482201),
+            pl(PlaneTransform::Lambda, 0.910610, -0.016860),
+            pl(PlaneTransform::InversionLambda, -0.173557, 0.248458),
+            pl(PlaneTransform::InversionLambdaMinus1, -0.601898, -0.131057),
+            pl(PlaneTransform::InversionSpecial, 0.190913, 0.595610),
+        ] {
+            p.iteration_max = 2000;
+            p.span_x = 4e-5;
+            p.span_y = p.span_x * h as f64 / w as f64;
+            (p.center_x_hp, p.center_y_hp, p.span_x_hp, p.span_y_hp) = (None, None, None, None);
+            let out = crate::render::render_request(crate::render::RenderRequest::new(&p, &cancel), &mut None)
+                .unwrap();
+            let mut q = p.clone();
+            q.engine.precision_bits = 1024;
+            let all: Vec<usize> = (0..(w * h) as usize).collect();
+            let gmp = gmp_pixels(&q, &GmpPointContext::new(&q), &cancel, &all).unwrap();
+            let wrong = gmp.iter().filter(|g| out.iterations[g.0] != g.1).count();
+            let label = format!("{:?} d={} {:?}", p.fractal_type, p.formula.multibrot_power, p.plane_transform);
+            let distinct = gmp.iter().map(|g| g.1).collect::<std::collections::HashSet<_>>().len();
+            println!("{label}: {wrong} wrong, {distinct} distinct");
+            assert!(distinct > 100, "{label} : vue sans structure");
+            assert_eq!(wrong, 0, "{label}");
+        }
+    }
+
     /// Qui est suivi, et comment il est corrigé.
     /// Vues d'accueil des familles à pliage par le dispatcher de production :
     /// parmi les évadés tardifs que le GMP décide (256 b == 512 b), la
@@ -872,13 +960,16 @@ mod tests {
             plan_for(&r, &mp, esc, StdScope::MandelbrotJulia),
             Some((StdCorrection::GmpCapped, true))
         );
-        // Graine non nulle, plan transformé : non suivis.
+        // Graine non nulle : non suivie. Autre plan que Mu : étages directs.
         let mut s = m.clone();
         s.seed = Complex64::new(0.1, 0.0);
         assert_eq!(plan_for(&s, &mp, esc, StdScope::All), None);
         let mut pl = m.clone();
         pl.plane_transform = PlaneTransform::Inversion;
-        assert_eq!(plan_for(&pl, &mp, esc, StdScope::All), None);
+        assert_eq!(
+            plan_for(&pl, &mp, esc, StdScope::MandelbrotJulia),
+            Some((StdCorrection::GmpCapped, true))
+        );
         // Burning Ship : budgété par défaut, GMP sous plafond en `all`.
         let bs = default_params_for_type(FractalType::BurningShip, 64, 64);
         let bp = phase(FractalType::BurningShip);

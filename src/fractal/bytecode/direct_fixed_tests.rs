@@ -94,16 +94,18 @@ fn reliable_fixed_pixels_match_high_precision_gmp() {
     use crate::fractal::gmp::{complex_from_xy, iterate_point_mpc, MpcParams};
     use FractalType::*;
     let n = 1500;
-    for ft in [
-        Mandelbrot, Tricorn, BurningShip, Buffalo, Celtic, PerpendicularBurningShip, Julia, BuffaloJulia,
-        BurningShipJulia,
+    for (ft, power) in [
+        (Mandelbrot, 2.0), (Tricorn, 2.0), (BurningShip, 2.0), (Buffalo, 2.0), (Celtic, 2.0),
+        (PerpendicularBurningShip, 2.0), (Julia, 2.0), (BuffaloJulia, 2.0), (BurningShipJulia, 2.0),
+        (Multibrot, 3.0), (Multibrot, 4.0), (Multibrot, 5.0),
     ] {
         let julia = crate::fractal::bytecode::Formula::is_julia_for(ft);
         let mut p = crate::fractal::default_params_for_type(ft, 8, 8);
         p.engine.precision_bits = 2048;
         p.iteration_max = n;
+        p.formula.multibrot_power = power;
         let g = MpcParams::from_params(&p);
-        let phase = compile_formula(ft, 2.0).unwrap().phases.remove(0);
+        let phase = compile_formula(ft, power).unwrap().phases.remove(0);
         // Points non dyadiques (÷3), sans quoi l'orbite serait exacte.
         let third = |v: f64| Float::with_val(2048, Float::with_val(2048, v) / 3u32) * 3u32;
         let pts: Vec<(Float, Float)> = (0..600u32)
@@ -145,7 +147,7 @@ fn reliable_fixed_pixels_match_high_precision_gmp() {
                 }
             }
         }
-        println!("{ft:?} : garantis {ok:?} / 600");
+        println!("{ft:?} {power} : garantis {ok:?} / 600");
         assert!(ok[0] > 250 && ok[1] >= ok[0] && ok[3] > 520, "{ft:?} {ok:?}");
     }
 }

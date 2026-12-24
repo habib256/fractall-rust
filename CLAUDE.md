@@ -1018,8 +1018,17 @@ itérations). Mesuré (axe `truth`, volet `std:*`, 18 scènes 256×160) :
 perturbation. ⚠️ Un pixel corrigé est mal conditionné : son z final (pas son
 compte) dépend de la référence — deux vues dont les centres diffèrent au
 17e chiffre (chaîne HP vs f64) ne sont plus égales au bit près sur `zs`.
-Non suivis : formules à `Mul`/`Rot` (Multibrot, opcodes), hybrides et canaux
-annexes (chemin scalaire), plan ≠ Mu, graine non nulle, types sans bytecode.
+Non suivis : formules à `Rot`, hybrides et canaux annexes (chemin scalaire),
+graine non nulle, types sans bytecode.
+**Plans ≠ Mu et Multibrot entier suivis (2026-12-25)** — 3 à 14 % de pixels
+faux sans avertissement sur leurs bords ×1e5, 0 après (juge GMP 1024 b).
+Plans : `std_reliability::plane_error` (arrondi du pixel porté par la dérivée,
+plus celui de la transformation) entre dans la borne, le point des étages
+directs et du GMP passe par `transform_gmp` (`direct_point`). Multibrot : la
+borne d'une phase de degré d (`interp_batch::phase_degree`) est
+`E·d·(|z| + E)^(d−1)` ; `Store`/`Mul` dans les étages dd / td / qd / virgule
+fixe (d ≤ 5 pour cette dernière). Coût 720p : accueils +5 à +60 ms, bords ×3 à
+×7 (0,8 à 1,4 s). Verrou `plane_and_multibrot_edges_match_gmp`.
 **Tricorn suivi par défaut + étage double-double DIRECT (2026-11-19)** —
 l'axe `types` du harness a montré 2,5 % de pixels faux sur un bord Tricorn
 ×4096 (juge convergé). Tricorn est désormais traité comme Mandelbrot/Julia :

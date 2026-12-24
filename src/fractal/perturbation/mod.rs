@@ -205,7 +205,6 @@ pub(crate) fn direct_dd_phase(
     if !direct_dd::direct_dd_enabled()
         || params.is_hybrid_formula()
         || (!with_dd_tier_types && crate::fractal::wisdom::dd_tier_applicable(params))
-        || params.plane_transform != crate::fractal::PlaneTransform::Mu
         || !(effective_pixel_size(params) >= DIRECT_DD_MIN_PIXEL)
     {
         return None;
@@ -244,7 +243,7 @@ pub(crate) fn direct_dd_pixels(
     let points: Vec<(DoubleDouble, DoubleDouble)> = flagged
         .par_iter()
         .map(|&idx| {
-            let (re, im) = direct_point(cx, cy, dc_ctx, idx, width);
+            let (re, im) = direct_point(params, cx, cy, dc_ctx, idx, width);
             (ddd::dd_from_gmp(&re), ddd::dd_from_gmp(&im))
         })
         .collect();
@@ -268,14 +267,25 @@ fn direct_chunk(n: usize) -> usize {
 }
 
 /// Point exact `centre HP + dc` d'un pixel (dc en GMP : K, jitter AA et
-/// décalage de référence compris).
-fn direct_point(cx: &Float, cy: &Float, dc_ctx: &DcGmpContext, idx: usize, width: usize) -> (Float, Float) {
+/// décalage de référence compris), transformation de plan appliquée.
+pub(crate) fn direct_point(
+    params: &FractalParams,
+    cx: &Float,
+    cy: &Float,
+    dc_ctx: &DcGmpContext,
+    idx: usize,
+    width: usize,
+) -> (Float, Float) {
     let dc_gmp = dc_ctx.compute_dc(idx % width, idx / width);
     let mut re = cx.clone();
     re += dc_gmp.real();
     let mut im = cy.clone();
     im += dc_gmp.imag();
-    (re, im)
+    if params.plane_transform == crate::fractal::PlaneTransform::Mu {
+        return (re, im);
+    }
+    let prec = re.prec();
+    params.plane_transform.transform_gmp(&rug::Complex::with_val(prec, (re, im)), prec).into_real_imag()
 }
 
 fn split_direct_results(
@@ -320,7 +330,7 @@ pub(crate) fn direct_qd_pixels(
     let points: Vec<(Qd, Qd)> = flagged
         .par_iter()
         .map(|&idx| {
-            let (re, im) = direct_point(cx, cy, dc_ctx, idx, width);
+            let (re, im) = direct_point(params, cx, cy, dc_ctx, idx, width);
             (ddd::qd_from_gmp(&re), ddd::qd_from_gmp(&im))
         })
         .collect();
@@ -353,7 +363,7 @@ pub(crate) fn direct_td_pixels(
     let points: Vec<(Td, Td)> = flagged
         .par_iter()
         .map(|&idx| {
-            let (re, im) = direct_point(cx, cy, dc_ctx, idx, width);
+            let (re, im) = direct_point(params, cx, cy, dc_ctx, idx, width);
             (ddd::td_from_gmp(&re), ddd::td_from_gmp(&im))
         })
         .collect();
@@ -459,17 +469,22 @@ fn fixed_stage<const N: usize>(
     let width = params.width.max(1) as usize;
     let digits = |v: &(Float, Float)| Some((fx::digits::<N>(&v.0)?, fx::digits::<N>(&v.1)?));
     let seed = (Float::with_val(64, params.seed.re), Float::with_val(64, params.seed.im));
-    let points: Option<Vec<_>> =
-        flagged.par_iter().map(|&idx| digits(&direct_point(&cx, &cy, &dc_ctx, idx, width))).collect();
-    let (Some(points), Some(seed)) = (points, digits(&seed)) else {
-        return (Vec::new(), flagged);
-    };
+    let Some(seed) = digits(&seed) else { return (Vec::new(), flagged) };
+    // Point hors du domaine (pôle d'une transformation de plan) : compté
+    // comme refusé, sans priver les autres de l'étage.
+    let all: Vec<_> = flagged
+        .par_iter()
+        .map(|&idx| (idx, digits(&direct_point(params, &cx, &cy, &dc_ctx, idx, width))))
+        .collect();
+    let out: Vec<usize> = all.iter().filter(|p| p.1.is_none()).map(|p| p.0).collect();
+    let (flagged, points): (Vec<usize>, Vec<_>) = all.into_iter().filter_map(|(i, p)| Some((i, p?))).unzip();
     let is_julia = crate::fractal::bytecode::Formula::is_julia_for(params.fractal_type);
     let t_pts = t.elapsed();
     let tried = fx::iterate(phase, &points, seed, is_julia, params.iteration_max, params.bailout);
     let n = flagged.len();
     let its: u64 = tried.iter().map(|r| r.iteration as u64).sum();
-    let (fixed, rest) = split_direct_results(&flagged, tried);
+    let (fixed, mut rest) = split_direct_results(&flagged, tried);
+    rest.extend(out);
     if perf_enabled() {
         eprintln!(
             "[DIRECT-FIXED] iters={its} bits={} px={n} kept={} points={:.3}s time={:.3}s",

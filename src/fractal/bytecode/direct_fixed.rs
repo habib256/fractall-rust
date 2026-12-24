@@ -24,6 +24,7 @@ use num_complex::Complex64;
 use rayon::prelude::*;
 
 use super::direct_dd::{phase_supported, DirectDdResult, E_MAX, NORM_REL};
+use super::interp_batch::phase_degree;
 use super::{Op, Phase};
 #[cfg(target_arch = "x86_64")]
 use crate::fractal::eft;
@@ -255,6 +256,38 @@ fn sqr_step<const N: usize, V: Lanes>(x: &mut [V; N], y: &mut [V; N]) {
     }
 }
 
+/// Colonne `k` du produit `a·b`.
+#[inline(always)]
+fn mul_col<const N: usize, V: Lanes>(k: usize, a: &[V; N], b: &[V; N]) -> V {
+    let mut acc = a[0].sub(a[0]);
+    for i in (k + 1).saturating_sub(N)..N.min(k + 1) {
+        acc = acc.add(a[i].mul(b[k - i]));
+    }
+    acc
+}
+
+/// `(x, y) ← (x, y)·(u, v)`, trois produits (Karatsuba). Mêmes colonnes et
+/// même borne d'arrondi que [`sqr_step`].
+#[inline(always)]
+fn mul_step<const N: usize, V: Lanes>(x: &mut [V; N], y: &mut [V; N], u: &[V; N], v: &[V; N]) {
+    let (a, b) = (*x, *y);
+    let s: [V; N] = std::array::from_fn(|i| a[i].add(b[i]));
+    let t: [V; N] = std::array::from_fn(|i| u[i].add(v[i]));
+    let zero = a[0].sub(a[0]);
+    let (mut cr, mut ci) = (zero, zero);
+    for k in N - 2..2 * N - 1 {
+        let (p, q) = (mul_col(k, &a, u), mul_col(k, &b, v));
+        let tr = p.sub(q).add(cr);
+        let ti = mul_col(k, &s, &t).sub(p.add(q)).add(ci);
+        cr = tr.carry();
+        ci = ti.carry();
+        if k + 1 >= N {
+            x[k + 1 - N] = tr.sub(cr.up());
+            y[k + 1 - N] = ti.sub(ci.up());
+        }
+    }
+}
+
 /// `a ← a + c`, chiffres ramenés à |d| ≤ 2²⁷.
 #[inline(always)]
 fn add_step<const N: usize, V: Lanes>(a: &mut [V; N], c: &[V; N]) {
@@ -320,13 +353,15 @@ fn set_lane<const N: usize, V: Lanes>(a: &mut [V; N], l: usize, v: &[i64; N]) {
     }
 }
 
-/// La phase et le rayon d'évasion tiennent-ils dans la virgule fixe ? Un seul
-/// carré par phase (une puissance 4 dépasserait la partie entière).
+/// La phase et le rayon d'évasion tiennent-ils dans la virgule fixe ? Pour
+/// une puissance `d`, `(|x| + |y|)·(|u| + |v|) ≤ 2·R^d` doit rester sous 2²⁶
+/// (R = 25 : d ≤ 5).
 pub fn supported(phase: &Phase, bailout: f64) -> bool {
+    let Some(d) = phase_degree(phase) else { return false };
     phase_supported(phase)
         && bailout > 0.0
         && bailout <= MAX_ABS
-        && phase.ops.iter().filter(|o| matches!(o, Op::Sqr)).count() == 1
+        && 2.0 * bailout.powi(d as i32) < (1u32 << 26) as f64
 }
 
 /// Itère `phase` sur `points` (chiffres de [`digits`]) : même sémantique de
@@ -366,6 +401,9 @@ fn drive<const N: usize, V: Lanes>(
     let mut it = [0u32; L];
     let mut idx = [FREE; L];
     let mut drained = false;
+    let degree = phase_degree(phase).unwrap_or(2);
+    // Facteur du dernier `Store` : valeur, |·|² et borne d'erreur.
+    let (mut sx, mut sy, mut sn, mut se) = (zero, zero, n2, e);
     loop {
         // Plafond atteint, puis recharge des voies libres.
         for l in 0..L {
@@ -403,8 +441,28 @@ fn drive<const N: usize, V: Lanes>(
         if idx.iter().all(|&k| k == FREE) {
             return out;
         }
-        for op in &phase.ops {
+        for (k, op) in phase.ops.iter().enumerate() {
+            if degree > 2 && k > 0 && matches!(op, Op::Sqr | Op::Mul) {
+                (xh, yh) = (head(&x), head(&y));
+                for l in 0..L {
+                    n2[l] = xh[l] * xh[l] + yh[l] * yh[l];
+                }
+            }
             match op {
+                Op::Store => (sx, sy, sn, se) = (x, y, n2, e),
+                Op::Mul => {
+                    for l in 0..L {
+                        let (n, s) = (n2[l].sqrt() + TAIL, sn[l].sqrt() + TAIL);
+                        e[l] = e[l] * (s + se[l]) + n * se[l] + local;
+                    }
+                    mul_step(&mut x, &mut y, &sx, &sy);
+                }
+                Op::Sqr if degree > 2 => {
+                    for l in 0..L {
+                        e[l] = e[l] * (2.0 * (n2[l].sqrt() + TAIL) + e[l]) + local;
+                    }
+                    sqr_step(&mut x, &mut y);
+                }
                 Op::Sqr => {
                     for l in 0..L {
                         e[l] *= 2.0 * (n2[l].sqrt() + TAIL) + e[l];
