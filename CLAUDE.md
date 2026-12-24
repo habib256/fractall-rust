@@ -205,6 +205,7 @@ src/
 │   │   ├── interp_gmp.rs   # interpréteur GMP pour orbite référence
 │   │   ├── delta_form.rs   # DeltaState f64 + DeltaStateExp ComplexExp
 │   │   ├── direct_dd.rs    # itération directe double-double tracée (étage f64 → GMP, Julia/Tricorn)
+│   │   ├── direct_fixed.rs # étages directs en VIRGULE FIXE (224 / 476 / 980 b, 8 voies entières)
 │   │   ├── direct_simd.rs  # étages directs dd/qd VECTORISÉS (8 pixels de front, sans branchement)
 │   │   ├── bla_dual.rs     # BLA mat2 unifié via dual-numbers
 │   │   ├── pixel_loop.rs   # BLA + delta-form + rebasing F3 (f64)
@@ -1308,6 +1309,27 @@ passent au td, 0,011 → 0,004 s). ⚠️ Dans `TdV::add`, la recombinaison de
 tête est en `two_sum` (pas `quick_two_sum`) : après annulation |s1| peut
 dépasser |s0|. Verrou `direct_td_stage_agrees_with_qd_and_gmp_beyond_dd`
 (td == qd == GMP, chaîne td→qd == qd seul). `FRACTALL_DIRECT_TD=0`.
+**Étages directs en VIRGULE FIXE (`bytecode/direct_fixed.rs`, 2026-12-25)** —
+une orbite chaotique qui s'évade au pas n exige ~n bits : sur les accueils à
+pliage les pixels que le qd refusait partaient au GMP 256 b, NON VÉRIFIÉ et
+souvent faux. Nombre = N chiffres signés de 28 bits (un seul entier), 8 voies
+`i64`, trois carrés x², y², (x+y)² et une retenue par composante, borne
+d'erreur ABSOLUE (`step_ulps`, verrou contre GMP). Chaîne : dd → td → **224 b
+(à la place du qd, resté en repli hors domaine : un seul `Sqr`, bailout ≤
+1000)** → **476 b** → **980 b** (s'il reste ≤ 1 % des pixels) → GMP ; en mode
+`Budgeted` un pixel refusé garde sa valeur f64, le GMP 256 b n'y apprend rien.
+ns/it. à un fil : 224 b 14, 476 b 42, 980 b 154 (qd 33, GMP 256 b ~150).
+Accueils 64×40 contre 512 = 1024 = 2048 b : Buffalo 11 → 2 px faux, Celtic
+11 → 3, Burning Ship 2 → 0 ; éléphants 1e7 640×360 contre GMP 1024 b : 21 → 0
+(14 étaient des valeurs du GMP 256 b). ⚠️ (1) Dérouler le carré au-delà de 18 chiffres ou en portable : build de 2 à > 10 min ; l'autovectorisation d'un carré
+déroulé s'effondre au-delà de ~10 chiffres (`vpgatherqq`, `imul`) : les voies
+passent par `trait Lanes`, intrinsèques AVX2 et version portable identiques au
+bit (verrou `avx2_fixed_lanes_match_portable_lanes`) ; (2) `[__m256i; 2]::map`
+n'est PAS fondu : un appel par registre, ×3 ; (3) file commune aux fils : une
+voie libre ne retape pas le compteur partagé une fois la file vide.
+**Même nuit, noyau par lots f64** : le test d'évasion ne jugeait que le pas de
+SORTIE ; un point resté juste sous le cercle au pas d'avant (vérité = compte
+− 1) passait pour fiable — verrou `near_miss_before_the_escape_step_is_flagged`.
 **Étages directs VECTORISÉS (`bytecode/direct_simd.rs`, 2026-11-19)** —
 8 pixels de front, chaque composante dd/qd est un vecteur de 8 flottants,
 voie rechargée dès qu'elle sort. dd : 27,7 → 8,0 ns/it. (natif), 33,5 →
@@ -1453,7 +1475,8 @@ Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
 | `FRACTALL_SHALLOW_DIRECT=0` | vues peu profondes : correction par perturbation dd/qd au lieu des étages directs dd puis qd (93 px faux sur éléphants 1e7 en perturbation forcée) |
 | `FRACTALL_SHALLOW_SKIP_F64=0` | vue peu profonde à référence courte : garde l'étage de perturbation f64 tracée avant le dd direct |
 | `FRACTALL_DIRECT_TD=0` | coupe l'étage triple-double direct (les pixels que le dd direct refuse vont droit au qd direct ; mêmes comptes, étages au-delà du dd plus lents) |
-| `FRACTALL_DIRECT_QD=0` | coupe l'étage qd direct (les pixels que le dd puis le td directs refusent partent au GMP) |
+| `FRACTALL_DIRECT_FIXED=0` | coupe les étages directs en virgule fixe (224 / 476 / 980 b) : retour au qd puis au GMP 256 b non vérifié |
+| `FRACTALL_DIRECT_QD=0` | coupe l'étage direct qui suit le td : 224 b en virgule fixe, qd en repli (les pixels que le dd puis le td directs refusent partent au GMP) |
 | `FRACTALL_DIRECT_DD=0` | correction des familles sans tier dd (Julia, Tricorn) et correction `GmpCapped` du path standard : pas d'étage double-double direct, les pixels signalés partent droit au GMP pur (sortie identique, ×5-8 plus lent sur un bord) |
 | `FRACTALL_DD_ESCAPE_SHALLOW=0\|f` | correction dd des vues PEU PROFONDES (pixel ≥ 1e-13) : `0` coupe le test d'évasion relatif (défaut 0,01·\|z\|), une valeur le remplace. Sans lui, bord parabolique à fort plafond (éléphants 1e7, 60 000 it.) : 1,2 % de pixels faux |
 | `FRACTALL_DD_ESCAPE_REL=0.1` | tier dd : pixel non fiable si sa borne ≥ 0,1·\|z\| à l'évasion (opt-in — corrige le dernier pixel faux de seahorse-valley 256², coûte ×2 sur e227 pour 0 pixel changé) |

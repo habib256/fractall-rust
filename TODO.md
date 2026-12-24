@@ -10,7 +10,25 @@
 
 ---
 
-## 🧭 État au 2026-12-04 — lire ceci en premier
+## 🧭 Nuit du 2026-12-24 au 25 — vitesse et qualité des générateurs
+
+- ✅ Boucles f64 hors bytecode par lots ; étages en voies pour Barnsley,
+  Multibrot demi-entier, Phoenix (bords ×1,6 à ×3).
+- ✅ Tier dd de la perturbation en voies (`--dd-tier` e50 29,3 → 6,1 s, e227
+  25,6 → 8,7 s ; correction e227 6,35 → 3,30 s).
+- ✅ Étages directs en virgule fixe 224 / 476 / 980 b (`direct_fixed.rs`) :
+  accueils Buffalo 11 → 2 px faux, Celtic 11 → 3, Burning Ship 2 → 0 (64×40) ;
+  éléphants 1e7 21 → 0 px faux contre GMP 1024 b.
+- ❌ **Impasse mesurée : boucle f64 de PERTURBATION en voies** (8 pixels de
+  front, bits identiques) : 4 à 85 % plus LENTE (e50 0,63 → 0,81 s, layers
+  2,44 → 3,50, dragon 0,68 → 1,16 ; variante à pas unifié 0,78 → 0,83 / 2,50 →
+  3,22 / 0,69 → 1,28). Le coût est la recherche BLA par pixel (accès dispersés)
+  et la boucle mono-pixel sature déjà le cœur. Ne vaut que pour le tier dd.
+- Ouvert : les rayons BLA sont stockés au carré en f64 (r² sous-déborde pour
+  r < ~1e-162, zooms > ~1e154) — effet non mesuré.
+
+## État au 2026-12-04
+
 
 Session « 3 axes » (CI, prix de la justesse, statut CHAOS). 725 tests lib,
 goldens (natif ET baseline x86-64), verrous du harness verts ; micro

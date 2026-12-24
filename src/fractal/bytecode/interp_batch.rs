@@ -361,6 +361,8 @@ fn iterate_batch_body<const TRACK: bool>(
     // pratique, `Add` terminant la phase).
     let adds = phase.ops.iter().filter(|op| matches!(op, Op::Add)).count() as u32;
 
+    let one_square = phase.ops.iter().filter(|op| matches!(op, Op::Sqr)).count() == 1;
+
     let mut re = [0.0f64; LANES];
     let mut im = [0.0f64; LANES];
     let mut stored_re = [0.0f64; LANES];
@@ -563,7 +565,16 @@ fn iterate_batch_body<const TRACK: bool>(
                             // Évasion indéterminée : l'écart possible au z
                             // exact dépasse la distance au cercle d'évasion.
                             let nz = re[l] * re[l] + im[l] * im[l];
-                            u = !(nz < bailout_sqr) && err[l] >= nz.sqrt() - bailout;
+                            let zn = nz.sqrt();
+                            u = !(nz < bailout_sqr) && err[l] >= zn - bailout;
+                            // Le pas d'avant a pu frôler le cercle par
+                            // l'intérieur : le point exact s'évadait alors un
+                            // pas PLUS TÔT. |z₋|² = |z − c| (un seul carré,
+                            // plis et signes gardent le module) et E ≥
+                            // E₋·(2|z₋| + E₋), d'où (|z₋| + E₋)² ≤ |z − c| + E.
+                            let (dx, dy) = (re[l] - c_re[l], im[l] - c_im[l]);
+                            let before = (dx * dx + dy * dy).sqrt();
+                            u |= one_square && before + err[l] >= bailout_sqr * (1.0 - 1e-12);
                         }
                         out_unreliable[slot[l]] = u;
                     }
@@ -984,6 +995,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Un point resté tout juste SOUS le cercle d'évasion à l'avant-dernier
+    /// pas est signalé : le point exact a pu s'évader un pas plus tôt (sept
+    /// pixels en retard d'une itération, éléphants 1e7, 2026-12-25).
+    #[test]
+    fn near_miss_before_the_escape_step_is_flagged() {
+        let phase = compile_formula(FractalType::Julia, 2.0).unwrap().phases.remove(0);
+        let pts = [Complex64::new(25.0f64.next_down(), 0.0), Complex64::new(24.9, 0.0)];
+        let (mut it, mut z, mut bad) = ([0; 2], [Complex64::new(0.0, 0.0); 2], [false; 2]);
+        iterate_batch_core::<true>(
+            &phase, &pts, Complex64::new(0.0, 0.0), true, 50, 25.0, &mut it, &mut z, true, &mut bad, 1e30, true,
+        );
+        assert_eq!((it, bad), ([1, 1], [true, false]));
     }
 
     /// Le traqueur ne fait que LIRE l'état : comptes et z au bit près ceux

@@ -45,7 +45,7 @@ use crate::fractal::bytecode::reliability::{self as rel, ReliabilityMode};
 use crate::fractal::bytecode::Phase;
 use crate::fractal::gmp::{complex_from_xy, complex_to_complex64, iterate_point_mpc, MpcParams};
 use crate::fractal::perturbation::{
-    compute_perturbation_precision_bits, direct_dd_phase, direct_stages, perf_enabled,
+    compute_perturbation_precision_bits, direct_dd_phase, direct_fixed_applies, direct_stages, perf_enabled,
     recompute_pixels_cpu, DcGmpContext,
 };
 use crate::fractal::perturbation::ReferenceOrbitCache;
@@ -345,8 +345,12 @@ pub fn correct_std_pixels_cached(
             // Étages DIRECTS d'abord — double-double (~10-15 ns/itération)
             // puis quad-double, contre ~150 en GMP pur : ils ne rendent que
             // des pixels garantis, le reste seul passe au GMP sous plafond.
+            // Budgeted : un pixel que les 476 b n'ont pas garanti ne l'est
+            // pas davantage par le GMP à 256 b — il garde sa valeur f64.
+            let mut gmp_useful = true;
             let (mut fixed, rest) = match direct_dd_phase(params, true) {
                 Some(phase) => {
+                    gmp_useful = !quiet_over_budget || !direct_fixed_applies(params, &phase);
                     direct_stages(params, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, flagged)
                 }
                 None => (Vec::new(), flagged.to_vec()),
@@ -361,11 +365,12 @@ pub fn correct_std_pixels_cached(
             // itérations y coûtait ×4 (Perp. BS accueil 720p : 1 056 pixels
             // évadés au-delà du dd, 1,25 s de GMP pour un rendu de 0,28 s).
             if rest.is_empty()
-                || rel::gmp_escalation_allowed(
-                    rest.len(),
-                    n_pixels,
-                    rel::reliability_gmp_max_fraction(),
-                )
+                || (gmp_useful
+                    && rel::gmp_escalation_allowed(
+                        rest.len(),
+                        n_pixels,
+                        rel::reliability_gmp_max_fraction(),
+                    ))
                 || (!quiet_over_budget && rest_iters <= STD_GMP_ITER_BUDGET * frame_iters)
             {
                 fixed.extend(gmp_pixels(params, &ctx, cancel, &rest)?);

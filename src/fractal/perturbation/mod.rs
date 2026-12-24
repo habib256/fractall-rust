@@ -388,13 +388,98 @@ pub(crate) fn direct_beyond_dd_pixels(
     let t_td = t.elapsed();
     let n_td = fixed.len();
     let rest = if !rest.is_empty() && direct_dd::direct_qd_enabled() {
-        let (fq, rq) = direct_qd_pixels(params, phase, cx, cy, dc_ctx, &rest);
+        // 224 bits en virgule fixe : plus de bits que le quad-double, pour
+        // moitié moins cher. Le qd reste le repli des formules et des rayons
+        // d'évasion hors du domaine de la virgule fixe.
+        let (fq, rq) = if direct_fixed_applies(params, phase) {
+            fixed_stage::<9>(params, phase, rest)
+        } else {
+            direct_qd_pixels(params, phase, cx, cy, dc_ctx, &rest)
+        };
         fixed.extend(fq);
         rq
     } else {
         rest
     };
+    let (more, rest) = direct_fixed_pixels(params, phase, rest);
+    fixed.extend(more);
     (fixed, rest, t_td, n_td)
+}
+
+/// Part des pixels au-delà de laquelle l'étage 980 b ne tourne pas.
+const FIXED_LONG_MAX_FRACTION: f64 = 0.01;
+
+/// Étages en VIRGULE FIXE (476 puis 980 bits, `bytecode::direct_fixed`) des
+/// pixels que le quad-double ne garantit pas. Le point du pixel est recalculé
+/// à la précision de l'étage (le `dc` de la correction n'a que ~256 bits).
+/// Le 980 b coûte trois fois le 476 b : il ne tourne que s'il reste au plus
+/// [`FIXED_LONG_MAX_FRACTION`] des pixels (plancher 16).
+fn direct_fixed_pixels(
+    params: &FractalParams,
+    phase: &crate::fractal::bytecode::Phase,
+    flagged: Vec<usize>,
+) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
+    use crate::fractal::bytecode::reliability as rel;
+    if flagged.is_empty() || !direct_fixed_applies(params, phase) {
+        return (Vec::new(), flagged);
+    }
+    let (mut fixed, mut rest) = fixed_stage::<18>(params, phase, flagged);
+    let frame = params.width as usize * params.height as usize;
+    if !rest.is_empty() && rel::gmp_escalation_allowed(rest.len(), frame, FIXED_LONG_MAX_FRACTION) {
+        let (more, left) = fixed_stage::<36>(params, phase, rest);
+        fixed.extend(more);
+        rest = left;
+    }
+    (fixed, rest)
+}
+
+/// Les étages en virgule fixe servent-ils ce rendu ? `FRACTALL_DIRECT_FIXED=0`
+/// les coupe (lu une fois).
+pub(crate) fn direct_fixed_applies(params: &FractalParams, phase: &crate::fractal::bytecode::Phase) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("FRACTALL_DIRECT_FIXED").as_deref(), Ok("0") | Ok("off")))
+        && crate::fractal::bytecode::direct_fixed::supported(phase, params.bailout)
+}
+
+fn fixed_stage<const N: usize>(
+    params: &FractalParams,
+    phase: &crate::fractal::bytecode::Phase,
+    flagged: Vec<usize>,
+) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
+    use crate::fractal::bytecode::direct_fixed as fx;
+    let t = Instant::now();
+    let prec = fx::frac_bits(N) + 64;
+    let parse = |hp: &Option<String>, f: f64| match hp.as_deref().map(Float::parse) {
+        Some(Ok(v)) => Float::with_val(prec, v),
+        _ => Float::with_val(prec, f),
+    };
+    let cx = parse(&params.center_x_hp, params.center_x);
+    let cy = parse(&params.center_y_hp, params.center_y);
+    let dc_ctx = DcGmpContext::new(params, prec);
+    let width = params.width.max(1) as usize;
+    let digits = |v: &(Float, Float)| Some((fx::digits::<N>(&v.0)?, fx::digits::<N>(&v.1)?));
+    let seed = (Float::with_val(64, params.seed.re), Float::with_val(64, params.seed.im));
+    let points: Option<Vec<_>> =
+        flagged.par_iter().map(|&idx| digits(&direct_point(&cx, &cy, &dc_ctx, idx, width))).collect();
+    let (Some(points), Some(seed)) = (points, digits(&seed)) else {
+        return (Vec::new(), flagged);
+    };
+    let is_julia = crate::fractal::bytecode::Formula::is_julia_for(params.fractal_type);
+    let t_pts = t.elapsed();
+    let tried = fx::iterate(phase, &points, seed, is_julia, params.iteration_max, params.bailout);
+    let n = flagged.len();
+    let its: u64 = tried.iter().map(|r| r.iteration as u64).sum();
+    let (fixed, rest) = split_direct_results(&flagged, tried);
+    if perf_enabled() {
+        eprintln!(
+            "[DIRECT-FIXED] iters={its} bits={} px={n} kept={} points={:.3}s time={:.3}s",
+            fx::frac_bits(N),
+            fixed.len(),
+            t_pts.as_secs_f64(),
+            t.elapsed().as_secs_f64()
+        );
+    }
+    (fixed, rest)
 }
 
 /// Étages DIRECTS d'une correction : double-double, triple-double puis
