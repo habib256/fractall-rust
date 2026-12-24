@@ -117,6 +117,11 @@ tests lib, goldens, navigation profonde verts.
    du sinus ~15 µs/it. sur 1,8 % de pixels), Magnet Mandelbrot 0,15 → 1,1 s,
    Alpha / Mandelbulb ×1,9-2,3. Levier : étage quad-double scalaire avant le
    GMP, dd du sinus plus rapide.
+   *2026-12-24* : étage triple-double + file commune + copie AVX2 effective.
+   Mandelbrot Sin bord 256×160 1,5 → 0,92 s (release x86-64 : 0,90 s),
+   Magnet M 0,81 → 0,54 s. Reste la phase f64 tracée (~50 %) ; en release,
+   l'étage dd Magnet scalaire n'a pas de copie AVX2 (0,69 s contre 0,16 s
+   en natif).
 2. **Binaires de RELEASE sans FMA** : `perturbation/dd.rs` et `qd.rs`
    utilisent `mul_add`, appel libm en `target-cpu=x86-64` ; le harness mesure
    en natif et ne le voit pas. À mesurer en baseline ; dispatch à l'exécution

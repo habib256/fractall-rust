@@ -621,17 +621,12 @@ pub fn qd_stage(params: &FractalParams, points: &[Cqd]) -> Option<Vec<(u32, Comp
         FractalType::MandelbrotSin | FractalType::JuliaSin | FractalType::MagnetMandelbrot | FractalType::MagnetJulia
             if crate::render::scalar_lanes::enabled() =>
         {
-            use crate::fractal::bytecode::direct_simd::QdV;
-            use crate::render::scalar_lanes::{lanes_par, LaneKind};
-            let s = (seed.re, seed.im);
-            let (kind, julia, other) = match params.fractal_type {
-                FractalType::MandelbrotSin => (LaneKind::Sin, false, s),
-                FractalType::JuliaSin => (LaneKind::Sin, true, s),
-                FractalType::MagnetMandelbrot => (LaneKind::Magnet, false, (Qd::ZERO, Qd::ZERO)),
-                _ => (LaneKind::Magnet, true, s),
-            };
+            use crate::fractal::bytecode::direct_simd::{QdV, TP_FMA};
+            use crate::render::scalar_lanes::{kind_for, lanes_par};
+            let (kind, julia, other) = kind_for(params)?;
+            let other = (Qd::from_f64(other.re), Qd::from_f64(other.im));
             let pts: Vec<(Qd, Qd)> = points.iter().map(|p| (p.re, p.im)).collect();
-            Some(lanes_par::<QdV<4>, 4>(kind, &pts, other, julia, n, r))
+            Some(lanes_par::<QdV<4>, QdV<4, TP_FMA>, 4>(kind, &pts, other, julia, n, r))
         }
         FractalType::BarnsleyJulia => go!(true, seed, move |z: Cqd, e: f64, _: Cqd| barnsley_qd_step(z, e, seed, 0.0)),
         FractalType::BarnsleyMandelbrot => {

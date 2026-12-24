@@ -1113,9 +1113,9 @@ fn dd_stage(params: &FractalParams, points: &[(Dd, Dd)]) -> Option<Vec<(u32, Com
         // voie (racines, division) domine — mesuré 26 → 46-52 ns/itération
         // en voies ; il reste sur les voies entrelacées scalaires.
         FractalType::MandelbrotSin | FractalType::JuliaSin if scalar_lanes::enabled() => {
-            use crate::fractal::bytecode::direct_simd::DdV;
+            use crate::fractal::bytecode::direct_simd::{DdV, TP_FMA};
             let julia = params.fractal_type == FractalType::JuliaSin;
-            Some(scalar_lanes::lanes_par::<DdV<8>, 8>(LaneKind::Sin, points, seed, julia, n, r))
+            Some(scalar_lanes::lanes_par::<DdV<8>, DdV<8, TP_FMA>, 8>(LaneKind::Sin, points, seed, julia, n, r))
         }
         // Barnsley : `z₀` = le point (julia = true) ; la variante Mandelbrot
         // reçoit aussi le point comme `c`, la Julia prend la graine exacte.
@@ -1287,6 +1287,7 @@ pub fn correct(
     }
     let t_dd = t.elapsed().as_secs_f64();
     let beyond_dd = rest.len();
+    let (mut td_fixed, mut t_td) = (0usize, 0.0f64);
     // Étage quad-double : ce que le dd ne détermine pas (cf. `scalar_qd`).
     // Point exact recalculé à la précision de l'étage GMP qui suit. Il ne
     // remplace QUE du GMP : il ne tourne que si le GMP aurait tourné (même
@@ -1299,7 +1300,7 @@ pub fn correct(
         let qcx = parse_at(qprec, &params.center_x_hp, params.center_x);
         let qcy = parse_at(qprec, &params.center_y_hp, params.center_y);
         let qctx = DcGmpContext::new(params, qprec);
-        let qpoints: Vec<Cqd> = rest
+        let mut qpoints: Vec<Cqd> = rest
             .par_iter()
             .map(|&idx| {
                 let dc = qctx.compute_dc(idx % width, idx / width);
@@ -1310,6 +1311,29 @@ pub fn correct(
                 Cqd { re: qd_from_gmp(&re), im: qd_from_gmp(&im) }
             })
             .collect();
+        // Étage triple-double d'abord (Sin, Magnet) : il règle la plupart des
+        // pixels au-delà du dd à une fraction du prix du qd.
+        let t1 = std::time::Instant::now();
+        if let Some(res) = scalar_lanes::td_stage(params, &qpoints) {
+            let mut still = Vec::new();
+            let mut still_points = Vec::new();
+            for ((&idx, &p), (it, z, ok)) in rest.iter().zip(&qpoints).zip(res) {
+                if ok {
+                    iterations[idx] = it;
+                    zs[idx] = z;
+                } else {
+                    still.push(idx);
+                    still_points.push(p);
+                }
+            }
+            td_fixed = rest.len() - still.len();
+            rest = still;
+            qpoints = still_points;
+            t_td = t1.elapsed().as_secs_f64();
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         if let Some(res) = qd_stage(params, &qpoints) {
             let mut still = Vec::new();
             for (&idx, (it, z, ok)) in rest.iter().zip(res) {
@@ -1328,15 +1352,17 @@ pub fn correct(
     }
     if perf_enabled() {
         eprintln!(
-            "[RELIABILITY-SCALAR] flagged={} ({:.3} %) dd_fixed={} beyond_dd={} qd_fixed={} beyond_qd={} dd={:.3}s qd={:.3}s",
+            "[RELIABILITY-SCALAR] flagged={} ({:.3} %) dd_fixed={} beyond_dd={} td_fixed={} qd_fixed={} beyond_qd={} dd={:.3}s td={:.3}s qd={:.3}s",
             flagged.len(),
             100.0 * flagged.len() as f64 / iterations.len().max(1) as f64,
             flagged.len() - beyond_dd,
             beyond_dd,
-            beyond_dd - rest.len(),
+            td_fixed,
+            beyond_dd - td_fixed - rest.len(),
             rest.len(),
             t_dd,
-            t.elapsed().as_secs_f64() - t_dd
+            t_td,
+            t.elapsed().as_secs_f64() - t_dd - t_td
         );
     }
     if !rest.is_empty() {
@@ -1754,6 +1780,66 @@ mod tests {
             if ft != FractalType::Multibrot {
                 assert!(2 * ok >= beyond.len(), "{ft:?} : le qd n'en règle que {ok}/{}", beyond.len());
             }
+        }
+    }
+
+    /// Étage triple-double (Sin, Magnet) : tout pixel qu'il déclare fiable a
+    /// le compte du dd et du qd fiables — et celui du GMP pur 256 b sur les
+    /// pixels au-delà du dd —, et il règle la majorité de ceux-ci. Les scènes
+    /// Julia signalent trop peu de pixels : on y passe un pixel sur trois de
+    /// toute la vue, jugé par le dd.
+    #[test]
+    fn td_stage_agrees_with_dd_qd_and_gmp() {
+        use crate::fractal::perturbation::qd::Qd;
+        let types = [
+            FractalType::MandelbrotSin,
+            FractalType::JuliaSin,
+            FractalType::MagnetMandelbrot,
+            FractalType::MagnetJulia,
+        ];
+        for &(ft, view) in SCENES.iter().filter(|s| s.1.is_some() && types.contains(&s.0)) {
+            let julia = matches!(ft, FractalType::JuliaSin | FractalType::MagnetJulia);
+            let (w, h) = (96usize, 60usize);
+            let mut p = scene_params(ft, view, w, h);
+            p.iteration_max = 5000;
+            let pts: Vec<Complex64> = scene_points(&p, w, h)
+                .into_iter()
+                .enumerate()
+                .filter(|&(i, zp)| (julia && i % 3 == 0) || iterate_tracked(&p, zp).2)
+                .map(|(_, zp)| zp)
+                .collect();
+            let q = |z: &Complex64| Cqd { re: Qd::from_f64(z.re), im: Qd::from_f64(z.im) };
+            let dd = dd_stage(&p, &dd_points(&pts)).unwrap();
+            let td = scalar_lanes::td_stage(&p, &pts.iter().map(q).collect::<Vec<_>>()).unwrap();
+            let mut judged = 0;
+            for (d, t) in dd.iter().zip(&td) {
+                if d.2 {
+                    assert!(t.2, "{ft:?} : pixel réglé par le dd, refusé par le td");
+                    assert_eq!(d.0, t.0, "{ft:?} : td ≠ dd");
+                    judged += 1;
+                }
+            }
+            assert!(judged > 300, "{ft:?} : {judged} pixels jugés seulement");
+            let beyond: Vec<usize> = (0..pts.len()).filter(|&i| !dd[i].2).collect();
+            let qd = qd_stage(&p, &beyond.iter().map(|&i| q(&pts[i])).collect::<Vec<_>>()).unwrap();
+            let mut gp = p.clone();
+            gp.engine.precision_bits = 256;
+            let g = crate::fractal::gmp::MpcParams::from_params(&gp);
+            let mut ok = 0;
+            for (&i, r) in beyond.iter().zip(&qd) {
+                if !td[i].2 {
+                    continue;
+                }
+                ok += 1;
+                assert!(r.2 && r.0 == td[i].0, "{ft:?} : td ≠ qd");
+                let (re, im) = (Float::with_val(256, pts[i].re), Float::with_val(256, pts[i].im));
+                let (git, _) =
+                    crate::fractal::gmp::iterate_point_mpc(&g, &crate::fractal::gmp::complex_from_xy(256, re, im));
+                assert_eq!(git, td[i].0, "{ft:?} : td « fiable » ≠ GMP");
+            }
+            eprintln!("{ft:?} : {judged} px td == dd ; au-delà du dd : {ok}/{} réglés, == qd == GMP", beyond.len());
+            assert!(2 * ok >= beyond.len(), "{ft:?} : le td n'en règle que {ok}/{}", beyond.len());
+            assert!(julia || ok >= 50, "{ft:?} : scène vide");
         }
     }
 

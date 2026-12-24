@@ -1160,6 +1160,23 @@ démontrée n'y gagne rien (0-5 %, retirée). Outils `--ignored` :
 `qd_stage_agrees_with_gmp_beyond_dd`, `qd_trig_matches_mpfr_within_bounds`,
 `sin_lanes_trig_matches_mpfr_within_bounds` ; banc `--ignored
 bench_correction_stages`.
+**Étage triple-double Sin / Magnet et voies AVX2 (2026-12-24)** —
+`scalar_lanes::td_stage` (`TdV<8>`) entre le dd et le qd : il règle 98,9 %
+des pixels que le dd refuse au bord Mandelbrot Sin (4 501 / 4 552 en
+640×400), 96 % au bord Magnet M. Points tirés d'une file COMMUNE à tous les
+fils (`lanes_par`) au lieu de paquets fixes ; queues de Taylor en f64
+(`load_coef`, `SIN_FULL` / `EXP_FULL`), puissances de 2 exactes sans `powi`.
+Bord Mandelbrot Sin 640×400 : 9,4 → 6,0 s ; Magnet M 256×160 0,81 → 0,54 s ;
+comptes identiques. ⚠️ Dans une copie `#[target_feature]`, ne JAMAIS passer
+le noyau en valeur (`impl Fn`) ni le cacher dans une closure un peu grosse :
+l'enveloppe `Fn::call` est compilée à part SANS AVX2/FMA — sortie juste,
+étages 3× plus lents, invisible en natif (binaire x86-64 baseline : 1,70 →
+0,90 s une fois l'appel direct, = natif). Contrôle : compter les `ymm` par
+symbole (`objdump -dC`, `CARGO_PROFILE_RELEASE_STRIP=false`). Reste : la
+phase f64 tracée (~la moitié du bord Sin), bornée par la latence. Verrous
+`td_stage_agrees_with_dd_qd_and_gmp`,
+`lanes_par_is_independent_of_threads_and_neighbours`,
+`avx2_scalar_lanes_match_baseline_lanes` (job baseline seulement).
 **Multibrot DEMI-entier suivi (2026-12-04)** — types 23 et 29, `d = k + ½`
 avec k ≥ 2 SEULEMENT (défaut 2,5 ; d = 1,5 et puissances non demi-entières :
 non suivies, `tracked_half_power`). Boucle f64 tracée bit-identique à
@@ -1360,6 +1377,7 @@ Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
 |---|---|
 | `FRACTALL_SIMD_DISPATCH=0` | binaire baseline x86-64 : pas de copies AVX2+FMA aiguillées à l'exécution |
 | `FRACTALL_SCALAR_QD=0` | boucles scalaires suivies : pas d'étage quad-double avant le GMP |
+| `FRACTALL_SCALAR_TD=0` | boucles Sin / Magnet : pas d'étage triple-double, les pixels que le dd refuse vont droit au qd (coupé aussi par `FRACTALL_SCALAR_QD=0` et `FRACTALL_SIN_LANES=0`) |
 | `FRACTALL_SIN_LANES=0` | étages dd/qd du sinus en boucle scalaire au lieu des voies vectorielles |
 | `FRACTALL_STD_BATCH=0` | path f64 standard : interpréteur scalaire au lieu du noyau par lots |
 | `FRACTALL_RELIABILITY_STD=0\|all` | path f64 standard : `0` coupe le traqueur et la correction ; défaut Mandelbrot + Julia + Tricorn (correction par perturbation), variantes Julia à pliage, et BS / Celtic / Buffalo / PerpBS budgétés (≤ 12 % de signalés, pixels évadés seulement) ; `all` lève ces budgets et ajoute Celtic Julia |

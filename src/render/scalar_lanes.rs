@@ -23,20 +23,27 @@
 //! des versions scalaires (renormalisation qd sans branchement, ordre des
 //! produits), pas le modèle d'erreur.
 //!
+//! Trois étages : dd (Sin seul), **td** ([`td_stage`], 2026-12-24 : ~98 % des
+//! pixels Sin que le dd refuse, au tiers du prix du qd), qd. Les fils tirent
+//! leurs points d'une file commune ([`lanes_par`]).
+//!
 //! Un pixel déclaré fiable a un compte EXACT (borne rigoureuse), donc le
 //! compte du GMP pur ; son z final n'est garanti qu'à la borne près.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use num_complex::Complex64;
 use rayon::prelude::*;
 use rug::float::Constant;
 use rug::Float;
 
-use crate::fractal::bytecode::direct_dd::{dd_from_gmp, qd_from_gmp, DD_UNIT};
-use crate::fractal::bytecode::direct_simd::{DdV, LaneNum, QdV, V};
+use crate::fractal::bytecode::direct_dd::{dd_from_gmp, qd_from_gmp, td_from_gmp, DD_UNIT};
+use crate::fractal::bytecode::direct_simd::{DdV, LaneNum, QdV, Td, TdV, TP_FMA, U_TD, V};
 use crate::fractal::cycle::CycleCut;
 use crate::fractal::perturbation::dd::DoubleDouble as Dd;
 use crate::fractal::perturbation::qd::Qd;
-use crate::render::scalar_qd::{step_ok, UQ};
+use crate::fractal::{FractalParams, FractalType};
+use crate::render::scalar_qd::{step_ok, Cqd, UQ};
 
 const SIN_MAX_ARG: f64 = 1e9;
 const HYP_MAX_ARG: f64 = 700.0;
@@ -119,13 +126,27 @@ where
     fn words(&self, l: usize) -> [f64; 4];
     fn tables() -> &'static SinTables<Self::Scalar>;
     fn scalar_zero() -> Self::Scalar;
-    /// Composantes d'un nombre (dd : 2, qd : 4).
+    /// Composantes d'un nombre (dd : 2, td : 3, qd : 4).
     const WORDS: usize;
+    /// Termes des séries sin/cos (resp. des moitiés paire/impaire de l'exp)
+    /// évalués en pleine précision ; les suivants, plus petits que `U·2⁵²`
+    /// devant le premier, le sont en f64 (cf. [`series_pair`]).
+    const SIN_FULL: usize;
+    const EXP_FULL: usize;
+    /// Produit par des puissances de 2 (signées) par voie : EXACT,
+    /// composante par composante.
+    fn scale(self, f: V<L>) -> Self;
 }
 
-impl<const L: usize> SinNum<L> for DdV<L> {
+impl<const L: usize, const M: u8> SinNum<L> for DdV<L, M> {
     const U: f64 = DD_UNIT;
     const WORDS: usize = 2;
+    const SIN_FULL: usize = 4;
+    const EXP_FULL: usize = 2;
+    #[inline(always)]
+    fn scale(self, f: V<L>) -> Self {
+        DdV::from_parts(self.hi() * f, self.lo() * f)
+    }
     const SIN_ERR: f64 = 16.0;
     const HYP_ERR: f64 = 16.0;
     #[inline(always)]
@@ -145,9 +166,48 @@ impl<const L: usize> SinNum<L> for DdV<L> {
     }
 }
 
-impl<const L: usize> SinNum<L> for QdV<L> {
+/// Triple-double (~159 b) : étage entre le dd et le qd. Restes de Taylor :
+/// `|t| ≤ π/128`, 10 termes ⇒ < 2⁻¹⁶⁰ ; `|s| ≤ 2⁻¹⁸`, 8 termes ⇒ < 2⁻¹⁵⁹.
+impl<const L: usize, const M: u8> SinNum<L> for TdV<L, M> {
+    const U: f64 = U_TD;
+    const WORDS: usize = 3;
+    const SIN_FULL: usize = 7;
+    const EXP_FULL: usize = 3;
+    #[inline(always)]
+    fn scale(self, f: V<L>) -> Self {
+        let [a, b, c] = self.0;
+        TdV([a * f, b * f, c * f])
+    }
+    const SIN_ERR: f64 = 4.0;
+    const HYP_ERR: f64 = 4.0;
+    #[inline(always)]
+    fn from_hi(v: V<L>) -> Self {
+        let z = V::splat(0.0);
+        TdV([v, z, z])
+    }
+    #[inline(always)]
+    fn words(&self, l: usize) -> [f64; 4] {
+        [self.0[0].0[l], self.0[1].0[l], self.0[2].0[l], 0.0]
+    }
+    fn scalar_zero() -> Td {
+        Td::ZERO
+    }
+    fn tables() -> &'static SinTables<Td> {
+        static T: std::sync::OnceLock<SinTables<Td>> = std::sync::OnceLock::new();
+        T.get_or_init(|| build_tables(td_from_gmp, 10, &[8, 17], 8))
+    }
+}
+
+impl<const L: usize, const M: u8> SinNum<L> for QdV<L, M> {
     const U: f64 = UQ;
     const WORDS: usize = 4;
+    const SIN_FULL: usize = 10;
+    const EXP_FULL: usize = 3;
+    #[inline(always)]
+    fn scale(self, f: V<L>) -> Self {
+        let [a, b, c, d] = self.0;
+        QdV([a * f, b * f, c * f, d * f])
+    }
     const SIN_ERR: f64 = 4.0;
     const HYP_ERR: f64 = 4.0;
     #[inline(always)]
@@ -177,21 +237,46 @@ fn vmap<const L: usize>(v: V<L>, f: impl Fn(f64) -> f64) -> V<L> {
     V(r)
 }
 
-/// `Σ aᵢ·uⁱ` à la Estrin.
+/// Coefficients pleins, les termes d'indice ≥ `full` (Horner f64) ajoutés au
+/// dernier.
 #[inline(always)]
-fn estrin<N: LaneNum<L>, const L: usize>(a: &[N::Scalar], u: N) -> N {
-    let mut b: [N; MAX_COEF] = [N::splat(a[0]); MAX_COEF];
-    for (i, &c) in a.iter().enumerate() {
-        b[i] = N::splat(c);
+fn load_coef<N: SinNum<L>, const L: usize>(c: &[N::Scalar], full: usize, uh: V<L>) -> [N; MAX_COEF]
+where
+    N::Scalar: Send + Sync + 'static,
+{
+    let mut t: [N; MAX_COEF] = [N::splat(c[0]); MAX_COEF];
+    for i in 1..full {
+        t[i] = N::splat(c[i]);
     }
-    let mut n = a.len();
+    let mut tail = V::splat(0.0);
+    for i in (full..c.len()).rev() {
+        tail = (tail + N::splat(c[i]).hi()) * uh;
+    }
+    t[full - 1] = t[full - 1].add(N::from_hi(tail));
+    t
+}
+
+/// `(Σ aᵢ·uⁱ, Σ bᵢ·uⁱ)` à la Estrin, puissances de `u` partagées. Les termes
+/// d'indice ≥ `full` sont sommés en f64 (Horner) puis ajoutés au dernier
+/// coefficient plein : leur erreur est ~2⁻⁵² fois leur valeur, sous l'unité
+/// `N::U` par le choix de `full` (`sin_lanes_trig_matches_mpfr_within_bounds`).
+#[inline(always)]
+fn series_pair<N: SinNum<L>, const L: usize>(a: &[N::Scalar], b: &[N::Scalar], full: usize, u: N) -> (N, N)
+where
+    N::Scalar: Send + Sync + 'static,
+{
+    let uh = u.hi();
+    let (mut a, mut b) = (load_coef::<N, L>(a, full, uh), load_coef::<N, L>(b, full, uh));
+    let mut n = full;
     let mut p = u;
     while n > 1 {
         let half = n / 2;
         for i in 0..half {
+            a[i] = a[2 * i].add(a[2 * i + 1].mul(p));
             b[i] = b[2 * i].add(b[2 * i + 1].mul(p));
         }
         if n % 2 == 1 {
+            a[half] = a[n - 1];
             b[half] = b[n - 1];
             n = half + 1;
         } else {
@@ -201,7 +286,15 @@ fn estrin<N: LaneNum<L>, const L: usize>(a: &[N::Scalar], u: N) -> N {
             p = p.sqr();
         }
     }
-    b[0]
+    (a[0], b[0])
+}
+
+/// `2^m` par voie, `m` entier, `|m| ≤ 1010` (HYP_MAX_ARG) : l'exposant est
+/// écrit directement (`powi` était un appel de bibliothèque par voie).
+#[inline(always)]
+fn exp2i<const L: usize>(m: V<L>) -> V<L> {
+    // m + 1,5·2⁵² : les bits de poids faible portent m en complément à deux.
+    vmap(m, |m| f64::from_bits((m + 6_755_399_441_055_744.0).to_bits().wrapping_add(1023) << 52))
 }
 
 /// Table lue voie par voie.
@@ -232,8 +325,8 @@ where
     }
     let tt = x.sub(N::splat(t.pi64).mul(N::from_hi(V(k))));
     let u = tt.sqr();
-    let s = estrin::<N, L>(&t.sin_coef, u).mul(tt);
-    let c = estrin::<N, L>(&t.cos_coef, u);
+    let (s, c) = series_pair::<N, L>(&t.sin_coef, &t.cos_coef, N::SIN_FULL, u);
+    let s = s.mul(tt);
     let sj: N = gather(&t.sin_tab, j);
     let cj: N = gather(&t.cos_tab, j);
     (sj.mul(c).add(cj.mul(s)), cj.mul(c).sub(sj.mul(s)), ok)
@@ -268,12 +361,9 @@ where
     }
     let (tp, tm) = pos.expect("au moins un niveau");
     let r2 = s.sqr();
-    let ev = estrin::<N, L>(&t.exp_even, r2);
-    let od = estrin::<N, L>(&t.exp_odd, r2).mul(s);
-    (
-        ev.add(od).mul(tp).mul(N::from_hi(vmap(m, |m| 2f64.powi(m as i32)))),
-        ev.sub(od).mul(tm).mul(N::from_hi(vmap(m, |m| 2f64.powi(-(m as i32))))),
-    )
+    let (ev, od) = series_pair::<N, L>(&t.exp_even, &t.exp_odd, N::EXP_FULL, r2);
+    let od = od.mul(s);
+    (ev.add(od).mul(tp).scale(exp2i(m)), ev.sub(od).mul(tm).scale(exp2i(-m)))
 }
 
 /// `(sinh y, cosh y)` par voie ; voies hors domaine (`|y| ≥ 700`) : `ok = false`.
@@ -297,9 +387,9 @@ where
         }
     }
     let (e, ie) = exp_pm::<N, L>(a);
-    let half = N::from_hi(V::splat(0.5));
-    let sh = e.sub(ie).mul(half).mul(N::from_hi(V(sign)));
-    let ch = e.add(ie).mul(half);
+    let half = V::splat(0.5);
+    let sh = e.sub(ie).scale(half * V(sign));
+    let ch = e.add(ie).scale(half);
     (sh, ch, ok)
 }
 
@@ -462,19 +552,25 @@ where
     norm
 }
 
-/// Itération tracée de `points`, `L` pixels de front, par le pas `step`.
+/// Itération tracée de `points`, `L` pixels de front, par le pas Magnet ou Sin.
 /// `julia` : le point est `z₀` (borne initiale `U·|z₀|`) et `k` = `other` ;
 /// sinon `z₀` = `other` et `k` = le point (erreur `e_k = U·|k|`).
+/// Les points sont tirés de `queue`, partagée par les fils ([`lanes_par`]) ;
+/// renvoie `(indice, résultat)`.
 /// Sémantique d'un pixel : celle des pas scalaires dans `scalar_qd::lanes`
 /// (sortie, fiabilité, raccourci de cycle sur l'état complet borne comprise).
-fn drive<N, const L: usize>(
+#[cfg_attr(
+    all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))),
+    inline(always)
+)]
+fn drive<N, const L: usize, const MAGNET: bool>(
     points: &[(N::Scalar, N::Scalar)],
+    queue: &AtomicUsize,
     other: (N::Scalar, N::Scalar),
     julia: bool,
     iteration_max: u32,
     bailout: f64,
-    step: impl Fn(&mut N, &mut N, &N, &N, &mut [f64; L], &[f64; L]) -> [f64; L],
-) -> Vec<(u32, Complex64, bool)>
+) -> Vec<(usize, (u32, Complex64, bool))>
 where
     N: SinNum<L>,
     N::Scalar: Send + Sync + 'static,
@@ -482,8 +578,8 @@ where
     const FREE: usize = usize::MAX;
     let u = N::U;
     let b2 = bailout * bailout;
-    let mut out = vec![(0u32, Complex64::new(0.0, 0.0), false); points.len()];
-    let mut next = 0usize;
+    let mut out = Vec::new();
+    let mut drained = false;
     let mut idx = [FREE; L];
     let mut x = N::splat(other.0);
     let mut y = N::splat(other.1);
@@ -504,13 +600,19 @@ where
                     if ok0 && it[l] < iteration_max && n2 < b2 {
                         break;
                     }
-                    out[idx[l]] = (it[l], Complex64::new(h, v), ok0);
+                    out.push((idx[l], (it[l], Complex64::new(h, v), ok0)));
                     idx[l] = FREE;
                 }
-                if next == points.len() {
+                // File vide : ne plus toucher au compteur partagé (sinon chaque
+                // voie libre y écrit à chaque pas pendant toute la fin d'étage).
+                if drained {
                     break;
                 }
-                let p = points[next];
+                let next = queue.fetch_add(1, Ordering::Relaxed);
+                let Some(&p) = points.get(next) else {
+                    drained = true;
+                    break;
+                };
                 idx[l] = next;
                 cyc[l] = CycleCut::new();
                 it[l] = 0;
@@ -529,21 +631,27 @@ where
                     e[l] = 0.0;
                     e_k[l] = u * pa;
                 }
-                next += 1;
             }
         }
         if idx.iter().all(|&k| k == FREE) {
             break;
         }
         // Un pas sur toutes les voies (une voie libre calcule pour rien).
-        let norm = step(&mut x, &mut y, &kx, &ky, &mut e, &e_k);
+        // ⚠️ Appel DIRECT, jamais un `impl Fn` : l'enveloppe `Fn::call` d'une
+        // fonction passée en valeur est compilée à part, SANS les cibles de
+        // `kind_lanes_avx2` — le pas y tournait en SSE2 (étages ×2-3).
+        let norm = if MAGNET {
+            magnet_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k)
+        } else {
+            sin_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k)
+        };
         for l in 0..L {
             if idx[l] == FREE {
                 continue;
             }
             it[l] += 1;
             if !step_ok(norm[l], bailout, e[l]) {
-                out[idx[l]] = (it[l], Complex64::new(x.hi().0[l], y.hi().0[l]), false);
+                out.push((idx[l], (it[l], Complex64::new(x.hi().0[l], y.hi().0[l]), false)));
                 idx[l] = FREE;
             } else {
                 let (a, b) = (x.words(l), y.words(l));
@@ -561,23 +669,48 @@ pub(crate) enum LaneKind {
     Magnet,
 }
 
-/// Itération tracée de `points` par le pas `kind` (cf. [`drive`]).
-pub(crate) fn kind_lanes<N, const L: usize>(
+/// Itération tracée des points de `queue` par le pas `kind` (cf. [`drive`]).
+#[cfg_attr(
+    all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))),
+    inline(always)
+)]
+fn kind_lanes<N, const L: usize>(
     kind: LaneKind,
     points: &[(N::Scalar, N::Scalar)],
+    queue: &AtomicUsize,
     other: (N::Scalar, N::Scalar),
     julia: bool,
     iteration_max: u32,
     bailout: f64,
-) -> Vec<(u32, Complex64, bool)>
+) -> Vec<(usize, (u32, Complex64, bool))>
 where
     N: SinNum<L>,
     N::Scalar: Send + Sync + 'static,
 {
     match kind {
-        LaneKind::Sin => drive::<N, L>(points, other, julia, iteration_max, bailout, sin_step::<N, L>),
-        LaneKind::Magnet => drive::<N, L>(points, other, julia, iteration_max, bailout, magnet_step::<N, L>),
+        LaneKind::Sin => drive::<N, L, false>(points, queue, other, julia, iteration_max, bailout),
+        LaneKind::Magnet => drive::<N, L, true>(points, queue, other, julia, iteration_max, bailout),
     }
+}
+
+/// [`kind_lanes`] compilée avec `avx2,fma` (binaire baseline sur CPU récent),
+/// mêmes opérations IEEE donc mêmes bits (cf. `direct_simd::direct_dd_lanes`).
+#[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
+#[target_feature(enable = "avx2,fma")]
+fn kind_lanes_avx2<N, const L: usize>(
+    kind: LaneKind,
+    points: &[(N::Scalar, N::Scalar)],
+    queue: &AtomicUsize,
+    other: (N::Scalar, N::Scalar),
+    julia: bool,
+    iteration_max: u32,
+    bailout: f64,
+) -> Vec<(usize, (u32, Complex64, bool))>
+where
+    N: SinNum<L>,
+    N::Scalar: Send + Sync + 'static,
+{
+    kind_lanes::<N, L>(kind, points, queue, other, julia, iteration_max, bailout)
 }
 
 /// `FRACTALL_SIN_LANES=0` : étages Sin et Magnet scalaires (`*_dd_step` /
@@ -587,8 +720,41 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("FRACTALL_SIN_LANES").map_or(true, |v| v != "0"))
 }
 
-/// [`kind_lanes`] en parallèle par paquets de `4·L` pixels.
-pub(crate) fn lanes_par<N, const L: usize>(
+/// `FRACTALL_SCALAR_TD=0` : pas d'étage triple-double, les pixels que le dd
+/// ne détermine pas vont droit au qd (A/B). Lu une fois.
+fn td_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FRACTALL_SCALAR_TD").map_or(true, |v| v != "0"))
+}
+
+/// Pas, convention Julia et second opérande d'un type traité en voies.
+pub(crate) fn kind_for(params: &FractalParams) -> Option<(LaneKind, bool, Complex64)> {
+    Some(match params.fractal_type {
+        FractalType::MandelbrotSin => (LaneKind::Sin, false, params.seed),
+        FractalType::JuliaSin => (LaneKind::Sin, true, params.seed),
+        FractalType::MagnetMandelbrot => (LaneKind::Magnet, false, Complex64::new(0.0, 0.0)),
+        FractalType::MagnetJulia => (LaneKind::Magnet, true, params.seed),
+        _ => return None,
+    })
+}
+
+/// Étage triple-double sur `points` (point exact du pixel, arrondi en qd) :
+/// la plupart des pixels au-delà du dd n'ont besoin que de quelques dizaines
+/// de bits de plus. `None` : type sans étage td, ou étage coupé.
+pub(crate) fn td_stage(params: &FractalParams, points: &[Cqd]) -> Option<Vec<(u32, Complex64, bool)>> {
+    let (kind, julia, other) = kind_for(params).filter(|_| enabled() && td_enabled())?;
+    let pts: Vec<(Td, Td)> = points.iter().map(|p| (Td::from_qd(p.re), Td::from_qd(p.im))).collect();
+    let other = (Td::from_f64(other.re), Td::from_f64(other.im));
+    Some(lanes_par::<TdV<8>, TdV<8, TP_FMA>, 8>(kind, &pts, other, julia, params.iteration_max, params.bailout))
+}
+
+/// [`kind_lanes`] sur tous les fils, points tirés d'une file COMMUNE : une
+/// voie libérée reprend n'importe quel point restant, il n'y a de voies vides
+/// qu'à la toute fin de l'étage. (Par paquets fixes, une orbite plafonnée
+/// tenait seule son paquet ; 14 pixels qd tombaient sur un seul fil.)
+///
+/// `NF` : le même nombre avec `two_prod` par FMA, pour la copie `avx2,fma`.
+pub(crate) fn lanes_par<N, NF, const L: usize>(
     kind: LaneKind,
     points: &[(N::Scalar, N::Scalar)],
     other: (N::Scalar, N::Scalar),
@@ -598,141 +764,29 @@ pub(crate) fn lanes_par<N, const L: usize>(
 ) -> Vec<(u32, Complex64, bool)>
 where
     N: SinNum<L>,
+    NF: SinNum<L, Scalar = N::Scalar>,
     N::Scalar: Send + Sync + 'static,
 {
-    // Paquets LONGS : une voie qui finit tard (pixel plafonné, 5000 pas)
-    // laisse les autres voies vides en fin de paquet — à 4·L pixels par
-    // paquet, l'étage dd Magnet vectoriel était 2× plus LENT que le scalaire.
-    // Assez de paquets pour occuper les fils.
-    let chunk = (points.len() / (2 * rayon::current_num_threads().max(1))).clamp(4 * L, 32 * L);
-    points
-        .par_chunks(chunk)
-        .flat_map_iter(|ch| kind_lanes::<N, L>(kind, ch, other, julia, iteration_max, bailout))
-        .collect()
+    let queue = AtomicUsize::new(0);
+    let worker = |_: usize| {
+        #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
+        if crate::fractal::eft::avx2_fma_dispatch() {
+            // SAFETY : `avx2` et `fma` présents (détection `cpuid`, lue une fois).
+            return unsafe {
+                kind_lanes_avx2::<NF, L>(kind, points, &queue, other, julia, iteration_max, bailout)
+            };
+        }
+        kind_lanes::<N, L>(kind, points, &queue, other, julia, iteration_max, bailout)
+    };
+    let threads = rayon::current_num_threads().max(1).min(points.len());
+    let parts: Vec<_> = (0..threads).into_par_iter().with_max_len(1).map(worker).collect();
+    let mut out = vec![(0u32, Complex64::new(0.0, 0.0), false); points.len()];
+    for (i, r) in parts.into_iter().flatten() {
+        out[i] = r;
+    }
+    out
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const P: u32 = 512;
-
-    fn lane_float<N: SinNum<L>, const L: usize>(v: &N, l: usize) -> Float
-    where
-        N::Scalar: Send + Sync + 'static,
-    {
-        let mut f = Float::with_val(P, 0);
-        for w in v.words(l) {
-            f += w;
-        }
-        f
-    }
-
-    /// Erreurs des fonctions en voies contre MPFR 512 b ≤ borne / 8.
-    fn check<N, const L: usize>(conv: impl Fn(&Float) -> N::Scalar) -> (f64, f64)
-    where
-        N: SinNum<L>,
-        N::Scalar: Send + Sync + 'static,
-    {
-        let (mut ws, mut wh) = (0.0f64, 0.0f64);
-        let arg = |i: i32| -> Float {
-            let hi = i as f64 * 0.0251 + (i as f64 * 0.37).sin() * 1e-3;
-            let mut f = Float::with_val(P, hi);
-            f += hi * 1.3e-17 * (i as f64).cos();
-            f += hi * 2.1e-34;
-            f += hi * 3.7e-51;
-            f
-        };
-        let mut args: Vec<Float> = (-3000..=3000).map(arg).collect();
-        for k in [1i32, 7, 8, 16, 31, 32, 63, 64, 127, 128, 400, 4001, 1_000_001] {
-            args.push(Float::with_val(P, Float::with_val(P, Constant::Pi) * k / 64u32));
-        }
-        for ch in args.chunks(L) {
-            let mut x = N::splat(conv(&ch[0]));
-            for (l, a) in ch.iter().enumerate() {
-                x.set_lane(l, conv(a));
-            }
-            let (s, c, _) = sin_cos::<N, L>(x);
-            for l in 0..ch.len() {
-                let gx = lane_float::<N, L>(&x, l);
-                let bound = N::SIN_ERR * N::U * (1.0 + gx.to_f64().abs());
-                for (got, want) in [(&s, Float::with_val(P, gx.sin_ref())), (&c, Float::with_val(P, gx.cos_ref()))] {
-                    let mut d = lane_float::<N, L>(got, l);
-                    d -= &want;
-                    ws = ws.max(d.to_f64().abs() / bound);
-                }
-            }
-            // sinh/cosh : 0,8·x (jusqu'à |y| ≈ 60), petits et grands arguments.
-            for f in [0.8, 1e-5, 1e-12, 8.0] {
-                let mut y = N::splat(conv(&ch[0]));
-                for (l, a) in ch.iter().enumerate() {
-                    y.set_lane(l, conv(&Float::with_val(P, a * f)));
-                }
-                let (sh, chh, ok) = sinh_cosh::<N, L>(y);
-                for l in 0..ch.len() {
-                    if !ok[l] {
-                        continue;
-                    }
-                    let gy = lane_float::<N, L>(&y, l);
-                    let gch = Float::with_val(P, gy.cosh_ref());
-                    let bound = N::HYP_ERR * N::U * (1.0 + gy.to_f64().abs()) * gch.to_f64();
-                    for (got, want) in [(&sh, Float::with_val(P, gy.sinh_ref())), (&chh, gch.clone())] {
-                        let mut d = lane_float::<N, L>(got, l);
-                        d -= &want;
-                        wh = wh.max(d.to_f64().abs() / bound);
-                    }
-                }
-            }
-        }
-        (ws, wh)
-    }
-
-    /// Division en voies : erreur relative < U/4 (le pas Magnet en compte 8U
-    /// pour tout le quotient).
-    #[test]
-    fn lane_div_matches_mpfr() {
-        fn worst<N: SinNum<L>, const L: usize>(conv: impl Fn(&Float) -> N::Scalar) -> f64
-        where
-            N::Scalar: Send + Sync + 'static,
-        {
-            let mut w = 0.0f64;
-            let val = |i: u32, s: f64| -> Float {
-                let hi = (i as f64 * 0.731 + s).sin() * 10f64.powi((i % 9) as i32 - 4) + 1e-9;
-                let mut f = Float::with_val(P, hi);
-                f += hi * 1.7e-17 * (i as f64).cos();
-                f += hi * 2.3e-34;
-                f += hi * 3.1e-51;
-                f
-            };
-            for i in (1..4000u32).step_by(L) {
-                let (mut a, mut b) = (N::splat(conv(&val(i, 0.0))), N::splat(conv(&val(i, 1.0))));
-                for l in 0..L {
-                    a.set_lane(l, conv(&val(i + l as u32, 0.0)));
-                    b.set_lane(l, conv(&val(i + l as u32 * 3, 2.0)));
-                }
-                let q = div::<N, L>(a, b);
-                for l in 0..L {
-                    let want = Float::with_val(P, lane_float::<N, L>(&a, l) / lane_float::<N, L>(&b, l));
-                    let mut d = lane_float::<N, L>(&q, l);
-                    d -= &want;
-                    d /= &want;
-                    w = w.max(d.to_f64().abs() / N::U);
-                }
-            }
-            w
-        }
-        let (d, q) = (worst::<DdV<8>, 8>(dd_from_gmp), worst::<QdV<4>, 4>(qd_from_gmp));
-        eprintln!("division en voies : pire erreur / U : dd {d:.4}, qd {q:.6}");
-        assert!(d < 0.25 && q < 0.25, "dd {d} qd {q}");
-    }
-
-    #[test]
-    fn sin_lanes_trig_matches_mpfr_within_bounds() {
-        let (s, h) = check::<DdV<8>, 8>(dd_from_gmp);
-        eprintln!("dd voies : pire erreur / borne sin_cos {s:.5}, sinh_cosh {h:.5}");
-        assert!(s < 0.125 && h < 0.125, "dd : {s} {h}");
-        let (s, h) = check::<QdV<4>, 4>(qd_from_gmp);
-        eprintln!("qd voies : pire erreur / borne sin_cos {s:.5}, sinh_cosh {h:.5}");
-        assert!(s < 0.125 && h < 0.125, "qd : {s} {h}");
-    }
-}
+#[path = "scalar_lanes_tests.rs"]
+mod tests;
