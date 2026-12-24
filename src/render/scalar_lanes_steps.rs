@@ -1,9 +1,10 @@
 //! Pas ALGÉBRIQUES des étages en voies ([`scalar_lanes`](super)) : Magnet,
-//! Alpha Mandelbrot, Mandelbulb. Chaque pas met à jour `(x, y)` et la borne
+//! Alpha Mandelbrot, Mandelbulb, Barnsley, Multibrot 2,5. Chaque pas met à jour `(x, y)` et la borne
 //! `e`, et renvoie `|z'|` par voie ; même propagation que les pas scalaires
 //! `*_dd_step` de `scalar_reliability`, en unités `N::U`.
 
 use super::{div, SinNum};
+use crate::render::scalar_reliability::{E_MAX, MB_FLOOR, MB_SQRT_ERR};
 use crate::fractal::bytecode::direct_simd::V;
 
 /// Pas Magnet vectoriel (cf. `magnet_dd_step` / `scalar_qd::magnet_qd_step`,
@@ -26,19 +27,20 @@ where
     let u = N::U;
     let one = N::from_hi(V::splat(1.0));
     let two = N::from_hi(V::splat(2.0));
-    let (s1x, s2x) = (kx.sub(one), kx.sub(two));
-    let nr = x.sqr().sub(y.sqr()).add(s1x);
-    let ni = x.mul(*y).twice().add(*ky);
-    let qr = x.twice().add(s2x);
-    let qi = y.twice().add(*ky);
-    let qq = qr.sqr().add(qi.sqr());
-    let pr = nr.mul(qr).add(ni.mul(qi));
-    let pi = ni.mul(qr).sub(nr.mul(qi));
+    let v2 = V::splat(2.0);
+    let (s1x, s2x) = (kx.sub_fast(one), kx.sub_fast(two));
+    let nr = x.sqr().sub_fast(y.sqr()).add_fast(s1x);
+    let ni = x.mul(*y).scale(v2).add_fast(*ky);
+    let qr = x.scale(v2).add_fast(s2x);
+    let qi = y.scale(v2).add_fast(*ky);
+    let qq = qr.sqr().add_fast(qi.sqr());
+    let pr = nr.mul(qr).add_fast(ni.mul(qi));
+    let pi = ni.mul(qr).sub_fast(nr.mul(qi));
     let iqq = div::<N, L>(one, qq);
     let rr = pr.mul(iqq);
     let ri = pi.mul(iqq);
-    let nx = rr.sqr().sub(ri.sqr());
-    let ny = rr.mul(ri).twice();
+    let nx = rr.sqr().sub_fast(ri.sqr());
+    let ny = rr.mul(ri).scale(v2);
     let (xh, yh) = (x.hi(), y.hi());
     let (nrh, nih, qqh) = (nr.hi(), ni.hi(), qq.hi());
     let (s1h, s2h, kyh) = (s1x.hi(), s2x.hi(), ky.hi());
@@ -162,4 +164,131 @@ where
         e[l] = 8.0 * el * t7 + 16.0 * u * a8 + e_k[l] + u * (a8 + c_abs[l] + n[l]);
     }
     n
+}
+
+/// Pas Barnsley `z' = (z ∓ 1)·c`, borne linéarisée (cf. `barnsley_dd_step`) :
+/// `E' = ∞` si le signe de `Re z` n'est pas déterminé ou au-delà de `E_MAX`.
+#[inline(always)]
+pub(super) fn barnsley_step<N: SinNum<L>, const L: usize>(
+    x: &mut N,
+    y: &mut N,
+    kx: &N,
+    ky: &N,
+    e: &mut [f64; L],
+    e_k: &[f64; L],
+) -> [f64; L]
+where
+    N::Scalar: Send + Sync + 'static,
+{
+    let u = N::U;
+    let xh = x.hi();
+    let mut one = [0.0; L];
+    for l in 0..L {
+        one[l] = if xh.0[l] >= 0.0 { -1.0 } else { 1.0 };
+    }
+    let wx = x.add_fast(N::from_hi(V(one)));
+    let wy = *y;
+    *x = wx.mul(*kx).sub_fast(wy.mul(*ky));
+    *y = wx.mul(*ky).add_fast(wy.mul(*kx));
+    let (wxh, wyh, kxh, kyh) = (wx.hi(), wy.hi(), kx.hi(), ky.hi());
+    let k_abs = abs_hi(kxh, kyh);
+    for l in 0..L {
+        let w1 = wxh.0[l].abs() + wyh.0[l].abs();
+        let k1 = kxh.0[l].abs() + kyh.0[l].abs();
+        // `z ∓ 1` : arrondi relatif aux opérandes |z| et 1, propagé par |c|.
+        let ew = u * (xh.0[l].abs() + 1.0);
+        let e2 = k_abs[l] * (e[l] + ew) * (1.0 + 1e-12) + w1 * (e_k[l] + 4.0 * u * k1);
+        let ok = xh.0[l].abs() > e[l] && e2 < E_MAX;
+        e[l] = if ok { e2 } else { f64::INFINITY };
+    }
+    abs_hi(x.hi(), y.hi())
+}
+
+/// `√x` par voie, `x ≥ 0` : racine f64 puis pas de Newton à correction f64
+/// (~52 bits chacun), un de moins que de composantes. `√0 = 0`.
+#[inline(always)]
+fn sqrt<N: SinNum<L>, const L: usize>(x: N) -> N
+where
+    N::Scalar: Send + Sync + 'static,
+{
+    let xh = x.hi();
+    let (mut s0, mut half_inv) = ([0.0; L], [0.0; L]);
+    for l in 0..L {
+        let pos = xh.0[l] > 0.0;
+        let r = (if pos { xh.0[l] } else { 1.0 }).sqrt();
+        s0[l] = if pos { r } else { 0.0 };
+        half_inv[l] = if pos { 0.5 / r } else { 0.0 };
+    }
+    let mut s = N::from_hi(V(s0));
+    for _ in 1..N::WORDS {
+        let r = x.sub(s.sqr());
+        s = s.add(N::from_hi(r.approx() * V(half_inv)));
+    }
+    s
+}
+
+/// `z²·√z`, branche principale (cf. `csqrt_dd`, `multibrot_dd_pow`).
+#[inline(always)]
+pub(super) fn pow_five_halves<N: SinNum<L>, const L: usize>(x: N, y: N) -> (N, N)
+where
+    N::Scalar: Send + Sync + 'static,
+{
+    let half = V::splat(0.5);
+    let r = sqrt::<N, L>(x.sqr().add_fast(y.sqr()));
+    let t = sqrt::<N, L>(r.add_fast(x.abs()).scale(half));
+    // z = 0 : t = 0, y = 0 — diviseur remplacé par 1.
+    let th = t.hi();
+    let mut t2 = t.scale(V::splat(2.0));
+    for l in 0..L {
+        if th.0[l] == 0.0 {
+            t2.set_lane(l, N::scalar_one());
+        }
+    }
+    let q = div::<N, L>(y, t2);
+    let (xh, yh) = (x.hi(), y.hi());
+    let (mut right, mut sign) = ([false; L], [1.0; L]);
+    for l in 0..L {
+        right[l] = xh.0[l] >= 0.0;
+        sign[l] = if yh.0[l].is_sign_negative() { -1.0 } else { 1.0 };
+    }
+    let sx = N::select(&right, t, q.abs());
+    let sy = N::select(&right, q, t.scale(V(sign)));
+    let (zx, zy) = csqr::<N, L>(x, y);
+    (sx.mul(zx).sub_fast(sy.mul(zy)), sx.mul(zy).add_fast(sy.mul(zx)))
+}
+
+/// Pas Multibrot `z' = z²·√z + c` (cf. `multibrot_dd_step`, k = 2).
+#[inline(always)]
+pub(super) fn multibrot_step<N: SinNum<L>, const L: usize>(
+    x: &mut N,
+    y: &mut N,
+    kx: &N,
+    ky: &N,
+    e: &mut [f64; L],
+    e_k: &[f64; L],
+) -> [f64; L]
+where
+    N::Scalar: Send + Sync + 'static,
+{
+    let u = N::U;
+    let (xh, yh) = (x.hi(), y.hi());
+    let a = abs_hi(xh, yh);
+    let c_abs = abs_hi(kx.hi(), ky.hi());
+    let (px, py) = pow_five_halves::<N, L>(*x, *y);
+    let p_abs = abs_hi(px.hi(), py.hi());
+    *x = px.add_fast(*kx);
+    *y = py.add_fast(*ky);
+    let rho = (MB_SQRT_ERR + 4.0 * 2.0 + 2.0) * u;
+    for l in 0..L {
+        // |ẑ| et parties hautes : ~2⁻⁵¹ relatif.
+        let a = a[l] * (1.0 + 1e-14);
+        let el = e[l];
+        let t = a + el;
+        let st = t.sqrt();
+        let cut = yh.0[l].abs() * (1.0 - 1e-14) <= el && xh.0[l] < el + xh.0[l].abs() * 1e-14;
+        let prop = if cut { 2.0 * (t * t) * st } else { 2.5 * el * t * st };
+        let rnd = rho * (a * a) * a.sqrt() + u * (p_abs[l] + c_abs[l]) + e_k[l] + MB_FLOOR;
+        e[l] = (prop + rnd) * (1.0 + 1e-12);
+    }
+    abs_hi(x.hi(), y.hi())
 }

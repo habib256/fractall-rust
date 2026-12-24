@@ -339,8 +339,7 @@ fn render_escape_time_f64_cancellable(
 /// (orbit traps / distance / intérieur — ils suivent `dz` point par point).
 /// `FRACTALL_STD_BATCH=0` force le scalaire (A/B).
 fn batch_phase_for(params: &FractalParams) -> Option<crate::fractal::bytecode::Phase> {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ENABLED.get_or_init(|| std::env::var("FRACTALL_STD_BATCH").as_deref() != Ok("0")) {
+    if !std_batch_enabled() {
         return None;
     }
     if !params.engine.use_bytecode_engine
@@ -352,6 +351,12 @@ fn batch_phase_for(params: &FractalParams) -> Option<crate::fractal::bytecode::P
     }
     let mut formula = crate::fractal::bytecode::formula_for_params(params)?;
     (formula.phases.len() == 1).then(|| formula.phases.remove(0))
+}
+
+/// Noyaux par voies (bytecode et types hors bytecode) actifs ? Lu une fois.
+fn std_batch_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("FRACTALL_STD_BATCH").as_deref() != Ok("0"))
 }
 
 fn render_escape_time_f64_cancellable_with_reuse(
@@ -419,6 +424,11 @@ fn render_escape_time_f64_cancellable_with_reuse(
     } else {
         None
     };
+    // Même traitement par voies pour les types hors bytecode qui ont un noyau
+    // (`render::scalar_batch`, bit-identique aux boucles scalaires).
+    let scalar_batch =
+        batch_phase.is_none() && std_batch_enabled() && crate::render::scalar_batch::supported(params);
+    let batched = batch_phase.is_some() || scalar_batch;
     // Chemin scalaire restant (hybrides, canaux annexes, types hors bytecode) :
     // formule compilée une fois aussi.
     let scalar_formula = standard_formula(params);
@@ -452,7 +462,7 @@ fn render_escape_time_f64_cancellable_with_reuse(
             let mut batch_points: Vec<Complex64> = Vec::new();
             let mut batch_cells: Vec<(u32, u32)> = Vec::new();
             let mut scalar_flagged: Vec<usize> = Vec::new();
-            if batch_phase.is_some() {
+            if batched {
                 batch_points.reserve(tw * th);
                 batch_cells.reserve(tw * th);
             }
@@ -508,7 +518,7 @@ fn render_escape_time_f64_cancellable_with_reuse(
                     };
                     let z_pixel = Complex64::new(params.center_x + dx_r, params.center_y + dy_r);
                     let z_pixel = params.plane_transform.transform(z_pixel);
-                    if batch_phase.is_some() {
+                    if batched {
                         batch_points.push(z_pixel);
                         batch_cells.push((dj as u32, di as u32));
                         continue;
@@ -545,6 +555,16 @@ fn render_escape_time_f64_cancellable_with_reuse(
                     }
                     if let Some(row) = dist_row.as_deref_mut() {
                         row[di] = distance.unwrap_or(f64::INFINITY);
+                    }
+                }
+            }
+            if scalar_batch {
+                let res = crate::render::scalar_batch::iterate(params, &batch_points);
+                for (&(dj, di), (it, z, unreliable)) in batch_cells.iter().zip(res) {
+                    it_rows[dj as usize][di as usize] = it;
+                    z_rows[dj as usize][di as usize] = z;
+                    if unreliable && scalar_track.is_some() {
+                        scalar_flagged.push((y0 + dj as usize) * width + x0 + di as usize);
                     }
                 }
             }

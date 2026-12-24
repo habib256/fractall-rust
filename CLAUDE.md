@@ -230,6 +230,10 @@ src/
 │   ├── escape_time.rs    # dispatcher unique CLI↔GUI (sélection algo)
 │   ├── std_reliability.rs # suivi + correction des pixels non fiables du path f64 standard
 │   ├── scalar_reliability.rs # idem pour les boucles SCALAIRES hors bytecode (Barnsley, Alpha, Mandelbulb, Magnet, Sin : f64 tracé → dd → GMP)
+│   ├── scalar_batch*.rs  # phase f64 de ces boucles PAR LOTS (8 pixels de front, bit-identique, tracée)
+│   ├── scalar_phoenix*.rs # Phoenix : borne ellipsoïdale, étage dd scalaire puis en voies
+│   ├── scalar_lanes*.rs  # étages dd/td/qd en voies vectorielles (nombres, pas, pilote)
+│   ├── scalar_qd.rs      # étage quad-double scalaire et arrondi du point en GMP
 │   ├── dd_trig.rs        # sin/cos/exp en double-double (étage dd du sinus)
 │   └── tiles.rs          # G10.5 file de tuiles priorité-centre + sink streaming
 ├── gpu/                  # wgpu Vulkan/Metal/DX12
@@ -1183,6 +1187,28 @@ en `add_fast` (erreur relative aux opérandes, vérifiée contre MPFR). Verrous
 `td_stage_agrees_with_dd_qd_and_gmp`,
 `lanes_par_is_independent_of_threads_and_neighbours`,
 `avx2_scalar_lanes_match_baseline_lanes` (job baseline seulement).
+**Phase f64 PAR LOTS et étages en voies pour Barnsley, Multibrot 2,5 et
+Phoenix (2026-12-25)** — les boucles scalaires hors bytecode étaient bornées
+par la LATENCE (√ → ÷) : `render/scalar_batch.rs` en avance 8 de front
+(Magnet, Alpha, Mandelbulb, Barnsley, Multibrot demi-entier, Phoenix, Nova,
+Pickover), bits de `z`, compte ET drapeau « non fiable » identiques à la
+boucle scalaire (verrou `batch_matches_scalar_loops_bit_for_bit`). Barnsley,
+Multibrot 2,5 et Magnet dd passent par `scalar_lanes`, Phoenix dd par
+`scalar_phoenix_lanes.rs` (état (z, y) + ellipsoïde par voie). Bords 640×400,
+natif / release x86-64 : Multibrot 4,6 → 1,9 / 5,8 → 1,9 s, Magnet M 3,3 →
+2,3 / 7,0 → 2,3, Phoenix 0,94 → 0,54 / 1,64 → 0,63, Nova 1,45 → 0,45, Alpha
+1,28 → 0,78, Mandelbulb 0,84 → 0,47, Pickover 0,46 → 0,19. ⚠️ (1) **Un reste
+de Newton se lit par `SinNum::approx()` (somme des composantes), jamais par
+`hi()`** : après annulation, la renormalisation qd SANS branchement peut
+rendre `hi = 0` et la valeur dans la composante suivante dès qu'un opérande a
+des composantes nulles (pixel exact en f64) — la correction perdue laissait
+2⁻¹⁵⁶ au lieu de 2⁻²⁰⁶, 11 pixels Multibrot « fiables » faux, et la division
+de Magnet qd avait la même faille ; un test MPFR à opérandes pleins ne le
+voit pas, les verrous mêlent désormais 1 à 4 composantes. (2) UNE fonction
+par pas dans les copies AVX2 (`drive_avx2`) : tout inliner dans une seule
+triplait la compilation baseline. (3) Barnsley Mandelbrot : la borne en voies
+compte l'arrondi de `z ∓ 1` que l'étage scalaire oubliait (5 pixels
+« fiables » faux d'une itération sur 23 désormais refusés).
 **Multibrot DEMI-entier suivi (2026-12-04)** — types 23 et 29, `d = k + ½`
 avec k ≥ 2 SEULEMENT (défaut 2,5 ; d = 1,5 et puissances non demi-entières :
 non suivies, `tracked_half_power`). Boucle f64 tracée bit-identique à
@@ -1384,8 +1410,8 @@ Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
 | `FRACTALL_SIMD_DISPATCH=0` | binaire baseline x86-64 : pas de copies AVX2+FMA aiguillées à l'exécution |
 | `FRACTALL_SCALAR_QD=0` | boucles scalaires suivies : pas d'étage quad-double avant le GMP |
 | `FRACTALL_SCALAR_TD=0` | boucles Sin / Magnet / Alpha / Mandelbulb : pas d'étage triple-double, les pixels que le dd refuse vont droit au qd (coupé aussi par `FRACTALL_SCALAR_QD=0` et `FRACTALL_SIN_LANES=0`) |
-| `FRACTALL_SIN_LANES=0` | étages dd/qd de Sin, Magnet (qd), Alpha et Mandelbulb en boucle scalaire au lieu des voies vectorielles |
-| `FRACTALL_STD_BATCH=0` | path f64 standard : interpréteur scalaire au lieu du noyau par lots |
+| `FRACTALL_SIN_LANES=0` | étages dd/qd de Sin, Magnet, Alpha, Mandelbulb, Barnsley, Multibrot 2,5 et Phoenix (dd) en boucle scalaire au lieu des voies vectorielles |
+| `FRACTALL_STD_BATCH=0` | path f64 standard : interpréteur scalaire au lieu du noyau par lots (bytecode ET boucles hors bytecode) |
 | `FRACTALL_RELIABILITY_STD=0\|all` | path f64 standard : `0` coupe le traqueur et la correction ; défaut Mandelbrot + Julia + Tricorn (correction par perturbation), variantes Julia à pliage, et BS / Celtic / Buffalo / PerpBS budgétés (≤ 12 % de signalés, pixels évadés seulement) ; `all` lève ces budgets et ajoute Celtic Julia |
 | `FRACTALL_STD_MARGIN=0` | path f64 standard : pas de test de détermination à l'évasion (emballement seul — moitié moins de pixels signalés, ~15× plus de pixels faux résiduels sur le volet `std:*`) |
 | `FRACTALL_STD_CYCLE=0` | path f64 standard (lots ET boucles scalaires) : pas de raccourci des cycles exacts — chaque point intérieur itère jusqu'au plafond |

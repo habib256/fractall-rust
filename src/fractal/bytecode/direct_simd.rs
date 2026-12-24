@@ -83,7 +83,7 @@ impl<const L: usize> V<L> {
         V([v; L])
     }
     #[inline(always)]
-    fn zip(self, o: Self, f: impl Fn(f64, f64) -> f64) -> Self {
+    pub(crate) fn zip(self, o: Self, f: impl Fn(f64, f64) -> f64) -> Self {
         let mut r = [0.0; L];
         for_each_lane::<L>(|l| {
             r[l] = f(self.0[l], o.0[l]);
@@ -91,7 +91,7 @@ impl<const L: usize> V<L> {
         V(r)
     }
     #[inline(always)]
-    fn map(self, f: impl Fn(f64) -> f64) -> Self {
+    pub(crate) fn map(self, f: impl Fn(f64) -> f64) -> Self {
         let mut r = [0.0; L];
         for_each_lane::<L>(|l| {
             r[l] = f(self.0[l]);
@@ -99,11 +99,11 @@ impl<const L: usize> V<L> {
         V(r)
     }
     #[inline(always)]
-    fn sqrt(self) -> Self {
+    pub(crate) fn sqrt(self) -> Self {
         self.map(f64::sqrt)
     }
     #[inline(always)]
-    fn abs(self) -> Self {
+    pub(crate) fn abs(self) -> Self {
         self.map(f64::abs)
     }
     /// `-x` sur les voies où `sign < 0`, `x` ailleurs (sans branchement).
@@ -148,7 +148,7 @@ impl<const L: usize> std::ops::Neg for V<L> {
 
 /// Somme sans erreur (Knuth).
 #[inline(always)]
-fn two_sum<const L: usize>(a: V<L>, b: V<L>) -> (V<L>, V<L>) {
+pub(super) fn two_sum<const L: usize>(a: V<L>, b: V<L>) -> (V<L>, V<L>) {
     let s = a + b;
     let bb = s - a;
     (s, (a - (s - bb)) + (b - bb))
@@ -156,7 +156,7 @@ fn two_sum<const L: usize>(a: V<L>, b: V<L>) -> (V<L>, V<L>) {
 
 /// Somme sans erreur rapide, `|a| ≥ |b|` (ou `a = 0` : exacte aussi).
 #[inline(always)]
-fn quick_two_sum<const L: usize>(a: V<L>, b: V<L>) -> (V<L>, V<L>) {
+pub(super) fn quick_two_sum<const L: usize>(a: V<L>, b: V<L>) -> (V<L>, V<L>) {
     let s = a + b;
     (s, b - (s - a))
 }

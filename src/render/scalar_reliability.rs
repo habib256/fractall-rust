@@ -124,9 +124,9 @@ pub const E_MAX: f64 = 1e-3;
 /// Mandelbulb, Magnet Julia, et leurs étages double-double) : leurs bornes gardent les termes en `E²` / `(|z| + E)ⁿ`, donc
 /// restent rigoureuses à grande erreur ; seul le test d'évasion juge. Un
 /// plafond à 1e-3 signalait 31 % des pixels d'un bord dont 4,5 % sont faux.
-const E_MAX_NL: f64 = 0.25;
+pub(crate) const E_MAX_NL: f64 = 0.25;
 /// Unité d'arrondi f64, avec un bit de garde.
-const U64: f64 = 1.0 / (1u64 << 52) as f64;
+pub(crate) const U64: f64 = 1.0 / (1u64 << 52) as f64;
 /// Unité d'arrondi double-double, avec deux bits de garde.
 const UDD: f64 = crate::fractal::bytecode::direct_dd::DD_UNIT;
 
@@ -283,7 +283,7 @@ pub(crate) fn tracked_half_power(params: &FractalParams) -> Option<u32> {
 /// Plancher additif des bornes Multibrot (majorant, donc sûr) : vers un
 /// point fixe nul (graine Julia nulle) la borne décroîtrait jusqu'aux
 /// sous-normaux ; couvre aussi l'erreur absolue des racines près de 0.
-const MB_FLOOR: f64 = 1e-290;
+pub(crate) const MB_FLOOR: f64 = 1e-290;
 
 /// Multibrot à puissance DEMI-entière `d = k + ½` f64 tracé :
 /// `z' = z^k·√z + c` (opérations, ordre, sortie non finie et raccourci de
@@ -370,7 +370,7 @@ fn multibrot_half_f64(
 /// juge (centre HP + dc exact) : `centre + dx` arrondi, et `dx` lui-même
 /// calculé en f64 (ordre du span — domine quand le centre est proche de 0).
 #[inline(always)]
-fn pixel_error(params: &FractalParams, z_pixel: Complex64) -> f64 {
+pub(crate) fn pixel_error(params: &FractalParams, z_pixel: Complex64) -> f64 {
     U64 * (z_pixel.re.abs() + z_pixel.im.abs() + params.span_x.abs() + params.span_y.abs())
 }
 
@@ -388,8 +388,8 @@ fn pixel_error(params: &FractalParams, z_pixel: Complex64) -> f64 {
 
 /// δ du découpage `(x + y)² ≤ (1 + δ)x² + (1 + 1/δ)y²`.
 const SPLIT: f64 = 1.0 / 1024.0;
-const SPLIT_X: f64 = 1.0 + SPLIT;
-const SPLIT_Y: f64 = 1.0 + 1.0 / SPLIT;
+pub(crate) const SPLIT_X: f64 = 1.0 + SPLIT;
+pub(crate) const SPLIT_Y: f64 = 1.0 + 1.0 / SPLIT;
 
 /// Le test de sortie du pas courant est-il indéterminé, ou la borne
 /// trop grande ? `n2 = |z|²`, `g = E²`. `|z| ∈ [R − E, R + E]` implique
@@ -1108,20 +1108,15 @@ fn dd_stage(params: &FractalParams, points: &[(Dd, Dd)]) -> Option<Vec<(u32, Com
     let seed_c = Cdd { re: seed.0, im: seed.1 };
     let pts = || -> Vec<Cdd> { points.iter().map(|&(re, im)| Cdd { re, im }).collect() };
     match params.fractal_type {
-        // Sin, Alpha, Mandelbulb : voies vectorielles (`scalar_lanes` : Sin ×3 ;
-        // les deux autres surtout en binaire x86-64 baseline, ×1,6-1,9). PAS
-        // Magnet : son pas dd est court (~30 opérations dd) et la borne par
-        // voie (racines, division) domine — mesuré 26 → 46-52 ns/itération
-        // en voies ; il reste sur les voies entrelacées scalaires.
-        FractalType::MandelbrotSin
-        | FractalType::JuliaSin
-        | FractalType::AlphaMandelbrot
-        | FractalType::Mandelbulb
-            if scalar_lanes::enabled() =>
-        {
+        // Voies vectorielles (`scalar_lanes`) dès que le type y a son pas : le
+        // gain est surtout celui du binaire x86-64 de base, qui n'avait pas de
+        // copie AVX2 des boucles scalaires (bord Magnet 640×400 : étage dd
+        // 4,5 → 1,0 s ; natif 1,2 → 1,0 s).
+        _ if scalar_lanes::enabled() && scalar_lanes::kind_for(params).is_some() => {
             use crate::fractal::bytecode::direct_simd::{DdV, TP_FMA};
-            let (kind, julia, _) = scalar_lanes::kind_for(params)?;
-            Some(scalar_lanes::lanes_par::<DdV<8>, DdV<8, TP_FMA>, 8>(kind, points, seed, julia, n, r))
+            let (kind, julia, other) = scalar_lanes::kind_for(params)?;
+            let other = (Dd::from_f64(other.re), Dd::from_f64(other.im));
+            Some(scalar_lanes::lanes_par::<DdV<8>, DdV<8, TP_FMA>, 8>(kind, points, other, julia, n, r))
         }
         // Barnsley : `z₀` = le point (julia = true) ; la variante Mandelbrot
         // reçoit aussi le point comme `c`, la Julia prend la graine exacte.
@@ -1804,16 +1799,24 @@ mod tests {
             FractalType::MagnetJulia,
             FractalType::AlphaMandelbrot,
             FractalType::Mandelbulb,
+            FractalType::Multibrot,
+            FractalType::BarnsleyJulia,
+            FractalType::BarnsleyMandelbrot,
         ];
         for &(ft, view) in SCENES.iter().filter(|s| s.1.is_some() && types.contains(&s.0)) {
-            let julia = matches!(ft, FractalType::JuliaSin | FractalType::MagnetJulia);
+            let sampled = matches!(
+                ft,
+                FractalType::JuliaSin
+                    | FractalType::MagnetJulia
+                    | FractalType::BarnsleyJulia
+            );
             let (w, h) = (96usize, 60usize);
             let mut p = scene_params(ft, view, w, h);
             p.iteration_max = 5000;
             let pts: Vec<Complex64> = scene_points(&p, w, h)
                 .into_iter()
                 .enumerate()
-                .filter(|&(i, zp)| (julia && i % 3 == 0) || iterate_tracked(&p, zp).2)
+                .filter(|&(i, zp)| (sampled && i % 3 == 0) || iterate_tracked(&p, zp).2)
                 .map(|(_, zp)| zp)
                 .collect();
             let q = |z: &Complex64| Cqd { re: Qd::from_f64(z.re), im: Qd::from_f64(z.im) };
@@ -1847,7 +1850,10 @@ mod tests {
                     judged += 1;
                 }
             }
-            assert!(judged > 300, "{ft:?} : {judged} pixels jugés seulement");
+            // Barnsley Mandelbrot dilate de |c| ≈ 1,36 par pas : le dd y est à
+            // bout vers 240 itérations et ne règle que ~130 pixels.
+            let floor = if ft == FractalType::BarnsleyMandelbrot { 100 } else { 300 };
+            assert!(judged > floor, "{ft:?} : {judged} pixels jugés seulement");
             let beyond: Vec<usize> = (0..pts.len()).filter(|&i| !dd[i].2).collect();
             let qd = qd_stage(&p, &beyond.iter().map(|&i| q(&pts[i])).collect::<Vec<_>>()).unwrap();
             let mut gp = p.clone();
@@ -1866,9 +1872,17 @@ mod tests {
                 assert_eq!(git, td[i].0, "{ft:?} : td « fiable » ≠ GMP");
             }
             eprintln!("{ft:?} : {judged} px td == dd ; au-delà du dd : {ok}/{} réglés, == qd == GMP", beyond.len());
-            assert!(2 * ok >= beyond.len(), "{ft:?} : le td n'en règle que {ok}/{}", beyond.len());
+            // Barnsley Mandelbrot : perte régulière de 0,44 bit par pas, le td
+            // ne va que ~100 pas plus loin que le dd. Multibrot : orbites
+            // bornées chaotiques, au-delà même du qd (il en règle un tiers).
+            let ratio = match ft {
+                FractalType::BarnsleyMandelbrot => 100,
+                FractalType::Multibrot => 10,
+                _ => 2,
+            };
+            assert!(ratio * ok >= beyond.len(), "{ft:?} : le td n'en règle que {ok}/{}", beyond.len());
             // Alpha, Mandelbulb : le dd suffit presque toujours (~2 % de refus).
-            assert!(julia || ok >= if step.is_some() { 5 } else { 50 }, "{ft:?} : scène vide ({ok})");
+            assert!(sampled || ok >= if step.is_some() { 5 } else { 50 }, "{ft:?} : scène vide ({ok})");
         }
     }
 

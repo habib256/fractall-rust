@@ -904,6 +904,23 @@ fn alpha_mandelbrot(p: &FractalParams, z_pixel: Complex64) -> FractalResult {
     FractalResult { iteration: i, z, orbit: None, distance: None }
 }
 
+/// « Itération » d'un pixel Pickover : logarithme de la distance minimale de
+/// l'orbite aux axes (partagé avec `render::scalar_batch`).
+pub(crate) fn pickover_value(trap_min: f64, iteration_max: u32) -> u32 {
+    let trap_divisor = 0.03f64;
+    let mut iter_value: u32;
+    if trap_min > 1e-10 {
+        let log_trap = -(trap_min / trap_divisor).ln();
+        iter_value = (log_trap * 100.0) as u32;
+        if iter_value >= iteration_max {
+            iter_value = iteration_max.saturating_sub(1);
+        }
+    } else {
+        iter_value = iteration_max.saturating_sub(1);
+    }
+    iter_value
+}
+
 #[inline]
 fn pickover_stalks(p: &FractalParams, z_pixel: Complex64) -> FractalResult {
     // PickoverStalks_Iteration (trap based)
@@ -911,7 +928,6 @@ fn pickover_stalks(p: &FractalParams, z_pixel: Complex64) -> FractalResult {
     let mut i = 0u32;
     let mut cyc = super::cycle::CycleCut::<2>::new();
     let mut trap_min = 1e10f64;
-    let trap_divisor = 0.03f64;
     let bailout_sqr = p.bailout * p.bailout;
 
     while i < p.iteration_max && z.norm_sqr() < bailout_sqr {
@@ -929,19 +945,8 @@ fn pickover_stalks(p: &FractalParams, z_pixel: Complex64) -> FractalResult {
         cyc.observe(&mut i, p.iteration_max, [z.re, z.im]);
     }
 
-    let mut iter_value: u32;
-    if trap_min > 1e-10 {
-        let log_trap = -(trap_min / trap_divisor).ln();
-        iter_value = (log_trap * 100.0) as u32;
-        if iter_value >= p.iteration_max {
-            iter_value = p.iteration_max.saturating_sub(1);
-        }
-    } else {
-        iter_value = p.iteration_max.saturating_sub(1);
-    }
-
     FractalResult {
-        iteration: iter_value,
+        iteration: pickover_value(trap_min, p.iteration_max),
         z,
         orbit: None,
         distance: None,
