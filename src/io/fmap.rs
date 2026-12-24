@@ -36,10 +36,10 @@
 //! canaux itération.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use flate2::read::ZlibDecoder;
+use flate2::{Decompress, FlushDecompress, Status};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use num_complex::Complex64;
@@ -69,80 +69,122 @@ pub struct FractalMap {
     pub distances: Option<Vec<f64>>,
 }
 
-fn compress(data: &[u8]) -> std::io::Result<Vec<u8>> {
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
-    enc.write_all(data)?;
-    enc.finish()
-}
+const BLOCK: usize = 64 * 1024;
 
-fn decompress(data: &[u8], expected_len: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let dec = ZlibDecoder::new(data);
-    let mut out = Vec::new();
-    out.try_reserve_exact(expected_len)
-        .map_err(|e| format!("channel too large to decompress: {e}"))?;
-    // `take` empêche un flux zlib mensonger de faire croître le Vec au-delà
-    // de la taille annoncée avant que nous puissions le refuser.
-    dec.take((expected_len as u64).saturating_add(1)).read_to_end(&mut out)?;
-    if out.len() != expected_len {
-        return Err(format!(
-            "corrupted channel: {} bytes decompressed, {} expected",
-            out.len(),
-            expected_len
-        )
-        .into());
-    }
-    Ok(out)
-}
-
-fn u32s_to_bytes(v: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len() * 4);
-    for x in v {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
-    out
-}
-
-fn f64s_to_bytes(v: &[f64]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len() * 8);
-    for x in v {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
-    out
-}
-
-fn zs_to_bytes(v: &[Complex64]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len() * 16);
-    for z in v {
-        out.extend_from_slice(&z.re.to_le_bytes());
-        out.extend_from_slice(&z.im.to_le_bytes());
-    }
-    out
-}
-
-fn bytes_to_u32s(b: &[u8]) -> Vec<u32> {
-    b.chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
-fn bytes_to_f64s(b: &[u8]) -> Vec<f64> {
-    b.chunks_exact(8)
-        .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
-        .collect()
-}
-
-fn bytes_to_zs(b: &[u8]) -> Vec<Complex64> {
-    let f = bytes_to_f64s(b);
-    f.chunks_exact(2).map(|p| Complex64::new(p[0], p[1])).collect()
-}
-
-fn write_channel(w: &mut impl Write, id: u8, raw: &[u8]) -> std::io::Result<()> {
-    let compressed = compress(raw)?;
+/// Keep the v1 length prefix while streaming the data directly to the
+/// temporary file. No channel-sized byte copy or compressed Vec is needed.
+fn write_channel<T, const N: usize>(
+    w: &mut (impl Write + Seek),
+    id: u8,
+    values: &[T],
+    encode: impl Fn(&T) -> [u8; N],
+) -> std::io::Result<()> {
     w.write_all(&[id])?;
-    w.write_all(&(raw.len() as u64).to_le_bytes())?;
-    w.write_all(&(compressed.len() as u64).to_le_bytes())?;
-    w.write_all(&compressed)?;
+    w.write_all(&(values.len() as u64 * N as u64).to_le_bytes())?;
+    let size_pos = w.stream_position()?;
+    w.write_all(&0u64.to_le_bytes())?;
+    let mut enc = ZlibEncoder::new(&mut *w, Compression::fast());
+    let mut block = Vec::with_capacity(BLOCK);
+    for chunk in values.chunks(BLOCK / N) {
+        block.clear();
+        for value in chunk {
+            block.extend_from_slice(&encode(value));
+        }
+        enc.write_all(&block)?;
+    }
+    enc.finish()?;
+    let end = w.stream_position()?;
+    w.seek(SeekFrom::Start(size_pos))?;
+    w.write_all(&(end - size_pos - 8).to_le_bytes())?;
+    w.seek(SeekFrom::Start(end))?;
     Ok(())
+}
+
+/// Decode to the final typed channel. A compressed block can finish partway
+/// through a value, so carry the remaining bytes into the next iteration.
+/// Require an actual zlib end marker, including its validated checksum.
+fn read_channel<T, const N: usize>(
+    reader: &mut impl BufRead,
+    compressed: u64,
+    count: usize,
+    decode: impl Fn([u8; N]) -> T,
+) -> Result<Vec<T>, Box<dyn std::error::Error>> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(count)
+        .map_err(|e| format!("fmap: channel allocation failed: {e}"))?;
+    let mut source = reader.take(compressed);
+    let mut decoder = Decompress::new(true);
+    let mut block = vec![0u8; BLOCK];
+    let mut carry = 0;
+    loop {
+        let input = source.fill_buf()?;
+        let (before_in, before_out) = (decoder.total_in(), decoder.total_out());
+        let status = decoder.decompress(input, &mut block[carry..], FlushDecompress::None)?;
+        let consumed = (decoder.total_in() - before_in) as usize;
+        let produced = (decoder.total_out() - before_out) as usize;
+        source.consume(consumed);
+        let len = carry + produced;
+        if len / N > count - values.len() {
+            return Err("fmap: excessive decompressed channel data".into());
+        }
+        let (items, tail) = block[..len].as_chunks::<N>();
+        values.extend(items.iter().copied().map(&decode));
+        carry = tail.len();
+        if status == Status::StreamEnd {
+            if source.limit() != 0 || carry != 0 || values.len() != count {
+                return Err("fmap: inconsistent channel length".into());
+            }
+            return Ok(values);
+        }
+        if consumed == 0 && produced == 0 {
+            return Err("fmap: truncated compressed channel".into());
+        }
+        block.copy_within(len - carry..len, 0);
+    }
+}
+
+fn encode_complex(z: &Complex64) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&z.re.to_le_bytes());
+    bytes[8..].copy_from_slice(&z.im.to_le_bytes());
+    bytes
+}
+
+fn decode_complex(bytes: [u8; 16]) -> Complex64 {
+    let (re, im) = bytes.split_at(8);
+    Complex64::new(
+        f64::from_le_bytes(re.try_into().unwrap()),
+        f64::from_le_bytes(im.try_into().unwrap()),
+    )
+}
+
+/// Write a density map directly from a live calculation without cloning its planes.
+pub fn save_density_map(
+    params: &FractalParams,
+    density: &crate::fractal::density::DensityOutput,
+    path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    density.validate()?;
+    if (density.width, density.height) != (params.width, params.height) {
+        return Err("fmap: density dimensions mismatch".into());
+    }
+    write_atomic(path, |file| {
+        file.write_all(MAGIC)?;
+        file.write_all(&2u32.to_le_bytes())?;
+        file.write_all(&[0; 8])?;
+        {
+            let mut writer = BufWriter::with_capacity(128 * 1024, &mut *file);
+            serde_json::to_writer(&mut writer, &(params, density))?;
+            writer.flush()?;
+        }
+        let size = file.stream_position()? - 16;
+        if size > 2 * 1024 * 1024 * 1024 {
+            return Err("fmap: density payload exceeds size limit".into());
+        }
+        file.seek(SeekFrom::Start(8))?;
+        file.write_all(&size.to_le_bytes())?;
+        Ok(())
+    })
 }
 
 /// Sauvegarde une map. Les buffers doivent être cohérents avec
@@ -150,13 +192,7 @@ fn write_channel(w: &mut impl Write, id: u8, raw: &[u8]) -> std::io::Result<()> 
 /// de faire paniquer un appelant de bibliothèque.
 pub fn save_fmap(map: &FractalMap, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(density) = &map.density {
-        density.validate()?;
-        if (density.width,density.height)!=(map.params.width,map.params.height) {return Err("fmap: density dimensions mismatch".into());}
-        let payload = serde_json::to_vec(&(&map.params,density))?;
-        return write_atomic(path, |f| {
-            f.write_all(MAGIC)?; f.write_all(&2u32.to_le_bytes())?;
-            f.write_all(&(payload.len() as u64).to_le_bytes())?; f.write_all(&payload)?; Ok(())
-        });
+        return save_density_map(&map.params, density, path);
     }
     if map.params.width == 0 || map.params.height == 0 {
         return Err("fmap: zero dimensions".into());
@@ -186,10 +222,10 @@ pub fn save_fmap(map: &FractalMap, path: &Path) -> Result<(), Box<dyn std::error
         w.write_all(&(params_json.len() as u32).to_le_bytes())?;
         w.write_all(&params_json)?;
         w.write_all(&n_channels.to_le_bytes())?;
-        write_channel(&mut w, CHANNEL_ITERATIONS, &u32s_to_bytes(&map.iterations))?;
-        write_channel(&mut w, CHANNEL_ZS, &zs_to_bytes(&map.zs))?;
+        write_channel(&mut w, CHANNEL_ITERATIONS, &map.iterations, |v| v.to_le_bytes())?;
+        write_channel(&mut w, CHANNEL_ZS, &map.zs, encode_complex)?;
         if let Some(ref d) = map.distances {
-            write_channel(&mut w, CHANNEL_DISTANCES, &f64s_to_bytes(d))?;
+            write_channel(&mut w, CHANNEL_DISTANCES, d, |v| v.to_le_bytes())?;
         }
         w.flush()?;
         Ok(())
@@ -212,7 +248,7 @@ fn read_exact_vec(r: &mut impl Read, len: usize) -> std::io::Result<Vec<u8>> {
 pub fn load_fmap(path: &Path) -> Result<FractalMap, Box<dyn std::error::Error>> {
     let file = File::open(path)?;
     let file_len = file.metadata()?.len();
-    let mut r = std::io::BufReader::new(file);
+    let mut r = std::io::BufReader::with_capacity(BLOCK, file);
 
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;
@@ -274,8 +310,6 @@ pub fn load_fmap(path: &Path) -> Result<FractalMap, Box<dyn std::error::Error>> 
         if comp_len_u64 > file_len {
             return Err("fmap: compressed channel larger than the file".into());
         }
-        let comp_len = usize::try_from(comp_len_u64)
-            .map_err(|_| "fmap: compressed channel too large for this platform")?;
         let expected = match id[0] {
             CHANNEL_ITERATIONS => Some(n.checked_mul(4).ok_or("fmap: iterations channel too large")?),
             CHANNEL_ZS => Some(n.checked_mul(16).ok_or("fmap: zs channel too large")?),
@@ -294,26 +328,24 @@ pub fn load_fmap(path: &Path) -> Result<FractalMap, Box<dyn std::error::Error>> 
         if raw_len_u64 != raw_len as u64 {
             return Err(format!("fmap: invalid declared size for channel {}", id[0]).into());
         }
-        let compressed = read_exact_vec(&mut r, comp_len)?;
-        let raw = decompress(&compressed, raw_len)?;
         match id[0] {
             CHANNEL_ITERATIONS => {
                 if iterations.is_some() {
                     return Err("fmap: duplicate iterations channel".into());
                 }
-                iterations = Some(bytes_to_u32s(&raw));
+                iterations = Some(read_channel(&mut r, comp_len_u64, n, u32::from_le_bytes)?);
             }
             CHANNEL_ZS => {
                 if zs.is_some() {
                     return Err("fmap: duplicate zs channel".into());
                 }
-                zs = Some(bytes_to_zs(&raw));
+                zs = Some(read_channel(&mut r, comp_len_u64, n, decode_complex)?);
             }
             CHANNEL_DISTANCES => {
                 if distances.is_some() {
                     return Err("fmap: duplicate distances channel".into());
                 }
-                distances = Some(bytes_to_f64s(&raw));
+                distances = Some(read_channel(&mut r, comp_len_u64, n, f64::from_le_bytes)?);
             }
             _ => unreachable!(),
         }
@@ -338,6 +370,38 @@ mod tests {
 
     /// Verrou jalon 1 : round-trip **bit-identique** de tous les canaux, params
     /// inclus (comparés via leur JSON, la même représentation que le fichier).
+    #[test]
+    fn decoder_handles_fragmented_complex_values_and_validates_the_trailer() {
+        use std::io::{BufReader, Cursor};
+        let values: Vec<_> = (0..10003u64).map(|i| {
+            let bits = i.wrapping_mul(0x9e3779b97f4a7c15);
+            Complex64::new(f64::from_bits(bits), f64::from_bits(!bits))
+        }).collect();
+        let mut writer = Cursor::new(Vec::new());
+        write_channel(&mut writer, CHANNEL_ZS, &values, encode_complex).unwrap();
+        let bytes = writer.into_inner();
+        let payload = &bytes[17..];
+        let read = |data: &[u8], n| {
+            let mut reader = BufReader::with_capacity(73, Cursor::new(data));
+            read_channel(&mut reader, data.len() as u64, n, decode_complex)
+        };
+        let decoded = read(payload, values.len()).unwrap();
+        for (a, b) in decoded.iter().zip(&values) {
+            assert_eq!(encode_complex(a), encode_complex(b));
+        }
+        for cut in [1, 4, 17] {
+            assert!(read(&payload[..payload.len() - cut], values.len()).is_err());
+        }
+        let mut damaged = payload.to_owned();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(read(&damaged, values.len()).is_err());
+        assert!(read(payload, values.len() - 1).is_err());
+        assert!(read(payload, values.len() + 1).is_err());
+        let mut extra = payload.to_owned();
+        extra.push(0);
+        assert!(read(&extra, values.len()).is_err());
+    }
+
     #[test]
     fn fmap_round_trip_bit_identical() {
         let mut params = default_params_for_type(FractalType::Mandelbrot, 17, 13);

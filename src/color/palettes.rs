@@ -1149,7 +1149,7 @@ fn compute_color_decomposition(iteration: u32, z: Complex64, iter_max: u32) -> f
 /// Compute orbit traps coloring based on minimum distance to trap
 fn compute_orbit_traps(orbit: Option<&OrbitData>, iteration: u32, iter_max: u32) -> f64 {
     match orbit {
-        Some(orbit_data) if !orbit_data.points.is_empty() => {
+        Some(orbit_data) if !orbit_data.is_empty() => {
             // Utiliser la distance minimale normalisée pour la coloration
             // Plus la distance est petite, plus la valeur est élevée
             let normalized_distance = if orbit_data.min_distance > 0.0 {
@@ -1172,34 +1172,12 @@ fn compute_orbit_traps(orbit: Option<&OrbitData>, iteration: u32, iter_max: u32)
 
 /// Compute Wings coloring using sinh() on orbit
 fn compute_wings(orbit: Option<&OrbitData>, iteration: u32, iter_max: u32) -> f64 {
-    match orbit {
-        Some(orbit_data) if !orbit_data.points.is_empty() => {
-            // Calculer sinh sur les points de l'orbite pour créer des motifs en ailes
-            let mut sum_sinh = 0.0;
-            let mut count = 0;
-            
-            for &point in &orbit_data.points {
-                let sinh_re = point.re.sinh();
-                let sinh_im = point.im.sinh();
-                let magnitude = (sinh_re * sinh_re + sinh_im * sinh_im).sqrt();
-                sum_sinh += magnitude;
-                count += 1;
-            }
-            
-            if count > 0 {
-                let avg_sinh = sum_sinh / count as f64;
-                // Normaliser et mélanger avec itération
-                let normalized = (avg_sinh / (1.0 + avg_sinh)).min(1.0);
-                let iter_factor = iteration as f64 / iter_max as f64;
-                (normalized * 0.6 + iter_factor * 0.4).min(1.0)
-            } else {
-                iteration as f64 / iter_max as f64
-            }
-        }
-        _ => {
-            iteration as f64 / iter_max as f64
-        }
-    }
+    let iter_factor = iteration as f64 / iter_max as f64;
+    let Some(avg_sinh) = orbit.and_then(OrbitData::wings_average) else {
+        return iter_factor;
+    };
+    let normalized = (avg_sinh / (1.0 + avg_sinh)).min(1.0);
+    (normalized * 0.6 + iter_factor * 0.4).min(1.0)
 }
 
 /// Distance field gradient coloring.

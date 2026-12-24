@@ -1,27 +1,72 @@
 //! Versioned CPU density checkpoints. PNG and legacy fmap files are not checkpoints.
 use crate::fractal::density::DensitySession;
 use std::{
-    io::{Read, Write},
+    io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 const MAGIC: &[u8; 12] = b"FDENSITY\0\x01\0\0";
 const LIMIT: u64 = 2 * 1024 * 1024 * 1024;
-fn checksum(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf29ce484222325, |h, b| {
-        (h ^ *b as u64).wrapping_mul(0x100000001b3)
-    })
+const OFFSET: u64 = 0xcbf29ce484222325;
+
+fn checksum(initial: u64, bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(initial, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
 }
-pub fn save(path: &Path, session: &DensitySession) -> Result<(), Box<dyn std::error::Error>> {
-    session.validate()?;
-    let payload = serde_json::to_vec(session)?;
-    if payload.len() as u64 > LIMIT {
-        return Err("density checkpoint exceeds size limit".into());
+
+// Buffer before hashing so serde's small writes are processed in large blocks.
+struct PayloadWriter<'a> {
+    file: &'a mut std::fs::File,
+    len: u64,
+    hash: u64,
+}
+
+impl Write for PayloadWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() as u64 > LIMIT - self.len {
+            return Err(std::io::Error::other(
+                "density checkpoint exceeds size limit",
+            ));
+        }
+        let n = self.file.write(buf)?;
+        self.hash = checksum(self.hash, &buf[..n]);
+        self.len += n as u64;
+        Ok(n)
     }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+pub fn save(path: &Path, session: &DensitySession) -> Result<(), Box<dyn std::error::Error>> {
+    save_snapshot(path, session, &session.params, session.resume_target)
+}
+
+pub(crate) fn save_snapshot(
+    path: &Path,
+    session: &DensitySession,
+    params: &crate::fractal::FractalParams,
+    target: Option<u64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    session.validate_snapshot(params)?;
+    let snapshot = session.checkpoint(params, target);
     super::atomic::write_atomic(path, |file| {
         file.write_all(MAGIC)?;
-        file.write_all(&(payload.len() as u64).to_le_bytes())?;
-        file.write_all(&checksum(&payload).to_le_bytes())?;
-        file.write_all(&payload)?;
+        file.write_all(&[0; 16])?;
+        let mut payload = PayloadWriter {
+            file,
+            len: 0,
+            hash: OFFSET,
+        };
+        {
+            let mut writer = BufWriter::with_capacity(128 * 1024, &mut payload);
+            serde_json::to_writer(&mut writer, &snapshot)?;
+            writer.flush()?;
+        }
+        payload.file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
+        payload.file.write_all(&payload.len.to_le_bytes())?;
+        payload.file.write_all(&payload.hash.to_le_bytes())?;
         Ok(())
     })
 }
@@ -42,7 +87,7 @@ pub fn load(path: &Path) -> Result<DensitySession, Box<dyn std::error::Error>> {
     }
     let mut bytes = vec![0; n as usize];
     file.read_exact(&mut bytes)?;
-    if checksum(&bytes) != u64::from_le_bytes(sum) {
+    if checksum(OFFSET, &bytes) != u64::from_le_bytes(sum) {
         return Err("corrupt .fdensity checksum".into());
     }
     let session: DensitySession = serde_json::from_slice(&bytes)?;
@@ -53,6 +98,26 @@ pub fn load(path: &Path) -> Result<DensitySession, Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn streamed_checkpoint_matches_v1_across_buffer_boundaries() {
+        let p = crate::fractal::default_params_for_type(
+            crate::fractal::FractalType::Nebulabrot,
+            320,
+            240,
+        );
+        let mut session = DensitySession::new(&p, false).unwrap();
+        session.output.channels[2][2345] = u64::MAX;
+        let path = std::env::temp_dir().join(format!("fdensity-stream-{}", std::process::id()));
+        save(&path, &session).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        let json = serde_json::to_vec(&session).unwrap();
+        assert_eq!(&data[28..], json);
+        assert_eq!(&data[12..20], &(json.len() as u64).to_le_bytes());
+        assert_eq!(&data[20..28], &checksum(OFFSET, &json).to_le_bytes());
+        assert_eq!(load(&path).unwrap().output, session.output);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn corrupt_truncated_and_incompatible_files_are_rejected() {
         let p =

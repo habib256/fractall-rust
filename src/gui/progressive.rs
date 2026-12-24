@@ -13,7 +13,11 @@ use crate::fractal::xaos::XaosSourceFrame;
 
 /// Message envoyé du thread de rendu vers le GUI.
 pub enum RenderMessage {
-    Density { session: Arc<crate::fractal::density::DensitySession>, done: bool, error: Option<String> },
+    Density {
+        session: Arc<crate::fractal::density::DensitySession>,
+        done: bool,
+        error: Option<String>,
+    },
     /// Une passe de rendu est terminée.
     PassComplete {
         pass_index: u8,
@@ -29,8 +33,7 @@ pub enum RenderMessage {
         orbits: Vec<Option<OrbitData>>,
         width: u32,
         height: u32,
-        /// Buffer RGBA pré-colorisé (évite de bloquer le thread UI)
-        #[allow(dead_code)]
+        /// Buffer RGB pré-colorisé à la résolution de cette passe
         colored_buffer: Vec<u8>,
         /// G10.4 : frame source XaoS prête à stocker (None pour les passes GPU
         /// — leur précision f32 ne doit pas contaminer un rendu CPU futur —
@@ -235,27 +238,33 @@ pub fn upscale_rgb_nearest(
     dst_width: u32,
     dst_height: u32,
 ) -> Vec<u8> {
-    let dst_size = (dst_width * dst_height * 3) as usize;
-    let mut dst_buffer = vec![0u8; dst_size];
-
+    let stride = dst_width as usize * 3;
+    let mut dst_buffer = vec![0u8; stride * dst_height as usize];
+    if stride == 0 || dst_height == 0 || src_width == 0 || src_height == 0 {
+        return dst_buffer;
+    }
     let x_ratio = src_width as f64 / dst_width as f64;
     let y_ratio = src_height as f64 / dst_height as f64;
-
-    for dst_y in 0..dst_height {
-        let src_y = ((dst_y as f64 * y_ratio) as u32).min(src_height.saturating_sub(1));
-        for dst_x in 0..dst_width {
-            let src_x = ((dst_x as f64 * x_ratio) as u32).min(src_width.saturating_sub(1));
-            let src_idx = ((src_y * src_width + src_x) * 3) as usize;
-            let dst_idx = ((dst_y * dst_width + dst_x) * 3) as usize;
-
-            if src_idx + 2 < src_buffer.len() && dst_idx + 2 < dst_buffer.len() {
-                dst_buffer[dst_idx] = src_buffer[src_idx];
-                dst_buffer[dst_idx + 1] = src_buffer[src_idx + 1];
-                dst_buffer[dst_idx + 2] = src_buffer[src_idx + 2];
+    let offsets: Vec<_> = (0..dst_width)
+        .map(|x| ((x as f64 * x_ratio) as u32).min(src_width - 1) as usize * 3)
+        .collect();
+    let mut previous = None;
+    for y in 0..dst_height {
+        let row = ((y as f64 * y_ratio) as u32).min(src_height - 1);
+        let start = y as usize * stride;
+        if previous == Some(row) {
+            dst_buffer.copy_within(start - stride..start, start);
+            continue;
+        }
+        previous = Some(row);
+        let base = row as usize * src_width as usize * 3;
+        let dest = &mut dst_buffer[start..start + stride];
+        for (pixel, &offset) in dest.as_chunks_mut::<3>().0.iter_mut().zip(&offsets) {
+            if let Some(rgb) = src_buffer.get(base + offset..base + offset + 3) {
+                pixel.copy_from_slice(rgb);
             }
         }
     }
-
     dst_buffer
 }
 
@@ -321,5 +330,23 @@ mod tests {
         // Perturbation sans allow_intermediate -> standard_basic (pas de perturbation_mode)
         let config = ProgressiveConfig::for_params_with_intermediate(1024, 768, false, false, true);
         assert_eq!(config.passes, vec![16, 4, 1]);
+    }
+}
+
+#[test]
+fn rgb_scaling_preserves_nearest_pixels_and_incomplete_rows() {
+    for (w, h, dw, dh) in [(7, 3, 43, 20), (4, 9, 3, 6), (1, 1, 9, 9)] {
+        for missing in 0..=3 {
+            let src: Vec<_> = (0..w * h * 3 - missing).map(|i| i as u8).collect();
+            let rgb = upscale_rgb_nearest(&src, w, h, dw, dh);
+            let mut expected = Vec::new();
+            for y in 0..dh {
+                for x in 0..dw {
+                    let i = ((y * h / dh * w + x * w / dw) * 3) as usize;
+                    expected.extend_from_slice(src.get(i..i + 3).unwrap_or(&[0; 3]));
+                }
+            }
+            assert_eq!(rgb, expected);
+        }
     }
 }

@@ -50,6 +50,30 @@ use crate::fractal::perturbation::qd::Qd;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct V<const L: usize>(pub [f64; L]);
 
+/// The fully inlined quad-double kernels contain hundreds of elementary
+/// operations. One loop per operation makes LLVM repeatedly analyze the
+/// entire kernel before unrolling. Expose the common fixed widths up front
+/// and keep other widths available to the generic code and parity tests.
+#[inline(always)]
+fn for_each_lane<const L: usize>(mut f: impl FnMut(usize)) {
+    if L == 4 || L == 8 {
+        f(0);
+        f(1);
+        f(2);
+        f(3);
+        if L == 8 {
+            f(4);
+            f(5);
+            f(6);
+            f(7);
+        }
+    } else {
+        for lane in 0..L {
+            f(lane);
+        }
+    }
+}
+
 impl<const L: usize> V<L> {
     #[inline(always)]
     pub fn splat(v: f64) -> Self {
@@ -58,17 +82,17 @@ impl<const L: usize> V<L> {
     #[inline(always)]
     fn zip(self, o: Self, f: impl Fn(f64, f64) -> f64) -> Self {
         let mut r = [0.0; L];
-        for l in 0..L {
+        for_each_lane::<L>(|l| {
             r[l] = f(self.0[l], o.0[l]);
-        }
+        });
         V(r)
     }
     #[inline(always)]
     fn map(self, f: impl Fn(f64) -> f64) -> Self {
         let mut r = [0.0; L];
-        for l in 0..L {
+        for_each_lane::<L>(|l| {
             r[l] = f(self.0[l]);
-        }
+        });
         V(r)
     }
     #[inline(always)]
@@ -83,9 +107,9 @@ impl<const L: usize> V<L> {
     #[inline(always)]
     fn neg_where_negative(self, sign: Self) -> Self {
         let mut r = [0.0; L];
-        for l in 0..L {
+        for_each_lane::<L>(|l| {
             r[l] = if sign.0[l] < 0.0 { -self.0[l] } else { self.0[l] };
-        }
+        });
         V(r)
     }
 }
@@ -158,20 +182,20 @@ fn two_prod<const L: usize, const M: u8>(a: V<L>, b: V<L>) -> (V<L>, V<L>) {
     let p = a * b;
     let mut e = [0.0; L];
     if M == TP_FMA || (M == TP_AUTO && eft::fma_inline()) {
-        for l in 0..L {
+        for_each_lane::<L>(|l| {
             e[l] = a.0[l].mul_add(b.0[l], -p.0[l]);
-        }
+        });
     } else if M == TP_AUTO && eft::fma_runtime() {
-        for l in 0..L {
+        for_each_lane::<L>(|l| {
             // SAFETY : FMA détecté (`eft::fma_runtime`, condition de la branche).
             e[l] = unsafe { eft::fma_call(a.0[l], b.0[l], -p.0[l]) };
-        }
+        });
     } else {
         let mut ok = true;
-        for l in 0..L {
+        for_each_lane::<L>(|l| {
             e[l] = eft::dekker_err(a.0[l], b.0[l], p.0[l]);
             ok &= eft::dekker_exact(a.0[l], b.0[l], p.0[l]);
-        }
+        });
         if !ok {
             two_prod_fixup(&a.0, &b.0, &p.0, &mut e);
         }

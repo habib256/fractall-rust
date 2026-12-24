@@ -75,6 +75,28 @@ fn render(params: &FractalParams) -> RenderOutput {
         .expect("le dispatcher CPU doit rendre les types spéciaux")
 }
 
+/// The last cumulative plane includes every retained orbit, including all
+/// three colors for Nebulabrot. Validate every plane before inspecting it.
+fn density_mass<'a>(out: &'a RenderOutput, params: &FractalParams) -> &'a [u64] {
+    let density = out.density.as_ref().expect("missing raw density output");
+    density.validate().unwrap();
+    assert_eq!(
+        (density.width, density.height),
+        (params.width, params.height)
+    );
+    let planes = if params.fractal_type == FractalType::Nebulabrot {
+        3
+    } else {
+        1
+    };
+    assert_eq!(density.channels.len(), planes);
+    assert!(density.counters.proposals > 0);
+    for pair in density.channels.windows(2) {
+        assert!(pair[0].iter().zip(&pair[1]).all(|(a, b)| a <= b));
+    }
+    density.channels.last().unwrap()
+}
+
 fn apply(view: &ViewHp, params: &FractalParams) -> FractalParams {
     let mut out = params.clone();
     view.write_to_params(&mut out);
@@ -134,21 +156,27 @@ fn navigation_sequence_keeps_channels_complete_and_finite() {
             let stepped = apply(&view, &params);
             let out = render(&stepped);
 
-            assert_eq!(
-                out.iterations.len(),
-                pixels,
-                "{fractal_type:?} étape {step} : canal itérations incomplet"
-            );
-            assert_eq!(
-                out.zs.len(),
-                pixels,
-                "{fractal_type:?} étape {step} : canal zs incomplet"
-            );
-            assert!(
-                out.zs.iter().all(|z| z.re.is_finite() && z.im.is_finite()),
-                "{fractal_type:?} étape {step} : zs non fini (span {:.3e})",
-                stepped.span_x
-            );
+            if DENSITY_TYPES.contains(&fractal_type) {
+                assert_eq!(density_mass(&out, &stepped).len(), pixels);
+                let rgb = fractall_cli::io::png::colorize_output(&stepped, &out).unwrap();
+                assert_eq!(rgb.len(), pixels * 3);
+            } else {
+                assert_eq!(
+                    out.iterations.len(),
+                    pixels,
+                    "{fractal_type:?} étape {step} : canal itérations incomplet"
+                );
+                assert_eq!(
+                    out.zs.len(),
+                    pixels,
+                    "{fractal_type:?} étape {step} : canal zs incomplet"
+                );
+                assert!(
+                    out.zs.iter().all(|z| z.re.is_finite() && z.im.is_finite()),
+                    "{fractal_type:?} étape {step} : zs non fini (span {:.3e})",
+                    stepped.span_x
+                );
+            }
             assert!(
                 stepped.span_x > 0.0 || stepped.span_x_hp.is_some(),
                 "{fractal_type:?} étape {step} : span perdu"
@@ -185,6 +213,14 @@ fn deep_navigation_is_deterministic() {
 
         let first = render(&deep);
         let second = render(&deep);
+        if DENSITY_TYPES.contains(&fractal_type) {
+            density_mass(&first, &deep);
+            assert_eq!(
+                first.density, second.density,
+                "{fractal_type:?} : densité non déterministe"
+            );
+            continue;
+        }
         assert_eq!(
             first.iterations, second.iterations,
             "{fractal_type:?} : itérations non déterministes en zoom profond"
@@ -238,8 +274,7 @@ fn lyapunov_deep_navigation_consumes_the_high_precision_center() {
 fn lyapunov_deep_axis_swap_transposes_the_field() {
     let side = 16;
     let mut p = sized_params(FractalType::Lyapunov, side, side, 300);
-    let view = ViewHp::from_decimal_parts("3.9", "3.9", "1e-30", "1e-30", side, side, 256)
-        .unwrap();
+    let view = ViewHp::from_decimal_parts("3.9", "3.9", "1e-30", "1e-30", side, side, 256).unwrap();
     view.write_to_params(&mut p);
     assert!(f64_mirrors_are_frozen(&p));
     let original = render(&p);
@@ -250,7 +285,10 @@ fn lyapunov_deep_axis_swap_transposes_the_field() {
     for j in 0..n {
         for i in 0..n {
             assert_eq!(transposed.zs[j * n + i], original.zs[i * n + j]);
-            assert_eq!(transposed.iterations[j * n + i], original.iterations[i * n + j]);
+            assert_eq!(
+                transposed.iterations[j * n + i],
+                original.iterations[i * n + j]
+            );
         }
     }
 }
@@ -320,8 +358,9 @@ fn zooming_density_types_keeps_structure() {
             let zoomed = apply(&view, &params);
             let out = render(&zoomed);
 
-            let fed = out.iterations.iter().filter(|v| **v != 0).count();
-            let distinct: BTreeSet<u32> = out.iterations.iter().copied().collect();
+            let mass = density_mass(&out, &zoomed);
+            let fed = mass.iter().filter(|v| **v != 0).count();
+            let distinct: BTreeSet<u64> = mass.iter().copied().collect();
             assert!(
                 fed * 4 >= pixels,
                 "{fractal_type:?} : à ×1e{decade}, seuls {fed}/{pixels} pixels sont nourris"
@@ -365,7 +404,10 @@ fn density_sampling_domain_does_not_follow_the_view() {
         params.span_x = span_x;
         params.span_y = span_x * f64::from(H) / f64::from(W);
         let out = render(&params);
-        let nonzero = out.iterations.iter().filter(|v| **v != 0).count();
+        let nonzero = density_mass(&out, &params)
+            .iter()
+            .filter(|v| **v != 0)
+            .count();
         assert!(
             nonzero < pixels,
             "{fractal_type:?} en {center:?} (span {span_x}) : nappe uniforme sur \
@@ -386,7 +428,7 @@ fn antibuddhabrot_never_plots_outside_the_bounded_region() {
     params.span_y = 3.0;
     let out = render(&params);
     assert!(
-        out.iterations.iter().all(|v| *v == 0),
+        density_mass(&out, &params).iter().all(|v| *v == 0),
         "orbites prisonnières projetées hors du disque de capture"
     );
 }
@@ -408,7 +450,7 @@ fn default_density_view_samples_the_whole_canonical_domain() {
             "{fractal_type:?} : la vue par défaut n'est plus le domaine canonique"
         );
         let out = render(&params);
-        let distinct: BTreeSet<u32> = out.iterations.iter().copied().collect();
+        let distinct: BTreeSet<u64> = density_mass(&out, &params).iter().copied().collect();
         assert!(
             distinct.len() > 10,
             "{fractal_type:?} : vue par défaut dégénérée ({} valeurs)",
@@ -429,13 +471,14 @@ fn density_fill_by_zoom_diagnostic() {
         for decade in 0..9 {
             let stepped = apply(&view, &params);
             let out = render(&stepped);
-            let fed = out.iterations.iter().filter(|v| **v != 0).count();
-            let distinct: BTreeSet<u32> = out.iterations.iter().copied().collect();
+            let mass = density_mass(&out, &stepped);
+            let fed = mass.iter().filter(|v| **v != 0).count();
+            let distinct: BTreeSet<u64> = mass.iter().copied().collect();
             println!(
                 "{fractal_type:?} ×{:<10} span={:.2e} nourris={fed}/{} distinctes={}",
                 10u64.pow(decade),
                 stepped.span_x,
-                out.iterations.len(),
+                mass.len(),
                 distinct.len()
             );
             view.zoom_at(0.4, 0.55, 10.0);

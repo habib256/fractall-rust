@@ -948,12 +948,16 @@ impl Default for ColorParams {
     }
 }
 
-/// Échantillonnage sous-pixel. `jitter_scale` est un réglage utilisateur ; les
+/// Échantillonnage sous-pixel. `aa_samples` et `jitter_scale` sont persistés. Les
 /// deux autres champs portent l'ÉTAT TRANSITOIRE d'une passe d'anti-aliasing
 /// multi-sample, jamais sérialisé (`#[serde(skip)]`), et `aa_jitter` prime sur
 /// `aa_subpixel_offset` quand il est présent.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SamplingParams {
+    /// Number of samples in a saved RGB average. Older PNGs omit this field.
+    /// Rendering a single pass never interprets this as a request for more work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aa_samples: Option<u32>,
     /// Jitter scale for sub-pixel anti-aliasing in perturbation rendering.
     /// Inspired by rust-fractal-core: adds a small random offset to each pixel's
     /// position to reduce Moiré patterns and aliasing artifacts in deep zooms.
@@ -1545,6 +1549,7 @@ mod serde_tests {
             out_coloring_mode: OutColoringMode::Biomorphs,
         };
         p.sampling = SamplingParams {
+            aa_samples: None,
             jitter_scale: 0.625,
             // Transitoires : posés non-défaut EXPRÈS, ils ne doivent pas
             // survivre (cf. `transient_sampling_state_is_never_serialized`).

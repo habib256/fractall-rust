@@ -18,6 +18,7 @@
 
 pub mod job;
 pub mod nav;
+mod playback;
 pub mod timeline;
 pub mod timeline_state;
 
@@ -154,6 +155,7 @@ pub struct VideoStudioApp {
     resolution_idx: usize,
     output_dir: String,
     ffmpeg_available: bool,
+    png_sequence: bool,
 
     // --- Job vidéo (pattern render_cancel du générateur) ---
     job_rx: Option<mpsc::Receiver<VideoJobMsg>>,
@@ -206,7 +208,10 @@ pub struct VideoStudioApp {
     scrub_texture: Option<egui::TextureHandle>,
     scrub_label: String,
     scrub: timeline_state::ScrubState,
+    playback: playback::Playback,
+    frame_export: Option<std::thread::JoinHandle<Result<PathBuf, String>>>,
     /// Positions p(frame) de l'assembleur, cachées par (n, fps, vitesse).
+    preview_saved: bool,
     scrub_positions: Option<(String, Vec<f64>)>,
     /// Compteur bumpé à chaque job terminé : invalide le cache du worker de
     /// scrub (les maps sur disque ont pu changer).
@@ -219,7 +224,9 @@ impl VideoStudioApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         let p = default_params_for_type(FractalType::Mandelbrot, 800, 600);
         Self {
-            density:Default::default(),density_presentation:Default::default(),            view: HpView::new(p.center_x, p.center_y, p.span_x),
+            density: Default::default(),
+            density_presentation: Default::default(),
+            view: HpView::new(p.center_x, p.center_y, p.span_x),
             type_idx: 0,
             outcoloring_idx: 0,
             palette: p.color.color_mode,
@@ -240,6 +247,7 @@ impl VideoStudioApp {
             resolution_idx: 1, // 1280×720
             output_dir: job::default_output_dir(),
             ffmpeg_available: job::detect_ffmpeg(),
+            png_sequence: false,
             job_rx: None,
             job_cancel: Arc::new(AtomicBool::new(false)),
             job_running: false,
@@ -270,6 +278,9 @@ impl VideoStudioApp {
             scrub_texture: None,
             scrub_label: String::new(),
             scrub: Default::default(),
+            playback: Default::default(),
+            frame_export: None,
+            preview_saved: false,
             scrub_positions: None,
             generation: 0,
             status: "Navigate to the target (wheel = zoom, drag = pan) or drop a fractall PNG".into(),
@@ -397,7 +408,8 @@ impl VideoStudioApp {
 
     /// Adopte la cible d'un PNG fractall (métadonnées) ou d'une map .fmap.
     fn adopt_file(&mut self, path: &Path) {
-        let params: Result<FractalParams, String> = match path.extension().and_then(|e| e.to_str()) {
+        let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+        let params: Result<FractalParams, String> = match ext.as_deref() {
             Some("png") => load_png_metadata(path).map_err(|e| e.to_string()),
             Some("fmap") => load_fmap(path).map(|m| m.params).map_err(|e| e.to_string()),
             _ => Err("unrecognized format (fractall PNG or .fmap)".into()),
@@ -409,15 +421,12 @@ impl VideoStudioApp {
                 return;
             }
         };
-        // Type : adopté s'il fait partie de la famille supportée.
-        if let Some(idx) = STUDIO_TYPES.iter().position(|(_, t, _)| *t == params.fractal_type) {
-            self.type_idx = idx;
-        } else {
-            self.status = format!(
-                "Type {:?} not supported for video — target adopted with the current type",
-                params.fractal_type
-            );
-        }
+        let Some(idx) = STUDIO_TYPES.iter().position(|(_, t, _)| *t == params.fractal_type) else {
+            self.status = format!("Unsupported video type {:?}. Target unchanged.", params.fractal_type);
+            return;
+        };
+        self.close_scrub();
+        self.type_idx = idx;
         self.view = HpView {
             cx: params.center_x_hp.clone().unwrap_or_else(|| params.center_x.to_string()),
             cy: params.center_y_hp.clone().unwrap_or_else(|| params.center_y.to_string()),
@@ -434,7 +443,11 @@ impl VideoStudioApp {
         self.settings.iterations = params.iteration_max;
         self.orbit_cache = None;
         self.preview_dirty = true;
-        self.status = format!("Target adopted from {}", path.display());
+        self.status = if studio_outcoloring_index(params.color.out_coloring_mode).is_some() {
+            format!("Target adopted from {}", path.display())
+        } else {
+            format!("Loaded {} with Smooth. The original coloring is unavailable in the studio.", path.display())
+        };
     }
 
     fn target_view(&self) -> Result<TargetView, String> {
@@ -477,10 +490,11 @@ impl VideoStudioApp {
         let project = PathBuf::from(self.output_dir.trim());
         self.job_cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.job_cancel.clone();
+        let encode = self.ffmpeg_available && !self.png_sequence;
         self.job_rx = Some(if assemble_only {
-            job::spawn_assemble_only(manifest, project, self.ffmpeg_available, cancel)
+            job::spawn_assemble_only(manifest, project, encode, cancel)
         } else {
-            job::spawn_generate(manifest, project, self.ffmpeg_available, cancel)
+            job::spawn_generate(manifest, project, encode, cancel)
         });
         self.job_running = true;
         self.job_phase = if assemble_only { "Assembling…" } else { "Preparing…" }.into();
@@ -501,7 +515,7 @@ impl VideoStudioApp {
         self.job_total = None;
         self.tl_current = None;
         self.probed_dir = None;
-        self.scrub.close();
+        self.close_scrub();
     }
 
     fn drain_job_messages(&mut self) {
@@ -526,7 +540,8 @@ impl VideoStudioApp {
                     }
                 }
                 Ok(VideoJobMsg::Thumb {
-                    density,                    k,
+                    density,
+                    k,
                     w,
                     h,
                     fractal_type,
@@ -539,7 +554,8 @@ impl VideoStudioApp {
                     self.apply_thumb(
                         k as usize,
                         ThumbSlot::Channels {
-                            density,                            w,
+                            density,
+                            w,
                             h,
                             fractal_type,
                             color_space,
@@ -623,6 +639,8 @@ impl VideoStudioApp {
         self.probed_dir = Some(dir.clone());
         let dir_changed = self.scanned_dir != dir;
         if dir_changed {
+            self.preview_saved = false;
+            self.close_scrub();
             // Deux projets de même longueur partageraient sinon les mêmes
             // slots : les maps absentes du nouveau dossier resteraient
             // illustrées par les miniatures définitives de l'ancien.
@@ -651,7 +669,8 @@ impl VideoStudioApp {
         loop {
             match rx.try_recv() {
                 Ok(VideoJobMsg::Thumb {
-                    density,                    k,
+                    density,
+                    k,
                     w,
                     h,
                     fractal_type,
@@ -664,7 +683,8 @@ impl VideoStudioApp {
                     self.apply_thumb(
                         k as usize,
                         ThumbSlot::Channels {
-                            density,                            w,
+                            density,
+                            w,
                             h,
                             fractal_type,
                             color_space,
@@ -1015,7 +1035,7 @@ impl VideoStudioApp {
         self.preview_iters = iters;
         self.orbit_cache = None;
         self.preview_dirty = true;
-        self.scrub.close();
+        self.close_scrub();
         self.status = format!("Keyframe {k} preview — zoom e{:.1}", k as f64 * 2f64.log10());
     }
 
@@ -1039,12 +1059,9 @@ impl VideoStudioApp {
     /// Le manifest passé au worker = géométrie du PROJET (les maps sur
     /// disque) + couleurs/éclairage COURANTS (ce qu'un Ré-assembler produira).
     fn ensure_scrub_worker(&mut self) -> bool {
-        let Some(pm) = &self.project_manifest else {
-            return false;
-        };
         let dir = self.probed_dir.clone().unwrap_or_default();
         let fp = format!(
-            "{}|{}|{}|{:?}|{}|{}|{}|{}",
+            "{}|{}|{}|{:?}|{}|{}|{}|{:?}",
             dir,
             self.palette,
             self.color_repeat,
@@ -1052,16 +1069,10 @@ impl VideoStudioApp {
             self.current_outcoloring(),
             self.settings.lighting,
             self.settings.lighting_beta,
-            self.generation,
+            (self.generation, self.settings.palette_scroll, self.preview_saved),
         );
         if self.scrub_tx.is_none() || fp != self.scrub_fingerprint {
-            let mut m = pm.clone();
-            m.color.palette = self.palette;
-            m.color.color_repeat = self.color_repeat.max(1);
-            m.color.color_space = self.color_space;
-            m.color.outcoloring = self.current_outcoloring().to_string();
-            m.lighting.enable = self.settings.lighting;
-            m.lighting.beta = self.settings.lighting_beta;
+            let Some(m) = self.playback_manifest() else { return false; };
             let (tx, rx) = job::spawn_scrub_worker(PathBuf::from(dir), m);
             self.scrub_tx = Some(tx); // l'ancien Sender droppe → worker exit
             self.scrub_rx = Some(rx);
@@ -1079,72 +1090,96 @@ impl VideoStudioApp {
             return;
         };
         let n = pm.video.keyframes;
-        let fps = self.settings.fps.clamp(1, 120);
-        let vel = job::compiled_velocity(&self.settings, n);
-        let key = format!("{n}|{fps}|{vel}");
+        let fps = self.playback_fps();
+        let vel = if self.preview_saved {
+            pm.video.velocity.clone()
+        } else {
+            job::compiled_velocity(&self.settings, n)
+        };
+        let key = format!("{}|{fps}|{vel}|{}", pm.location.zoom, self.preview_saved);
         if self.scrub_positions.as_ref().is_some_and(|(k, _)| *k == key) {
             return;
         }
         let positions = Dynamic::parse(&vel)
             .ok()
-            .and_then(|d| crate::video::assemble::timeline(n, fps, &d).ok());
+            .and_then(|d| {
+                let depth = crate::video::target_depth(&pm.location.zoom).ok()?;
+                crate::video::assemble::timeline_to(depth, fps, &d).ok()
+            });
         self.scrub_positions = positions.map(|p| (key, p));
+        if self.scrub.active() {
+            if let Some((_, positions)) = &self.scrub_positions {
+                self.request_frame(self.playback.frame.min(positions.len() - 1));
+            } else {
+                self.close_scrub();
+            }
+        }
     }
 
     /// Demande la frame de scrub à la position `p` (keyframe fractionnaire).
     fn start_scrub(&mut self, p: f64) {
-        let version = self.scrub.start(p);
-        // Libellé temporel : frame la plus proche de p dans la timeline réelle.
-        let fps = self.settings.fps.clamp(1, 120) as f64;
-        let mut frame_idx = 0usize;
-        let mut last_frame = 0usize;
+        self.playback.next = None;
         if let Some((_, positions)) = &self.scrub_positions {
-            last_frame = positions.len().saturating_sub(1);
-            frame_idx = nearest_position_index(positions, p);
-            self.scrub_label = format!(
-                "Frame {idx}/{} · t = {} · p = {p:.2}",
-                positions.len().saturating_sub(1),
-                fmt_duration(frame_idx as f64 / fps),
-                idx = frame_idx,
-            );
+            self.request_frame(nearest_position_index(positions, p));
         } else {
-            self.scrub_label = format!("p = {p:.2}");
+            self.status = "No video timeline available. Generate the project first.".into();
         }
-        if self.ensure_scrub_worker() {
-            let (w, h) = self.panel_size;
-            if let Some(tx) = &self.scrub_tx {
-                let _ = tx.send(ScrubRequest {
-                    p,
-                    palette_offset: if self.settings.palette_scroll {
-                        if last_frame == 0 {
-                            0.0
-                        } else {
-                            self.settings.palette_cycles * frame_idx as f64 / last_frame as f64
-                        }
-                    } else {
-                        0.0
-                    },
-                    out_w: w.max(64),
-                    out_h: h.max(48),
-                    version,
-                });
-            }
+    }
+
+    fn request_frame(&mut self, frame: usize) {
+        let Some((_, positions)) = &self.scrub_positions else { return };
+        let Some(&p) = positions.get(frame) else { return };
+        let last = positions.len() - 1;
+        let fps = self.playback_fps() as f64;
+        let time = frame as f64 / fps;
+        self.scrub_label = format!("Frame {frame}/{last} · {time:.3} s · p = {p:.3}");
+        self.playback.frame = frame;
+        self.playback.complete = false;
+        let version = self.scrub.start(p);
+        if !self.ensure_scrub_worker() {
+            self.close_scrub();
+            return;
+        }
+        let m = self.project_manifest.as_ref().unwrap();
+        let (w, h) = playback::fit(self.panel_size, (m.image.width, m.image.height));
+        let palette_offset = if self.preview_saved {
+            m.dynamics.palette_offset.as_deref()
+                .and_then(|spec| Dynamic::parse(spec).ok())
+                .map_or(m.color.palette_offset, |curve| curve.eval(time))
         } else {
-            self.scrub_label = "No rendered project in this folder — run Generate".into();
+            self.playback_offset(last, fps)
+                .and_then(|spec| Dynamic::parse(&spec).ok())
+                .map_or(0.0, |curve| curve.eval(time))
+        };
+        let req = ScrubRequest { p, palette_offset, out_w: w, out_h: h, version };
+        self.playback.waiting = self.scrub_tx.as_ref().is_some_and(|tx| tx.send(req).is_ok());
+        if !self.playback.waiting {
+            self.close_scrub();
+            self.status = "Video preview stopped. Check the project settings.".into();
         }
     }
 
     fn drain_scrub_replies(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.scrub_rx else { return };
         let mut latest = None;
-        while let Ok(reply) = rx.try_recv() {
-            latest = Some(reply);
+        loop {
+            match rx.try_recv() {
+                Ok(reply) => latest = Some(reply),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.close_scrub();
+                    self.status = "Video preview stopped. Check the project settings.".into();
+                    return;
+                }
+            }
         }
         match latest {
             Some(ScrubReply::Frame { rgb, w, h, version, missing_next }) => {
                 if !self.scrub.accepts(version) {
                     return; // réponse périmée (drag depuis)
                 }
+                self.playback.waiting = false;
+                self.playback.complete = !missing_next;
                 let img = egui::ColorImage::from_rgb([w as usize, h as usize], &rgb);
                 match &mut self.scrub_texture {
                     Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
@@ -1157,15 +1192,16 @@ impl VideoStudioApp {
                     }
                 }
                 if missing_next {
-                    self.scrub_label.push_str("  (next keyframe not rendered yet)");
+                    self.scrub_label.push_str("  (next keyframe missing or outdated)");
                 }
             }
-            Some(ScrubReply::Missing { k, version }) => {
-                if self.scrub.accepts(version) {
-                    self.scrub_label = format!("Keyframe {k} not rendered yet — Generate will produce it");
-                }
+            Some(ScrubReply::Missing { k, version }) if self.scrub.accepts(version) => {
+                self.playback.waiting = false;
+                self.playback.next = None;
+                self.scrub_texture = None;
+                self.scrub_label = format!("Keyframe {k} missing or outdated — use Generate");
             }
-            None => {}
+            Some(ScrubReply::Missing { .. }) | None => {}
         }
     }
 
@@ -1337,7 +1373,13 @@ impl VideoStudioApp {
         });
         // Glyphes limités aux polices egui par défaut (✓/→/🔁 = carrés).
         if self.ffmpeg_available {
-            ui.label("ffmpeg detected: output video.mp4");
+            ui.add_enabled_ui(!self.job_running, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Output");
+                    ui.radio_value(&mut self.png_sequence, false, "MP4");
+                    ui.radio_value(&mut self.png_sequence, true, "PNG sequence");
+                });
+            });
         } else {
             ui.colored_label(egui::Color32::YELLOW, "ffmpeg not found: output PNG frames");
         }
@@ -1354,16 +1396,15 @@ impl VideoStudioApp {
                 &velocity,
                 self.settings.width,
                 self.settings.height,
-                self.settings.supersample,
+                if matches!(t.type_id, 16 | 24 | 33) { 1 } else { self.settings.supersample },
             ) {
                 Ok(e) => {
                     ui.label(format!("Target zoom: {}", self.zoom_label()));
-                    ui.label(format!(
-                        "{} keyframes ({} maps, ~{} MB raw)",
-                        e.keyframes,
-                        e.maps,
-                        e.map_bytes / 1_000_000
-                    ));
+                    if matches!(t.type_id, 16 | 24 | 33) {
+                        ui.label(format!("{} histogram maps", e.maps));
+                    } else {
+                        ui.label(format!("{} maps (~{} MB raw)", e.maps, e.map_bytes / 1_000_000));
+                    }
                     ui.label(format!(
                         "{} frames — duration {}:{:04.1}",
                         e.frames,
@@ -1404,7 +1445,7 @@ impl VideoStudioApp {
                 self.cancel_requested = true;
             }
         } else {
-            let ready = !self.output_dir.trim().is_empty();
+            let ready = !self.output_dir.trim().is_empty() && self.frame_export.is_none();
             ui.horizontal(|ui| {
                 if ui.add_enabled(ready, egui::Button::new("🎬 Generate")).clicked() {
                     self.start_job(false);
@@ -1447,8 +1488,14 @@ impl VideoStudioApp {
             return;
         };
         let n = total.saturating_sub(1);
+        let previous = (self.tl_stamp, self.playback.palette);
         self.ensure_timeline(total as usize);
+        self.playback.palette = (self.settings.palette_scroll, self.settings.palette_cycles.to_bits());
+        if !self.preview_saved && self.scrub.active() && previous != (self.tl_stamp, self.playback.palette) {
+            self.request_frame(self.playback.frame);
+        }
         self.refresh_scrub_positions();
+        self.playback_controls(ui);
 
         // Bandeau de désynchronisation : les miniatures appartiennent au
         // PROJET sur disque ; si le CENTRE de la vue a divergé, le dire.
@@ -1756,9 +1803,9 @@ impl VideoStudioApp {
         if pw.abs_diff(w) > 24 || ph.abs_diff(h) > 24 {
             self.panel_size = (w, h);
             self.preview_dirty = true;
-        } else if self.panel_size == (0, 0) {
-            self.panel_size = (w, h);
-            self.preview_dirty = true;
+            if self.scrub.active() {
+                self.request_frame(self.playback.frame);
+            }
         }
 
         let rect = ui.available_rect_before_wrap();
@@ -1769,10 +1816,13 @@ impl VideoStudioApp {
         // (clic, glisser, molette) rend la main à la preview live.
         if self.scrub.active() {
             if let Some(tex) = &self.scrub_texture {
-                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                    ui.add(egui::Image::new(tex).fit_to_exact_size(rect.size()));
-                });
-            } else {
+                let size = tex.size_vec2();
+                let scale = (rect.width() / size.x).min(rect.height() / size.y);
+                let fitted = egui::Rect::from_center_size(rect.center(), size * scale);
+                ui.painter().image(tex.id(), fitted,
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0,1.0)),
+                    egui::Color32::WHITE);
+            } else if self.playback.waiting {
                 ui.put(rect, egui::Spinner::new());
             }
             let painter = ui.painter_at(rect);
@@ -1791,7 +1841,7 @@ impl VideoStudioApp {
             );
             let wheel = ui.ctx().input(|i| i.smooth_scroll_delta.y) != 0.0;
             if response.clicked() || response.dragged() || (response.hovered() && wheel) {
-                self.scrub.close();
+                self.close_scrub();
             }
             return;
         }
@@ -1846,6 +1896,7 @@ impl eframe::App for VideoStudioApp {
         self.drain_scan_messages();
         self.drain_first_thumb();
         self.drain_scrub_replies(ctx);
+        self.poll_frame_export(ctx);
         self.drain_preview_messages(ctx);
 
         // Drag-and-drop : PNG fractall ou .fmap → adoption de la cible.

@@ -132,6 +132,7 @@ pub fn render_request(
     let RenderRequest {
         params,
         cancel,
+        compact_orbits,
         progressive_reuse,
         xaos,
         tiles,
@@ -242,6 +243,7 @@ pub fn render_request(
                     reuse,
                     xaos,
                     tiles,
+                    compact_orbits,
                     Some(orbit_cache),
                 );
             }
@@ -252,7 +254,7 @@ pub fn render_request(
     if params.engine.use_gmp {
         return render_escape_time_gmp_cancellable_with_reuse(params, cancel, reuse, xaos, tiles);
     }
-    render_escape_time_f64_cancellable_with_reuse(params, cancel, reuse, xaos, tiles, None)
+    render_escape_time_f64_cancellable_with_reuse(params, cancel, reuse, xaos, tiles, compact_orbits, None)
 }
 
 /// Calcule le niveau de zoom à partir des paramètres.
@@ -328,7 +330,7 @@ fn render_escape_time_f64_cancellable(
     params: &FractalParams,
     cancel: &Arc<AtomicBool>,
 ) -> Option<RenderOutput> {
-    render_escape_time_f64_cancellable_with_reuse(params, cancel, None, None, None, None)
+    render_escape_time_f64_cancellable_with_reuse(params, cancel, None, None, None, false, None)
 }
 
 /// Phase unique à itérer par lots sur le path f64 standard, ou `None` quand le
@@ -358,6 +360,7 @@ fn render_escape_time_f64_cancellable_with_reuse(
     reuse: Option<ReuseData<'_>>,
     xaos: Option<&XaosMap>,
     tiles: Option<&TileOpts>,
+    compact_orbits: bool,
     // Cache d'orbite du dispatcher : la correction de fiabilité par
     // perturbation y lit / range sa référence (cf. `std_reliability::correct_std_pixels_cached`).
     orbit_cache: Option<&mut Option<Arc<ReferenceOrbitCache>>>,
@@ -525,7 +528,12 @@ fn render_escape_time_f64_cancellable_with_reuse(
                     *iter = iteration;
                     *z = z_final;
                     if let Some(row) = orbit_row.as_deref_mut() {
-                        row[di] = orbit;
+                        row[di] = if compact_orbits {
+                            orbit.filter(|_| iteration < params.iteration_max)
+                                .map(OrbitData::reduce_for_color)
+                        } else {
+                            orbit
+                        };
                     }
                     if let Some(row) = dist_row.as_deref_mut() {
                         row[di] = distance.unwrap_or(f64::INFINITY);
@@ -582,6 +590,9 @@ fn render_escape_time_f64_cancellable_with_reuse(
                     it_rows[dj as usize][di as usize] = batch_iter[k];
                     z_rows[dj as usize][di as usize] = batch_z[k];
                 }
+            }
+            if let Some(report) = tiles.and_then(|t| t.progress) {
+                report(tw * th);
             }
             if let Some(sink) = sink {
                 sink(TileUpdate {
@@ -874,6 +885,9 @@ fn render_escape_time_gmp_cancellable_with_reuse(
                     *z = complex_to_complex64(&z_final);
                 }
             }
+            if let Some(report) = tiles.and_then(|t| t.progress) {
+                report(tw * th);
+            }
             if let Some(sink) = sink {
                 sink(TileUpdate {
                     x0,
@@ -1103,6 +1117,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn compact_orbits_recolor_like_complete_trajectories() {
+        use crate::fractal::OutColoringMode;
+        use crate::io::png::colorize_output;
+        let mut p = small_mandelbrot(53, 31);
+        p.channels.enable_orbit_traps = true;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let full = render_with_tiles(&p, None);
+        let reduced = render_request(
+            RenderRequest::new(&p, &cancel).with_compact_orbits(),
+            &mut None,
+        ).unwrap();
+        assert!(full.orbits.iter().flatten().any(|o| o.points.len() > 5));
+        assert!(reduced.orbits.iter().flatten().any(|o| !o.is_empty()));
+        assert!(reduced.orbits.iter().flatten().all(|o| o.points.capacity() == 0));
+        for mode in [OutColoringMode::OrbitTraps, OutColoringMode::Wings] {
+            p.color.out_coloring_mode = mode;
+            assert_eq!(colorize_output(&p, &full).unwrap(), colorize_output(&p, &reduced).unwrap());
+        }
+    }
+
     /// G10.5 : l'ordre des tuiles ne change pas les pixels — un rendu avec
     /// priorité coin == priorité centre == sans opts, bit-exact. Dimensions
     /// non multiples de la tuile pour couvrir les bords.
@@ -1112,6 +1147,7 @@ mod tests {
         let base = render_with_tiles(&params, None);
         for prio in [(0.0, 0.0), (1.0, 1.0), (0.13, 0.87)] {
             let opts = TileOpts {
+            progress: None,
                 priority: prio,
                 sink: None,
             };
@@ -1186,6 +1222,7 @@ mod tests {
             collected.lock().unwrap().push(u);
         };
         let opts = TileOpts {
+            progress: None,
             priority: (0.5, 0.5),
             sink: Some(&sink),
         };
@@ -1228,6 +1265,7 @@ mod tests {
         };
         let prio = (0.0f64, 0.0f64);
         let opts = TileOpts {
+            progress: None,
             priority: prio,
             sink: Some(&sink),
         };

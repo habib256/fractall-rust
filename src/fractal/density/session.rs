@@ -30,6 +30,43 @@ pub struct DensityOutput {
     /// Calculation identity excludes presentation and additional budget.
     pub identity: String,
 }
+
+/// Exact 99.9th percentile over nonzero masses. The desired value is among
+/// the largest ceil(pixel_count / 1000) + 1 samples even if every bin is
+/// occupied. Periodically discard the smaller values instead of allocating
+/// a second full plane. Retain duplicates at the selection boundary.
+fn exposure_reference(plane: &[u64]) -> f64 {
+    let keep = plane.len().div_ceil(1000) + 1;
+    let limit = (keep * 2).max(8192).min(plane.len());
+    let mut top = Vec::with_capacity(limit);
+    let mut cutoff = 0;
+    let mut count = 0usize;
+    for &mass in plane {
+        if mass == 0 {
+            continue;
+        }
+        count += 1;
+        // Already holding at least `keep` values at or above this cutoff.
+        if mass <= cutoff {
+            continue;
+        }
+        if top.len() == limit {
+            let start = limit - keep;
+            cutoff = *top.select_nth_unstable(start).1;
+            top.copy_within(start.., 0);
+            top.truncate(keep);
+        }
+        top.push(mass);
+    }
+    if count == 0 {
+        return 1.0;
+    }
+    // Preserve the original floating-point rank calculation exactly.
+    let rank = ((count - 1) as f64 * 0.999) as usize;
+    let discarded = count - top.len();
+    *top.select_nth_unstable(rank - discarded).1 as f64
+}
+
 impl DensityOutput {
     pub fn validate(&self) -> Result<(), String> {
         let n = (self.width as usize)
@@ -49,70 +86,62 @@ impl DensityOutput {
     pub fn references(&self) -> Vec<f64> {
         self.channels
             .iter()
-            .map(|c| {
-                let mut positive: Vec<u64> = c.iter().copied().filter(|v| *v > 0).collect();
-                if positive.is_empty() {
-                    return 1.0;
-                }
-                let rank = ((positive.len() - 1) as f64 * 0.999) as usize;
-                *positive.select_nth_unstable(rank).1 as f64
-            })
+            .map(|c| exposure_reference(c))
             .collect()
     }
     pub fn colorize(&self, params: &FractalParams) -> Result<Vec<u8>, String> {
         self.validate()?;
         let settings = &params.density_presentation;
         settings.validate(self.channels.len())?;
-        if !settings.gamma.is_finite() || settings.gamma <= 0.0 || !settings.exposure.is_finite() {
-            return Err("density exposure must be finite and gamma positive".into());
-        }
         let mut refs = settings
             .locked_reference
             .clone()
             .unwrap_or_else(|| self.references());
-        if refs.len() != self.channels.len() || refs.iter().any(|v| !v.is_finite() || *v <= 0.0) {
-            return Err("invalid density exposure reference".into());
-        }
         if settings.common_exposure {
             let max = refs.iter().copied().fold(0.0, f64::max);
             refs.fill(max);
         }
-        let mut amplitudes: Vec<f64> = self
-            .channels
-            .iter()
-            .zip(&refs)
-            .map(|(c, r)| {
-                let count = c.iter().filter(|v| **v > 0).count();
-                let mean = c.iter().map(|v| *v as f64).sum::<f64>() / count.max(1) as f64;
-                (r / mean.max(1.0)).clamp(4.0, 1e6)
-            })
-            .collect();
-        if settings.common_exposure {
-            let count = self
-                .channels
-                .iter()
-                .flatten()
-                .filter(|v| **v > 0)
-                .count()
-                .max(1);
-            let mean = self
-                .channels
-                .iter()
-                .flatten()
-                .map(|v| *v as f64)
-                .sum::<f64>()
-                / count as f64;
-            amplitudes.fill((refs[0] / mean.max(1.0)).clamp(4.0, 1e6));
+        // Keep the original summation order for bit-identical tone mapping.
+        // Linear display needs no histogram scan for log compression.
+        let mut amplitudes = [1.0_f64; 3];
+        if settings.logarithmic {
+            let amplitude = |planes: &[Vec<u64>], reference: f64| {
+                let mut count = 0usize;
+                let mut sum = 0.0;
+                for &mass in planes.iter().flatten() {
+                    count += usize::from(mass != 0);
+                    sum += mass as f64;
+                }
+                let mean = sum / count.max(1) as f64;
+                (reference / mean.max(1.0)).clamp(4.0, 1e6)
+            };
+            if settings.common_exposure {
+                amplitudes.fill(amplitude(&self.channels, refs[0]));
+            } else {
+                for (i, plane) in self.channels.iter().enumerate() {
+                    amplitudes[i] = amplitude(std::slice::from_ref(plane), refs[i]);
+                }
+            }
         }
+        let denominators = amplitudes.map(f64::ln_1p);
+        let exposure = settings.exposure.exp2();
+        let exponent = 1.0 / settings.gamma;
         let tone = |c: usize, i: usize| {
-            let v =
-                (self.channels[c][i] as f64 / refs[c] * settings.exposure.exp2()).clamp(0.0, 1.0);
+            let mass = self.channels[c][i];
+            if mass == 0 {
+                return 0.0;
+            }
+            let v = (mass as f64 / refs[c] * exposure).clamp(0.0, 1.0);
             let v = if settings.logarithmic {
-                (v * amplitudes[c]).ln_1p() / amplitudes[c].ln_1p()
+                (v * amplitudes[c]).ln_1p() / denominators[c]
             } else {
                 v
             };
-            v.powf(1.0 / settings.gamma)
+            if exponent == 1.0 {
+                v
+            } else {
+                v.powf(exponent)
+            }
         };
         let mut rgb = vec![0; self.width as usize * self.height as usize * 3];
         rgb.par_chunks_mut(3).enumerate().for_each(|(i, p)| {
@@ -140,17 +169,43 @@ struct SavedChain {
     #[serde(default)]
     hits: u32,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct DensitySession {
     pub params: FractalParams,
     pub output: DensityOutput,
     pub use_mpc: bool,
     pub metropolis: bool,
+    /// Absolute finite target when saved mid-render. Older files omit it.
+    #[serde(default)]
+    pub resume_target: Option<u64>,
     /// Annealing stage followed by one burn-in stage, then measurement.
     phase: usize,
     stages: usize,
     chains: Vec<Option<SavedChain>>,
     rngs: Vec<ChainRng>,
+}
+
+// A GUI save may override presentation and budget while the worker keeps
+// accumulating. Borrow all large data from the immutable preview snapshot.
+#[derive(Serialize)]
+struct Checkpoint<'a> {
+    params: &'a FractalParams,
+    output: &'a DensityOutput,
+    use_mpc: bool,
+    metropolis: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resume_target: Option<u64>,
+    phase: usize,
+    stages: usize,
+    chains: &'a [Option<SavedChain>],
+    rngs: &'a [ChainRng],
+}
+
+impl Serialize for DensitySession {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.checkpoint(&self.params, self.resume_target)
+            .serialize(serializer)
+    }
 }
 
 fn spec(params: &FractalParams) -> OrbitSpec {
@@ -226,6 +281,41 @@ fn chain_samples(start: u64, budget: u64, id: usize) -> usize {
 }
 
 impl DensitySession {
+    /// Record the work actually displayed, including refinements and the
+    /// resolved sampler choice, in screenshots, maps and copied commands.
+    pub fn image_params(&self) -> FractalParams {
+        let mut params = self.params.clone();
+        self.set_image_budget(&mut params);
+        params
+    }
+
+    pub(crate) fn set_image_budget(&self, params: &mut FractalParams) {
+        params.density.budget = self.output.counters.proposals;
+        params.density.regime = if self.metropolis {
+            DensityRegime::Metropolis
+        } else {
+            DensityRegime::Uniform
+        };
+    }
+
+    pub(crate) fn checkpoint<'a>(
+        &'a self,
+        params: &'a FractalParams,
+        resume_target: Option<u64>,
+    ) -> impl Serialize + 'a {
+        Checkpoint {
+            params,
+            output: &self.output,
+            use_mpc: self.use_mpc,
+            metropolis: self.metropolis,
+            resume_target,
+            phase: self.phase,
+            stages: self.stages,
+            chains: &self.chains,
+            rngs: &self.rngs,
+        }
+    }
+
     pub fn new(params: &FractalParams, use_mpc: bool) -> Result<Self, String> {
         if !is_density(params.fractal_type) {
             return Err(
@@ -299,6 +389,7 @@ impl DensitySession {
             },
             use_mpc,
             metropolis,
+            resume_target: None,
             phase: 0,
             stages: (geometry
                 .cover_x
@@ -368,12 +459,16 @@ impl DensitySession {
         if self.params.density.budget > 0 {
             self.params.density.budget
         } else {
-            let pixels = self.params.width as usize * self.params.height as usize;
-            if self.output.channels.len() == 3 {
-                crate::fractal::buddhabrot::nebula_budget(pixels) as u64
-            } else {
-                crate::fractal::buddhabrot::escape_time_budget(pixels) as u64
-            }
+            self.default_budget()
+        }
+    }
+
+    pub(crate) fn default_budget(&self) -> u64 {
+        let pixels = self.params.width as usize * self.params.height as usize;
+        if self.output.channels.len() == 3 {
+            crate::fractal::buddhabrot::nebula_budget(pixels) as u64
+        } else {
+            crate::fractal::buddhabrot::escape_time_budget(pixels) as u64
         }
     }
     pub fn contributing_chains(&self) -> usize {
@@ -412,6 +507,17 @@ impl DensitySession {
         duration: Option<std::time::Duration>,
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), String> {
+        self.accumulate_with_progress(budget, duration, cancel, |_| Ok(()))
+    }
+
+    /// The observer only sees committed batches, including warmup stages.
+    pub fn accumulate_with_progress(
+        &mut self,
+        budget: u64,
+        duration: Option<std::time::Duration>,
+        cancel: &Arc<AtomicBool>,
+        mut observer: impl FnMut(&Self) -> Result<(), String>,
+    ) -> Result<(), String> {
         let start = std::time::Instant::now();
         let target = self
             .output
@@ -419,12 +525,19 @@ impl DensitySession {
             .proposals
             .checked_add(budget)
             .ok_or("density budget overflow")?;
+        if budget > 0 {
+            self.resume_target = (target != u64::MAX).then_some(target);
+        }
         while self.output.counters.proposals < target {
             if duration.is_some_and(|d| start.elapsed() >= d)
                 || !self.advance(target - self.output.counters.proposals, cancel)?
             {
                 break;
             }
+            if self.output.counters.proposals == target {
+                self.resume_target = None;
+            }
+            observer(self)?;
         }
         Ok(())
     }
@@ -469,17 +582,22 @@ impl DensitySession {
         } else {
             1.0
         };
-        let mut density = Density::new(
-            self.output.channels.len(),
-            self.params.width as usize,
-            self.params.height as usize,
-        );
-        density.filter = self.params.density.filter;
-        density.thresholds = self.params.density.nebula_thresholds;
+        // Warmup only scores trajectories. No deposits, allocation or full-frame
+        // merge are needed until measurement starts.
+        let density = (!warmup).then(|| {
+            let mut d = Density::new(
+                self.output.channels.len(),
+                self.params.width as usize,
+                self.params.height as usize,
+            );
+            d.filter = self.params.density.filter;
+            d.thresholds = self.params.density.nebula_thresholds;
+            d
+        });
         let mut rngs = self.rngs.clone();
         let mut states: Vec<Option<ChainState<S::Point>>> = self
             .chains
-            .iter()
+            .par_iter()
             .map(|saved| -> Result<_, String> {
                 let Some(saved) = saved else { return Ok(None) };
                 let point = sampler.load_point(&saved.point)?;
@@ -524,14 +642,13 @@ impl DensitySession {
                         rng,
                         state,
                         &mut path,
-                        if warmup {
-                            None
-                        } else {
-                            Some((&density, single, id / 32))
-                        },
+                        density
+                            .as_ref()
+                            .map(|d| (d, single as fn(u32) -> u32, id / 32)),
                         cancel,
                     )
                 } else {
+                    let density = density.as_ref().expect("uniform sampling has no warmup");
                     let mut stats = (0, 0, 0);
                     for _ in 0..chain_samples(start, budget, id) {
                         if cancel.load(Ordering::Relaxed) {
@@ -561,20 +678,22 @@ impl DensitySession {
         if cancel.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        if density.overflow.load(Ordering::Relaxed) {
-            return Err("density accumulator overflow".into());
-        }
-        // Preflight every addition so overflow also leaves the session untouched.
-        for (dst, src) in self
-            .output
-            .channels
-            .iter()
-            .chain(&self.output.groups)
-            .zip(density.channels.iter().chain(&density.groups))
-        {
-            for (a, b) in dst.iter().zip(src) {
-                a.checked_add(b.load(Ordering::Relaxed))
-                    .ok_or("density accumulator overflow")?;
+        if let Some(density) = &density {
+            if density.overflow.load(Ordering::Relaxed) {
+                return Err("density accumulator overflow".into());
+            }
+            // Preflight every addition so overflow also leaves the session untouched.
+            for (dst, src) in self
+                .output
+                .channels
+                .iter()
+                .chain(&self.output.groups)
+                .zip(density.channels.iter().chain(&density.groups))
+            {
+                for (a, b) in dst.iter().zip(src) {
+                    a.checked_add(b.load(Ordering::Relaxed))
+                        .ok_or("density accumulator overflow")?;
+                }
             }
         }
         let total = stats
@@ -616,15 +735,17 @@ impl DensitySession {
             })
             .collect();
         self.rngs = rngs;
-        for (dst, src) in self
-            .output
-            .channels
-            .iter_mut()
-            .chain(&mut self.output.groups)
-            .zip(density.channels.into_iter().chain(density.groups))
-        {
-            for (a, b) in dst.iter_mut().zip(src) {
-                *a += b.into_inner();
+        if let Some(density) = density {
+            for (dst, src) in self
+                .output
+                .channels
+                .iter_mut()
+                .chain(&mut self.output.groups)
+                .zip(density.channels.into_iter().chain(density.groups))
+            {
+                for (a, b) in dst.iter_mut().zip(src) {
+                    *a += b.into_inner();
+                }
             }
         }
         self.output.counters = counters;
@@ -759,14 +880,16 @@ impl DensitySession {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_snapshot(&self.params)
+    }
+
+    pub(crate) fn validate_snapshot(&self, params: &FractalParams) -> Result<(), String> {
         self.output.validate()?;
-        self.params.density.validate()?;
-        self.params
+        params.density.validate()?;
+        params
             .density_presentation
             .validate(self.output.channels.len())?;
-        if self.output.identity
-            != calculation_identity(&self.params, self.use_mpc, self.metropolis)?
-        {
+        if self.output.identity != calculation_identity(params, self.use_mpc, self.metropolis)? {
             return Err("density calculation identity mismatch".into());
         }
         if self.rngs.iter().any(|r| r.state == 0) {
@@ -819,6 +942,54 @@ mod tests {
         }
         p
     }
+    #[test]
+    fn bounded_exposure_selection_matches_full_sort() {
+        for n in [0, 1, 999, 1000, 1001, 8191, 8192, 8193, 65537, 250_003] {
+            let mut plane: Vec<u64> = (0..n as u64).collect();
+            for pattern in 0..5 {
+                match pattern {
+                    0 => {}
+                    1 => plane.reverse(),
+                    2 => plane.fill(u64::MAX),
+                    3 => {
+                        for (i, v) in plane.iter_mut().enumerate() {
+                            *v = if i % 3 == 0 { 0 } else { (i as u64 * 7919) % 4093 };
+                        }
+                    }
+                    _ => plane.fill(0),
+                }
+                let mut sorted: Vec<_> = plane.iter().copied().filter(|&v| v != 0).collect();
+                sorted.sort_unstable();
+                let expected = if sorted.is_empty() {
+                    1.0
+                } else {
+                    sorted[((sorted.len() - 1) as f64 * 0.999) as usize] as f64
+                };
+                assert_eq!(exposure_reference(&plane), expected, "n={n}, pattern={pattern}");
+            }
+        }
+    }
+
+    #[test]
+    fn observer_failure_leaves_a_resumable_committed_batch() {
+        let p = params(FractalType::Buddhabrot, DensityRegime::Uniform);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut split = DensitySession::new(&p, false).unwrap();
+        let mut whole = split.clone();
+        let err = split
+            .accumulate_with_progress(3123, None, &cancel, |session| {
+                assert_eq!(session.output.counters.proposals, BATCH);
+                Err("write failed".into())
+            })
+            .unwrap_err();
+        assert_eq!(err, "write failed");
+        assert_eq!(split.resume_target, Some(3123));
+        split.accumulate(3123 - BATCH, None, &cancel).unwrap();
+        whole.accumulate(3123, None, &cancel).unwrap();
+        assert_eq!(split.resume_target, None);
+        assert_eq!(split.output, whole.output);
+    }
+
     #[test]
     fn split_resume_and_thread_counts_are_exact_for_every_family_and_regime() {
         for t in [
@@ -901,6 +1072,9 @@ mod tests {
         let mut s = DensitySession::new(&p, true).unwrap();
         let before = serde_json::to_vec(&s).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
+        // Measure the cancellation path independently of long renders
+        // queued by other tests on the process-wide Rayon pool.
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         let c = cancel.clone();
         let worker = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -909,8 +1083,8 @@ mod tests {
             requested
         });
         let start = std::time::Instant::now();
-        assert!(!s.advance(1024, &cancel).unwrap());
-        let requested=worker.join().unwrap();
+        assert!(!pool.install(|| s.advance(1024, &cancel)).unwrap());
+        let requested = worker.join().unwrap();
         println!("MPC cancellation response: {:.3} ms",requested.elapsed().as_secs_f64()*1000.0);
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
         assert_eq!(before, serde_json::to_vec(&s).unwrap());

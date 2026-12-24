@@ -47,6 +47,7 @@ pub fn default_params_for_type(fractal_type: FractalType, width: u32, height: u3
             out_coloring_mode: OutColoringMode::Smooth,
         },
         sampling: SamplingParams {
+            aa_samples: None,
             jitter_scale: 0.0,
             aa_subpixel_offset: [0.0, 0.0],
             aa_jitter: None,

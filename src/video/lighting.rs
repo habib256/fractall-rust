@@ -35,7 +35,11 @@ fn height(iter: u32, z: Complex64, iter_max: u32) -> f64 {
     let nu = if norm > 1.0 {
         // ν = n + 1 − ln(ln|z|)/ln 2 (même forme que le smooth coloring).
         let v = iter as f64 + 1.0 - (norm.ln().ln() / std::f64::consts::LN_2);
-        if v.is_finite() { v.max(0.0) } else { iter as f64 }
+        if v.is_finite() {
+            v.max(0.0)
+        } else {
+            iter as f64
+        }
     } else {
         iter as f64
     };
@@ -58,51 +62,90 @@ pub fn shade_rgb(
     alpha_deg: f64,
     beta_deg: f64,
 ) {
-    assert_eq!(rgb.len(), width * height_px * 3);
+    let factors = shade_factors(
+        iterations, zs, width, height_px, iter_max, alpha_deg, beta_deg,
+    );
+    apply_shading(rgb, &factors);
+}
+
+pub(super) fn apply_shading(rgb: &mut [u8], factors: &[f64]) {
+    use rayon::prelude::*;
+    assert_eq!(rgb.len(), factors.len() * 3);
+    rgb.par_chunks_mut(3 * 4096)
+        .zip(factors.par_chunks(4096))
+        .for_each(|(bytes, weights)| {
+            for (pixel, &shade) in bytes.as_chunks_mut::<3>().0.iter_mut().zip(weights) {
+                for channel in pixel {
+                    *channel = (f64::from(*channel) * shade).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        });
+}
+
+/// These factors do not depend on the palette. Build them in parallel
+/// bands, keeping just three height rows per active worker.
+pub(super) fn shade_factors(
+    iterations: &[u32],
+    zs: &[Complex64],
+    width: usize,
+    height_px: usize,
+    iter_max: u32,
+    alpha_deg: f64,
+    beta_deg: f64,
+) -> Vec<f64> {
+    use rayon::prelude::*;
     assert_eq!(iterations.len(), width * height_px);
     assert_eq!(zs.len(), width * height_px);
     if width < 2 || height_px < 2 {
-        return;
+        return vec![1.0; width * height_px];
     }
-
-    // Champ de hauteur.
-    let h: Vec<f64> = iterations
-        .iter()
-        .zip(zs.iter())
-        .map(|(&it, &z)| height(it, z, iter_max))
-        .collect();
 
     let (sin_a, cos_a) = alpha_deg.to_radians().sin_cos();
     let (sin_b, cos_b) = beta_deg.to_radians().sin_cos();
     // Direction de la lumière (unitaire), repère visuel y vers le HAUT.
     let (lx, ly, lz) = (cos_a * cos_b, sin_a * cos_b, sin_b);
 
-    use rayon::prelude::*;
-    rgb.par_chunks_mut(width * 3)
+    const BAND: usize = 48;
+    let mut factors = vec![0.0; width * height_px];
+    factors
+        .par_chunks_mut(width * BAND)
         .enumerate()
-        .for_each(|(j, row)| {
-            for i in 0..width {
-                // Différences centrées, bords clampés.
-                let xl = h[j * width + i.saturating_sub(1)];
-                let xr = h[j * width + (i + 1).min(width - 1)];
-                let yu = h[j.saturating_sub(1) * width + i];
-                let yd = h[(j + 1).min(height_px - 1) * width + i];
-                let gx = (xr - xl) * 0.5 * SLOPE_STRENGTH;
-                // Les lignes croissent vers le BAS de l'image : la pente
-                // visuelle +y (vers le haut) est yu − yd.
-                let gy = (yu - yd) * 0.5 * SLOPE_STRENGTH;
-                // Normale de la surface z = h(x, y) : (−∂h/∂x, −∂h/∂y, 1).
-                let inv_len = 1.0 / (gx * gx + gy * gy + 1.0).sqrt();
-                let (nx, ny, nz) = (-gx * inv_len, -gy * inv_len, inv_len);
-
-                let lambert = (nx * lx + ny * ly + nz * lz).max(0.0);
-                let shade = AMBIENT + (1.0 - AMBIENT) * lambert;
-                let o = i * 3;
-                for c in 0..3 {
-                    row[o + c] = (row[o + c] as f64 * shade).round().clamp(0.0, 255.0) as u8;
+        .for_each(|(band, rows)| {
+            let fill = |row: &mut [f64], y: usize| {
+                let base = y * width;
+                for (i, dst) in row.iter_mut().enumerate() {
+                    *dst = height(iterations[base + i], zs[base + i], iter_max);
                 }
+            };
+            let start = band * BAND;
+            let mut up = vec![0.0; width];
+            let mut center = vec![0.0; width];
+            let mut down = vec![0.0; width];
+            fill(&mut up, start.saturating_sub(1));
+            fill(&mut center, start);
+            for (j, row) in rows.chunks_mut(width).enumerate() {
+                fill(&mut down, (start + j + 1).min(height_px - 1));
+                for (i, factor) in row.iter_mut().enumerate() {
+                    let xl = center[i.saturating_sub(1)];
+                    let xr = center[(i + 1).min(width - 1)];
+                    let yu = up[i];
+                    let yd = down[i];
+                    let gx = (xr - xl) * 0.5 * SLOPE_STRENGTH;
+                    // Les lignes croissent vers le BAS de l'image : la pente
+                    // visuelle +y (vers le haut) est yu − yd.
+                    let gy = (yu - yd) * 0.5 * SLOPE_STRENGTH;
+                    // Normale de la surface z = h(x, y) : (−∂h/∂x, −∂h/∂y, 1).
+                    let inv_len = 1.0 / (gx * gx + gy * gy + 1.0).sqrt();
+                    let (nx, ny, nz) = (-gx * inv_len, -gy * inv_len, inv_len);
+
+                    let lambert = (nx * lx + ny * ly + nz * lz).max(0.0);
+                    *factor = AMBIENT + (1.0 - AMBIENT) * lambert;
+                }
+                std::mem::swap(&mut up, &mut center);
+                std::mem::swap(&mut center, &mut down);
             }
         });
+    factors
 }
 
 #[cfg(test)]
@@ -121,7 +164,10 @@ mod tests {
 
         let expected_shade = AMBIENT + (1.0 - AMBIENT) * 30f64.to_radians().sin();
         let expected = (200.0 * expected_shade).round() as u8;
-        assert!(rgb.iter().all(|&v| v == expected), "ombrage uniforme attendu");
+        assert!(
+            rgb.iter().all(|&v| v == expected),
+            "ombrage uniforme attendu"
+        );
         assert!(expected < 200, "β=30° doit assombrir un champ plat");
     }
 

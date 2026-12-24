@@ -5,17 +5,14 @@ use image::RgbImage;
 pub fn rgb_image_to_color_image(img: &RgbImage) -> ColorImage {
     let width = img.width() as usize;
     let height = img.height() as usize;
-    let pixels = img.as_raw();
+    ColorImage::from_rgb([width, height], img.as_raw())
+}
 
-    // RgbImage stocke les pixels comme [R, G, B, R, G, B, ...]
-    // ColorImage attend [R, G, B, A, R, G, B, A, ...]
-    let mut rgba = Vec::with_capacity(width * height * 4);
-    for chunk in pixels.chunks_exact(3) {
-        rgba.push(chunk[0]);
-        rgba.push(chunk[1]);
-        rgba.push(chunk[2]);
-        rgba.push(255); // Alpha
-    }
-
-    ColorImage::from_rgba_unmultiplied([width, height], &rgba)
+#[test]
+fn rgb_texture_preserves_rows_and_sets_opaque_alpha() {
+    let img = RgbImage::from_raw(1, 2, vec![1, 2, 3, 250, 128, 0]).unwrap();
+    let texture = rgb_image_to_color_image(&img);
+    assert_eq!(texture.size, [1, 2]);
+    assert_eq!(texture.pixels[0].to_array(), [1, 2, 3, 255]);
+    assert_eq!(texture.pixels[1].to_array(), [250, 128, 0, 255]);
 }

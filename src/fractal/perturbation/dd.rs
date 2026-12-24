@@ -498,7 +498,7 @@ mod tests {
 
     #[test]
     fn from_to_f64_roundtrip() {
-        for &x in &[0.0, 1.0, -1.0, 3.14159, 1e300, 1e-300, -2.5e17] {
+        for &x in &[0.0, 1.0, -1.0, std::f64::consts::PI, 1e300, 1e-300, -2.5e17] {
             assert_eq!(DoubleDouble::from_f64(x).to_f64(), x);
         }
     }

@@ -92,6 +92,7 @@ impl<'a> From<(&'a [u32], &'a [Complex64], u32, u32)> for ProgressiveReuse<'a> {
 pub struct RenderRequest<'a> {
     pub params: &'a FractalParams,
     pub cancel: &'a Arc<AtomicBool>,
+    pub compact_orbits: bool,
     pub progressive_reuse: Option<ProgressiveReuse<'a>>,
     pub xaos: Option<&'a XaosMap>,
     pub tiles: Option<&'a TileOpts<'a>>,
@@ -105,11 +106,20 @@ impl<'a> RenderRequest<'a> {
         Self {
             params,
             cancel,
+            compact_orbits: false,
             progressive_reuse: None,
             xaos: None,
             tiles: None,
             plan: None,
         }
+    }
+
+    /// Keep only the statistics required to recolor OrbitTraps and Wings.
+    /// Interior pixels are black and have no stored orbit in this mode.
+    /// Leave disabled when inspecting individual trajectories.
+    pub fn with_compact_orbits(mut self) -> Self {
+        self.compact_orbits = true;
+        self
     }
 
     pub fn with_progressive_reuse(mut self, reuse: ProgressiveReuse<'a>) -> Self {

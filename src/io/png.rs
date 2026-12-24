@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 
 use num_complex::Complex64;
@@ -198,7 +198,10 @@ fn validate_color_buffers(
 }
 
 enum SampleSums {
-    Rgb(Vec<f64>),
+    // A u16 channel holds 257 full-white samples exactly. Only unusually
+    // long CLI renders need to promote the sums to u64.
+    Rgb(Vec<u16>),
+    Wide(Vec<u64>),
     Curve {
         hits: Vec<u32>,
         colors: [(u8, u8, u8); 2],
@@ -227,7 +230,7 @@ impl AaAccumulator {
                 colors: curve_colors(params, Some(&lut)),
             }
         } else {
-            SampleSums::Rgb(vec![0.0; n * 3])
+            SampleSums::Rgb(vec![0; n * 3])
         };
         Self { sums, samples: 0 }
     }
@@ -239,14 +242,32 @@ impl AaAccumulator {
     ) -> Result<(), String> {
         if sample.density.is_some() {return Err("generic AA is disabled for densities; use the deposit filter and orbit budget".into());}
         let samples = self.samples.checked_add(1).ok_or("too many AA samples")?;
+        if let SampleSums::Rgb(sums) = &self.sums {
+            if samples > u32::from(u16::MAX) / 255 {
+                self.sums = SampleSums::Wide(sums.iter().map(|&v| u64::from(v)).collect());
+            }
+        }
         match &mut self.sums {
             SampleSums::Rgb(sums) => {
                 let rgb = colorize_output(params, sample)?;
                 if rgb.len() != sums.len() {
                     return Err("inconsistent AA sample dimensions".into());
                 }
+                sums.par_chunks_mut(32768)
+                    .zip(rgb.par_chunks(32768))
+                    .for_each(|(sums, bytes)| {
+                        for (sum, &c) in sums.iter_mut().zip(bytes) {
+                            *sum += u16::from(c);
+                        }
+                    });
+            }
+            SampleSums::Wide(sums) => {
+                let rgb = colorize_output(params, sample)?;
+                if rgb.len() != sums.len() {
+                    return Err("inconsistent AA sample dimensions".into());
+                }
                 for (sum, c) in sums.iter_mut().zip(rgb) {
-                    *sum += f64::from(c);
+                    *sum += u64::from(c);
                 }
             }
             SampleSums::Curve { hits, .. } => {
@@ -275,9 +296,21 @@ impl AaAccumulator {
         let samples = self.samples;
         let inv = 1.0 / f64::from(samples.max(1));
         match &self.sums {
-            SampleSums::Rgb(sums) => sums
-                .iter()
-                .map(|&s| (s * inv).round().clamp(0.0, 255.0) as u8)
+            SampleSums::Rgb(sums) => {
+                // A tiny LUT for the common 2–32 sample counts. Use the
+                // original multiply/round even for half-integer ties.
+                let table: Vec<_> = (0..=samples * 255)
+                    .map(|sum| (f64::from(sum) * inv).round() as u8)
+                    .collect();
+                sums.par_iter()
+                    .with_min_len(16384)
+                    .map(|&sum| table[sum as usize])
+                    .collect()
+            }
+            SampleSums::Wide(sums) => sums
+                .par_iter()
+                .with_min_len(16384)
+                .map(|&sum| (sum as f64 * inv).round() as u8)
                 .collect(),
             SampleSums::Curve {
                 hits,
@@ -300,11 +333,11 @@ impl AaAccumulator {
                 let mut rgb = vec![0; hits.len() * 3];
                 if samples <= 256 {
                     let table: Vec<_> = (0..=samples).map(mix).collect();
-                    for (pixel, &n) in rgb.chunks_exact_mut(3).zip(hits) {
+                    for (pixel, &n) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(hits) {
                         pixel.copy_from_slice(&table[n as usize]);
                     }
                 } else {
-                    for (pixel, &n) in rgb.chunks_exact_mut(3).zip(hits) {
+                    for (pixel, &n) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(hits) {
                         pixel.copy_from_slice(&mix(n));
                     }
                 }
@@ -385,11 +418,8 @@ pub fn save_png_rgb_with_metadata(
     )
 }
 
-/// Comme [`save_png_rgb_with_metadata`], pour un buffer issu de l'accumulation
-/// AA : `aa_samples` n'est pas un champ de `FractalParams` (non persisté), il
-/// n'est connu que de l'appelant et ne sert ici qu'à la commande embarquée
-/// (`--aa-samples`, `--jitter-scale` lu dans `params.sampling.jitter_scale`).
-#[allow(clippy::too_many_arguments)]
+/// Save the actual number of accumulated samples in both the PNG metadata
+/// and its canonical CLI command. A single-pass export clears any inherited AA.
 pub fn save_png_rgb_with_metadata_aa(
     params: &FractalParams,
     buffer: &[u8],
@@ -402,14 +432,20 @@ pub fn save_png_rgb_with_metadata_aa(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let width = params.width;
     let height = params.height;
-    assert_eq!(
-        buffer.len(),
-        width as usize * height as usize * 3,
-        "Invalid RGB buffer size"
-    );
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(3));
+    if width == 0 || height == 0 || expected != Some(buffer.len()) {
+        return Err(format!(
+            "invalid RGB buffer for {width}×{height}: {} bytes",
+            buffer.len()
+        )
+        .into());
+    }
 
     // Créer les params avec coordonnées HP complètes pour sérialisation
     let mut params_to_save = params.clone();
+    params_to_save.sampling.aa_samples = (aa_samples > 1).then_some(aa_samples);
     params_to_save.center_x_hp = Some(center_x_hp.to_string());
     params_to_save.center_y_hp = Some(center_y_hp.to_string());
     params_to_save.span_x_hp = Some(span_x_hp.to_string());
@@ -419,32 +455,33 @@ pub fn save_png_rgb_with_metadata_aa(
     let metadata_json = serde_json::to_string(&params_to_save)?;
 
     // Écrire le PNG avec métadonnées via le crate png
-    let file = File::create(output)?;
-    let writer = BufWriter::new(file);
+    super::atomic::write_atomic(output, |file| {
+        let mut writer = BufWriter::new(file);
+        let mut encoder = Encoder::new(&mut writer, width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        // Encodage rapide (fdeflate ultra-fast) au lieu du défaut `Balanced`
+        // (zlib niveau 6). La sauvegarde dominait le wall-clock des rendus rapides
+        // (gt5 1024² : rendu 130 ms mais sauvegarde 280 ms) — F3 en batch Linux ne
+        // sauve rien (EXR no-op), d'où un ratio speed trompeur. Fast rend le PNG
+        // ~5× plus vite pour ~1.5× la taille : bon compromis pour un renderer qui
+        // sauve chaque frame (PNG reste lossless → pixels identiques, goldens OK).
+        encoder.set_compression(png::Compression::Fast);
 
-    let mut encoder = Encoder::new(writer, width, height);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
-    // Encodage rapide (fdeflate ultra-fast) au lieu du défaut `Balanced`
-    // (zlib niveau 6). La sauvegarde dominait le wall-clock des rendus rapides
-    // (gt5 1024² : rendu 130 ms mais sauvegarde 280 ms) — F3 en batch Linux ne
-    // sauve rien (EXR no-op), d'où un ratio speed trompeur. Fast rend le PNG
-    // ~5× plus vite pour ~1.5× la taille : bon compromis pour un renderer qui
-    // sauve chaque frame (PNG reste lossless → pixels identiques, goldens OK).
-    encoder.set_compression(png::Compression::Fast);
+        // Ajouter le chunk tEXt avec les métadonnées
+        encoder.add_text_chunk(METADATA_KEY.to_string(), metadata_json)?;
+        encoder.add_itxt_chunk(
+            COMMAND_KEY.to_string(),
+            canonical_command(&params_to_save, aa_samples),
+        )?;
 
-    // Ajouter le chunk tEXt avec les métadonnées
-    encoder.add_text_chunk(METADATA_KEY.to_string(), metadata_json)?;
-    encoder.add_itxt_chunk(
-        COMMAND_KEY.to_string(),
-        canonical_command(&params_to_save, aa_samples),
-    )?;
+        let mut png_writer = encoder.write_header()?;
+        png_writer.write_image_data(buffer)?;
+        png_writer.finish()?;
 
-    let mut png_writer = encoder.write_header()?;
-    png_writer.write_image_data(buffer)?;
-    png_writer.finish()?;
-
-    Ok(())
+        writer.flush()?;
+        Ok(())
+    })
 }
 
 /// Commande canonique embarquée dans le chunk [`COMMAND_KEY`].
@@ -579,6 +616,36 @@ mod tests {
             (0..n).map(|i| (norm(i) * iter_max as f64) as u32).collect(),
             (0..n).map(|i| Complex64::new(norm(i) * 2.0, 0.0)).collect(),
         )
+    }
+
+    #[test]
+    fn aa_promotes_before_channel_overflow_and_keeps_original_rounding() {
+        let p = default_params_for_type(FractalType::Mandelbrot, 1, 1);
+        let sample = crate::render::RenderOutput {
+            iterations: vec![3],
+            zs: vec![Complex64::new(2.5, 0.1)],
+            ..Default::default()
+        };
+        let rgb = colorize_output(&p, &sample).unwrap();
+        let mut acc = AaAccumulator {
+            sums: SampleSums::Rgb(vec![u16::MAX; 3]),
+            samples: 257,
+        };
+        assert_eq!(acc.average(), [255; 3]);
+        acc.add(&p, &sample).unwrap();
+        assert!(matches!(acc.sums, SampleSums::Wide(_)));
+        let expected: Vec<_> = rgb.iter()
+            .map(|&v| ((65535.0 + f64::from(v)) * (1.0 / 258.0)).round() as u8)
+            .collect();
+        assert_eq!(acc.average(), expected);
+        for n in [2, 3, 10, 98, 257] {
+            let sums: Vec<u16> = (0..=255 * n).collect();
+            let expected: Vec<_> = sums.iter()
+                .map(|&v| (f64::from(v) * (1.0 / f64::from(n))).round() as u8)
+                .collect();
+            let acc = AaAccumulator { sums: SampleSums::Rgb(sums), samples: n.into() };
+            assert_eq!(acc.average(), expected);
+        }
     }
 
     #[test]
@@ -881,6 +948,21 @@ mod tests {
     /// vers un encodeur lossy/cassé, ou une régression du round-trip tEXt, casse
     /// ce test. Cf. io/png.rs `set_compression` (sauvegarde 5.6× plus rapide).
     #[test]
+    fn bad_rgb_dimensions_leave_existing_file_intact() {
+        let path =
+            std::env::temp_dir().join(format!("fractall-invalid-{}.png", std::process::id()));
+        std::fs::write(&path, b"previous image").unwrap();
+        for (w, h) in [(0, 0), (10, 10), (u32::MAX, u32::MAX)] {
+            let mut p = crate::fractal::default_params_for_type(FractalType::Mandelbrot, 10, 10);
+            p.width = w;
+            p.height = h;
+            assert!(save_png_rgb_with_metadata(&p, &[], &path, "0", "0", "4", "3").is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"previous image");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn save_rgb_fast_is_lossless_and_round_trips_metadata() {
         use crate::fractal::definitions::default_params_for_type;
         use crate::fractal::FractalType;
@@ -1133,6 +1215,9 @@ mod tests {
         for jitter in [0.0, 0.5] {
             params.sampling.jitter_scale = jitter;
             save_png_rgb_with_metadata_aa(&params, &rgb, &aa, hp.0, hp.1, hp.2, hp.3, 4).unwrap();
+            let metadata = load_png_metadata(&aa).unwrap();
+            assert_eq!(metadata.sampling.aa_samples, Some(4));
+            assert_eq!(metadata.sampling.jitter_scale, jitter);
             let cmd = load_png_command(&aa).unwrap();
             assert!(cmd.contains(&format!("--aa-samples 4 --jitter-scale {jitter}")), "{cmd}");
         }

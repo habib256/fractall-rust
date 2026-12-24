@@ -487,7 +487,7 @@ mod tests {
 
     #[test]
     fn complexexp_reduce_preserves_value() {
-        let original = ComplexExp::from_complex64(Complex64::new(3.14, -2.71));
+        let original = ComplexExp::from_complex64(Complex64::new(std::f64::consts::PI, -2.71));
         let mut reduced = original;
         reduced.reduce();
         let orig_f64 = original.to_complex64_approx();

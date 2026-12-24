@@ -1,17 +1,9 @@
 //! Pipeline vidéo zoom (G12) — keyframes ×2 + interpolation.
 //!
-//! Architecture DeepDrill (deepmake/deepdrill/deepzoom) adaptée : un projet =
-//! un dossier avec `manifest.toml` + une map `.fmap` par keyframe. Trois
-//! étapes, chacune utile seule :
-//!
-//! 1. `plan`     — écrit le manifest (géométrie des keyframes dérivée du zoom
-//!                 final, spans en progression ×2 calculés en GMP) ;
-//! 2. `render`   — calcule les keyframes manquantes via le **dispatcher
-//!                 unique** (`render_request`,
-//!                 `cache/xaos/tiles = None`, sémantique single-shot) et les
-//!                 persiste en `.fmap` ; reprise = skip des maps valides ;
-//! 3. `assemble` — colorise les keyframes et interpole les frames
-//!                 intermédiaires (cf. `assemble.rs`).
+//! Un projet contient un `manifest.toml` et une carte `.fmap` par image clé.
+//! `plan` définit la géométrie, `render` complète les cartes et `check`
+//! vérifie leur intégrité. `frame` et `assemble` utilisent la même timeline
+//! pour exporter une image ou le film entier.
 //!
 //! ⚠️ Pas de réutilisation d'orbite entre keyframes : en régime deep la
 //! troncature atom-domain d'une référence est baked à son span de construction
@@ -19,6 +11,7 @@
 //! un rendu single-shot.
 
 pub mod assemble;
+mod filter;
 pub mod lighting;
 pub mod spline;
 
@@ -224,15 +217,27 @@ impl Manifest {
 /// déraisonnable avant tout rendu utile.
 const MAX_KEYFRAMES: u32 = 100_000;
 
-/// Nombre de segments keyframe pour atteindre `zoom` : `ceil(log2(zoom))`,
-/// exact même pour les puissances de 2 (via mantisse·2^e GMP). Minimum 1.
-pub fn keyframe_count(zoom: &str) -> Result<u32, String> {
+fn parse_zoom(zoom: &str) -> Result<Float, String> {
     let f = Float::parse(zoom)
         .map(|p| Float::with_val(128, p))
         .map_err(|e| format!("unreadable zoom '{zoom}': {e}"))?;
     if !f.is_finite() || f <= 0.0 {
         return Err(format!("invalid zoom '{zoom}' (must be finite and > 0)"));
     }
+    Ok(f)
+}
+
+/// Fractional keyframe position. The maps bracket the target, so rounding
+/// this up to the number of segments would overshoot a non-dyadic zoom.
+/// The first map covers zoom 1, our widest available view.
+pub(crate) fn target_depth(zoom: &str) -> Result<f64, String> {
+    Ok(parse_zoom(zoom)?.log2().to_f64().max(0.0))
+}
+
+/// Nombre de segments keyframe pour atteindre `zoom` : `ceil(log2(zoom))`,
+/// exact même pour les puissances de 2 (via mantisse·2^e GMP). Minimum 1.
+pub fn keyframe_count(zoom: &str) -> Result<u32, String> {
+    let f = parse_zoom(zoom)?;
     // f = m·2^e, m ∈ [0.5, 1) → log2(f) ∈ (e-1, e] ; ceil = e sauf si
     // f == 2^(e-1) exactement (m = 0.5) où c'est e-1.
     let e = f.get_exp().unwrap_or(0) as i64;
@@ -391,6 +396,21 @@ pub fn map_fingerprint(params: &FractalParams) -> String {
     serde_json::to_string(&p).unwrap_or_default()
 }
 
+/// A matching parameter header alone does not guarantee that the stored
+/// channels exist. Apply the same rule to resume, scrubbing and assembly.
+pub(crate) fn map_matches(map: &FractalMap, expected: &FractalParams) -> bool {
+    map_has_channels(map, expected) && map_fingerprint(&map.params) == map_fingerprint(expected)
+}
+
+fn map_has_channels(map: &FractalMap, expected: &FractalParams) -> bool {
+    let density = crate::fractal::density::is_density(expected.fractal_type);
+    if density {
+        let channels = if expected.fractal_type == FractalType::Nebulabrot { 3 } else { 1 };
+        return map.density.as_ref().is_some_and(|d| d.channels.len() == channels);
+    }
+    map.density.is_none() && (!expected.channels.enable_distance_estimation || map.distances.is_some())
+}
+
 // ---------------------------------------------------------------------------
 // plan / render
 // ---------------------------------------------------------------------------
@@ -409,14 +429,21 @@ pub fn plan_project(config: &Path, project: &Path) -> Result<Manifest, Box<dyn s
 pub fn plan_from_manifest(m: &Manifest, project: &Path) -> Result<Manifest, Box<dyn std::error::Error>> {
     let mut m = m.clone();
     m.video.keyframes = keyframe_count(&m.location.zoom)?;
+    validate_settings(&m)?;
+    std::fs::create_dir_all(project)?;
+    m.save(&project.join("manifest.toml"))?;
+    Ok(m)
+}
+
+fn validate_settings(m: &Manifest) -> Result<(), Box<dyn std::error::Error>> {
     if !m.fractal.iterations_growth.is_finite() || m.fractal.iterations_growth < 0.0 {
         return Err("fractal.iterations_growth must be finite and >= 0".into());
     }
     // Valide la géométrie tôt (types/outcoloring invalides = erreur au plan,
     // pas au 30e keyframe du render).
-    keyframe_params(&m, 0).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    keyframe_params(m, 0)?;
     let oc_mode = assemble::video_outcoloring(&m.color.outcoloring)
-        .map_err(|e| -> Box<dyn std::error::Error> { format!("color.outcoloring: {e}").into() })?;
+        .map_err(|e| format!("color.outcoloring: {e}"))?;
     // G5 : un mode Distance* exige le canal `distances` dans les .fmap, donc
     // `[fractal] distance_estimation = true` — refusé au plan, pas au 30e
     // keyframe (ni, pire, à l'assemblage en Smooth silencieux).
@@ -429,7 +456,7 @@ pub fn plan_from_manifest(m: &Manifest, project: &Path) -> Result<Manifest, Box<
     }
     let velocity = spline::Dynamic::parse(&m.video.velocity)
         .map_err(|e| format!("video.velocity: {e}"))?;
-    assemble::timeline_sample_count(m.video.keyframes, m.video.fps, &velocity)
+    assemble::timeline_sample_count(target_depth(&m.location.zoom)?, m.video.fps, &velocity)
         .map_err(|e| format!("video.velocity: {e}"))?;
     if let Some(offset) = &m.dynamics.palette_offset {
         spline::Dynamic::parse(offset)
@@ -441,9 +468,53 @@ pub fn plan_from_manifest(m: &Manifest, project: &Path) -> Result<Manifest, Box<
     if !m.lighting.alpha.is_finite() || !m.lighting.beta.is_finite() {
         return Err("lighting.alpha/beta must be finite".into());
     }
-    std::fs::create_dir_all(project)?;
-    m.save(&project.join("manifest.toml"))?;
-    Ok(m)
+    Ok(())
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ProjectCheck {
+    pub valid: u32,
+    pub missing: u32,
+    pub unreadable: u32,
+    pub stale: u32,
+}
+
+impl ProjectCheck {
+    pub fn complete(&self) -> bool {
+        self.missing == 0 && self.unreadable == 0 && self.stale == 0
+    }
+}
+
+/// Read-only audit. Decode one map at a time to check the payload as well
+/// as its header. Report every problem, including gaps in resumed projects.
+pub fn check_project(
+    project: &Path,
+    mut issue: impl FnMut(&Path, &str),
+) -> Result<ProjectCheck, Box<dyn std::error::Error>> {
+    let m = Manifest::load(&project.join("manifest.toml"))?;
+    let n = validate_project_keyframes(&m)?;
+    validate_settings(&m)?;
+    let mut report = ProjectCheck::default();
+    for k in 0..=n {
+        let path = keyframe_path(project, k);
+        let expected = keyframe_params(&m, k)?;
+        match load_fmap(&path) {
+            Ok(map) if map_matches(&map, &expected) => report.valid += 1,
+            Ok(_) => {
+                report.stale += 1;
+                issue(&path, "parameters or channels differ from the manifest");
+            }
+            Err(_) if matches!(path.try_exists(), Ok(false)) => {
+                report.missing += 1;
+                issue(&path, "missing");
+            }
+            Err(error) => {
+                report.unreadable += 1;
+                issue(&path, &error.to_string());
+            }
+        }
+    }
+    Ok(report)
 }
 
 /// Événement de progression du rendu des keyframes (k ∈ 0..=n).
@@ -548,9 +619,22 @@ pub fn render_project_with_progress_ordered(
     cancel: &Arc<AtomicBool>,
     progress: &mut dyn FnMut(KeyframeEvent),
 ) -> Result<RenderOutcome, Box<dyn std::error::Error>> {
+    render_project_with_maps(project, order, cancel, progress, &mut |_, _| {})
+}
+
+/// Hand the studio the already validated map while it is still resident.
+/// The callback borrows the channels only long enough to make a thumbnail.
+pub(crate) fn render_project_with_maps(
+    project: &Path,
+    order: RenderOrder,
+    cancel: &Arc<AtomicBool>,
+    progress: &mut dyn FnMut(KeyframeEvent),
+    on_map: &mut dyn FnMut(u32, &FractalMap),
+) -> Result<RenderOutcome, Box<dyn std::error::Error>> {
     let manifest = Manifest::load(&project.join("manifest.toml"))?;
     let n = validate_project_keyframes(&manifest)
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    validate_settings(&manifest)?;
     let (mut rendered, mut skipped) = (0usize, 0usize);
     let ks: Vec<u32> = match order {
         RenderOrder::Sequential => (0..=n).collect(),
@@ -566,10 +650,10 @@ pub fn render_project_with_progress_ordered(
         let path = keyframe_path(project, k);
         if path.exists() {
             if let Ok(existing) = load_fmap(&path) {
-                if map_fingerprint(&existing.params) == map_fingerprint(&params)
-                    && (!crate::fractal::density::is_density(params.fractal_type) || existing.density.is_some()) {
+                if map_matches(&existing, &params) {
                     skipped += 1;
                     progress(KeyframeEvent::Skipped { k, n });
+                    on_map(k, &existing);
                     continue;
                 }
             }
@@ -579,7 +663,10 @@ pub fn render_project_with_progress_ordered(
         let t0 = std::time::Instant::now();
         let mut orbit_cache = None; // single-shot : pas de réutilisation inter-échelle
         let Some(out) = render_request(RenderRequest::new(&params, cancel), &mut orbit_cache) else {
-            return Ok(RenderOutcome::Cancelled { rendered, skipped });
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(RenderOutcome::Cancelled { rendered, skipped });
+            }
+            return Err(format!("could not render keyframe {k}").into());
         };
         let map = FractalMap {
             density: out.density,
@@ -588,9 +675,16 @@ pub fn render_project_with_progress_ordered(
             zs: out.zs,
             distances: (!out.distances.is_empty()).then_some(out.distances),
         };
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(RenderOutcome::Cancelled { rendered, skipped });
+        }
+        if !map_has_channels(&map, &map.params) {
+            return Err(format!("keyframe {k}: render did not produce the requested channels").into());
+        }
         save_fmap(&map, &path)?;
         rendered += 1;
         progress(KeyframeEvent::Rendered { k, n, seconds: t0.elapsed().as_secs_f64() });
+        on_map(k, &map);
     }
     Ok(RenderOutcome::Complete { rendered, skipped })
 }

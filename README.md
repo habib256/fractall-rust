@@ -6,7 +6,7 @@ Fractall is a high-performance fractal explorer written in Rust, featuring GPU r
 
 ![Fractals](https://img.shields.io/badge/Fractals-33%20Types-blue)
 ![GPU Accelerated](https://img.shields.io/badge/GPU-Vulkan%20%7C%20Metal%20%7C%20DX12-green)
-![Rust](https://img.shields.io/badge/Rust-1.70%2B-orange)
+![Rust](https://img.shields.io/badge/Rust-1.95%2B-orange)
 
 <p align="center">
   <img src="png/fractal.png" alt="Deep Mandelbrot zoom - Geometric patterns" width="48%">
@@ -20,7 +20,9 @@ Fractall is a high-performance fractal explorer written in Rust, featuring GPU r
 
 Buddhabrot, Nebulabrot and Anti-Buddhabrot support pause/resume, refinement,
 `.fdensity` checkpoints, raw histogram recoloring, configurable orbit thresholds
-and bilinear deposition. See [density controls, CLI and file formats](docs/density.md).
+and bilinear deposition. Drop a checkpoint onto the GUI to continue a calculation.
+For unattended runs, combine `--save-density run.fdensity` with
+`--density-checkpoint-seconds 60`. See [density controls, CLI and file formats](docs/density.md).
 
 ## Quick start
 
@@ -31,7 +33,14 @@ cargo run --release --bin fractall-gui     # or run a release package (see Insta
 1. **Explore** in the GUI: mouse wheel zooms around the cursor, left-drag selects a
    rectangle to zoom into, middle-drag pans, right-click zooms out.
 2. **Save** the view with `S`: the PNG embeds every parameter (exact coordinates included).
-   Drag and drop that PNG onto the window later to resume exactly where you were.
+   Drag and drop that PNG onto the window later to restore the view. For density
+   renders, use **Save calculation** to keep the accumulated samples as well.
+   For a larger PNG, open the high-quality export dialog. Pick **Window**,
+   **4K**, **8K** or **Custom**, then choose an existing output folder.
+   The CPU export follows the AA and filter controls and expands the view
+   to fit the target aspect ratio without cropping. You can cancel until
+   PNG writing begins. Custom dimensions support up to 32,768 pixels per
+   side and 33,177,600 pixels in total.
 3. **Re-render it in 4K** from the command line — same view, any size:
    ```bash
    fractall-cli --from-png view.png --width 3840 --height 2160 --output view_4k.png
@@ -66,6 +75,13 @@ cargo run --release --bin fractall-gui     # or run a release package (see Insta
 - Multi-sample jittered supersampling: `--aa-samples N` (CLI) or the **AA** dropdown (GUI)
 - Low-discrepancy Halton offsets with a tent reconstruction filter (ported from Fraktaler-3), averaged in RGB
 - Especially effective on fine filaments and the Distance / Distance-AO / Distance-3D coloring modes
+- New multi-sample PNGs record the sample count and filter width, including zero.
+  Both drag-and-drop and `--from-png` restore them. Use `--aa-samples 1` for
+  a faster single pass. For older files, specify the original count manually.
+- Changing a palette gives an immediate single-pass recoloring. The GUI
+  recalculates the RGB average after the controls have been idle for 250 ms.
+- Density images use their own orbit budget and deposit filter.
+- [CPU export measurements and pixel comparisons](docs/rendering-measurements.md)
 
 ### 33 Fractal Types
 | Mandelbrot-like | Julia variants | Special |
@@ -87,6 +103,25 @@ cargo run --release --bin fractall-gui     # or run a release package (see Insta
 - The `fractall-cli` command that re-renders the image is embedded too (`exiftool image.png` → `Fractall-command`)
 - Share your discoveries — recipients can continue exploring from where you left off
 - TOML parameter files for batch generation (see the `toml/` directory)
+
+## Video Studio
+
+Run `cargo run --release --bin fractall-video-gui` to preview a zoom, step
+through frames and save a full-resolution PNG. To try the [example zoom](examples/zoom-video.toml)
+from the command line, run the following from the repository root.
+
+```sh
+cargo build --release --bin fractall-video
+target/release/fractall-video plan examples/zoom-video.toml -p movie
+target/release/fractall-video render movie
+target/release/fractall-video check movie
+target/release/fractall-video frame movie --last -o last.png
+target/release/fractall-video assemble movie -o zoom.mp4
+```
+
+MP4 export needs FFmpeg with libx264. To export numbered PNGs without FFmpeg,
+replace `-o zoom.mp4` with `--frames-dir frames`. See the [video guide](docs/video.md)
+for playback controls, resuming a render and extracting a frame by time.
 
 ## Installation
 
@@ -211,7 +246,7 @@ Anti-aliasing
     --aa-samples <N>        Jittered sub-pixel samples averaged in RGB
                             (1 = off). Low-discrepancy Halton offsets (F3-style
                             tent filter). Best for fine edges / Distance modes.
-                            CPU only (ignored with --gpu).
+                            CPU and supported GPU paths.
     --jitter-scale <F>      Sub-pixel jitter amplitude in pixels [default: 1.0]
 
 Algorithm
@@ -258,11 +293,12 @@ Re-render & batch loaders
                               the PNG's value (size, iterations, palette, AA, …).
                               Resizing keeps the centre and the vertical extent;
                               with only --width or --height the PNG's aspect
-                              ratio is kept. AA samples are not stored in the
-                              PNG: pass --aa-samples again if wanted
+                              ratio is kept. Saved AA settings are restored
+                              unless overridden with --aa-samples or --jitter-scale
     --from-map <FILE.fmap>    Recolour a raw .fmap map without recomputing
                               (--palette / --color-repeat / --outcoloring)
     --output-map <FILE.fmap>  Also write the raw render buffers as a .fmap map
+                              (single pass only, excludes orbit trajectories)
     --toml <FILE>             Load real/imag/zoom/iterations/rotate
                               from a lightweight rust-fractal-core TOML
                               (auto-routes to Mandelbrot if --type omitted)
