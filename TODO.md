@@ -10,7 +10,36 @@
 
 ---
 
-## 🧭 État actuel (2026-11-20) — lire ceci en premier
+## 🧭 État au 2026-12-04 — lire ceci en premier
+
+Session « 3 axes » (CI, prix de la justesse, statut CHAOS). 725 tests lib,
+goldens (natif ET baseline x86-64), verrous du harness verts ; micro
+`--gate 1` vert.
+
+- **CI** : `score --tier micro --gate 1` à chaque push + job `test-baseline`
+  (`target-cpu=x86-64`). Le harness plantait à HEAD depuis le `.fmap` v2 des
+  densités (2026-12-02) derrière un scorecard « aucun gap » : corrigé.
+- **Prix de la justesse** : AUCUN gain de vitesse livré. Ventilation mesurée
+  (éléphants 1e7 720p : 32 s dont dd 8,7 / qd 15 / GMP 5,4) et un levier
+  réfuté (descente de précision le long de l'orbite, cf. CLAUDE.md).
+- **CHAOS** : juge par pixel — 11 CHAOS → 8 FAIL connus + 2 WARN + 1 PASS.
+
+**Ouverts, à DÉCIDER (par priorité)** :
+1. ✅ (2026-12-24) **Buffalo / Burning Ship / Celtic à l'accueil** : suivis par
+   défaut en mode `Budgeted` (seuil 12 %, sonde préalable) — 47 → 2, 56 → 12,
+   32 → 0 pixels faux à 96×60, +30 à +60 ms en 720p.
+2. ✅ Multibrot demi-entier suivi ; son bord reste faux à 63 %.
+3. Bords ×8 à ×4096 des familles à pliage : 80 à 86 % des pixels décidés faux.
+   Plus de 24 % de pixels signalés : la sonde renonce, f64 gardé avec
+   avertissement. `all` divise les faux par 3 à 7 pour ×5 à ×14. Levier : le
+   prix des orbites chaotiques, pas le détecteur.
+4. ✅ Étage triple-double livré ; restent les voies du traqueur Phoenix.
+5. `cargo fmt --check` : 1 120 écarts, `clippy` non mesuré — pas de gate
+   possible sans un commit de formatage dédié.
+
+---
+
+## État au 2026-11-20
 
 **Nuit du 2026-11-19 au 20 — campagne à agents parallèles (qualité / vitesse /
 sagesse).** Scorecard micro `d2f0f54` : **gaps 6 → 1** ; axe `types`

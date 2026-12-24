@@ -293,6 +293,24 @@ pub fn qd_from_gmp(v: &rug::Float) -> Qd {
     Qd::from_float(v, &mut scratch)
 }
 
+/// Valeur triple-double d'un flottant GMP (159 bits de tête).
+pub fn td_from_gmp(v: &rug::Float) -> super::direct_simd::Td {
+    super::direct_simd::Td::from_qd(qd_from_gmp(v))
+}
+
+/// Interrupteur `FRACTALL_DIRECT_TD=0` (A/B) : pas d'étage triple-double
+/// direct — les pixels que le double-double direct ne garantit pas vont
+/// droit au quad-double, comme avant.
+pub fn direct_td_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("FRACTALL_DIRECT_TD").ok().as_deref().map(str::trim),
+            Some("0") | Some("off") | Some("false")
+        )
+    })
+}
+
 /// Interrupteur `FRACTALL_DIRECT_QD=0` (A/B) : pas d'étage quad-double
 /// direct — les pixels que le double-double direct ne garantit pas partent
 /// droit au GMP pur, comme avant.
@@ -418,5 +436,188 @@ mod tests {
         let d = dd_from_gmp(&v);
         assert_eq!(d.hi, 0.1);
         assert!(d.lo != 0.0 && d.lo.abs() < 1e-16);
+    }
+
+    // ---- Diagnostic : descente de précision le long de l'orbite ----------
+    //
+    // Une erreur injectée au pas k n'est amplifiée que par ce qui RESTE de
+    // l'orbite : la fin d'une orbite peut être faite dans une arithmétique
+    // moins précise que son début, sans rien perdre de la garantie (la borne
+    // est transportée au changement d'étage). Ce diagnostic mesure ce que
+    // l'on gagnerait à finir en dd un pixel qd, et en f64 un pixel dd, sur la
+    // scène où la correction coûte le plus (éléphants 1e7, 60 000 it.).
+
+    #[derive(Clone, Copy)]
+    struct F(f64);
+    impl DirectNum for F {
+        const UNIT: f64 = 4.0 / (1u64 << 53) as f64;
+        fn hi(self) -> f64 { self.0 }
+        fn add(self, o: Self) -> Self { F(self.0 + o.0) }
+        fn sub(self, o: Self) -> Self { F(self.0 - o.0) }
+        fn mul(self, o: Self) -> Self { F(self.0 * o.0) }
+        fn sqr(self) -> Self { F(self.0 * self.0) }
+        fn twice(self) -> Self { F(2.0 * self.0) }
+        fn neg(self) -> Self { F(-self.0) }
+        fn abs(self) -> Self { F(self.0.abs()) }
+    }
+
+    #[derive(Clone, Copy)]
+    struct St<N> { x: N, y: N, e: f64, iter: u32 }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum End { Escaped(bool), Cap, Lost, Stop }
+
+    /// z² + c tracé depuis un état, jusqu'à `stop` (exclu), le plafond, la
+    /// sortie ou la perte de garantie (`e ≥ e_max`).
+    fn run<N: DirectNum>(c: (N, N), st: &mut St<N>, stop: u32, cap: u32, bailout: f64, e_max: f64) -> End {
+        let b2 = bailout * bailout;
+        let c_abs = c.0.hi().abs() + c.1.hi().abs();
+        while st.iter < cap {
+            if st.iter >= stop {
+                return End::Stop;
+            }
+            let n = st.x.hi() * st.x.hi() + st.y.hi() * st.y.hi();
+            st.e = st.e * (2.0 * n.sqrt() + st.e) + N::UNIT * n;
+            let re = st.x.sqr().sub(st.y.sqr());
+            let im = st.x.mul(st.y).twice();
+            st.x = re.add(c.0);
+            st.y = im.add(c.1);
+            st.e += N::UNIT * (st.x.hi().abs() + st.y.hi().abs() + c_abs);
+            st.iter += 1;
+            let n = st.x.hi() * st.x.hi() + st.y.hi() * st.y.hi();
+            if !n.is_finite() {
+                return End::Lost;
+            }
+            if n >= b2 {
+                let ok = st.e < e_max.max(0.01 * n.sqrt())
+                    && n.sqrt() * (1.0 - NORM_REL) - st.e >= bailout;
+                return End::Escaped(ok);
+            }
+            if !(st.e < e_max) {
+                return End::Lost;
+            }
+        }
+        End::Cap
+    }
+
+    #[test]
+    #[ignore = "diagnostic : cargo test --release --lib precision_descent -- --ignored --nocapture"]
+    fn precision_descent_diagnostic() {
+        let (cx, cy, span) = (0.27631692275258796f64, 0.0085f64, 4.0e-7f64);
+        let (w, h, cap, bailout) = (128usize, 72usize, 60_000u32, 25.0f64);
+        let (ns_f, ns_d, ns_q) = (0.7f64, 8.0f64, 33.0f64);
+        // (ρ, itérations qd, itérations dd, pixels dont la fin en dd échoue)
+        let rhos = [0.5f64, 0.7, 0.9];
+        let mut qd_desc = [(0u64, 0u64, 0u64); 3];
+        let mut dd_desc = [(0u64, 0u64, 0u64); 3];
+        let (mut n_flag, mut n_dd, mut n_qd, mut n_rest) = (0u64, 0u64, 0u64, 0u64);
+        let (mut it_dd_ok, mut it_dd_ko, mut it_qd, mut it_f64) = (0u64, 0u64, 0u64, 0u64);
+        let mut mismatch = 0u64;
+        for j in 0..h {
+            for i in 0..w {
+                let x = cx + ((i as f64 + 0.5) / w as f64 - 0.5) * span;
+                let y = cy + ((j as f64 + 0.5) / h as f64 - 0.5) * span * h as f64 / w as f64;
+                // f64 tracé (critère de production : emballement ou marge).
+                let cf = (F(x), F(y));
+                let mut sf = St { x: F(0.0), y: F(0.0), e: 0.0, iter: 0 };
+                let end_f = run(cf, &mut sf, u32::MAX, cap, bailout, 1e30);
+                let k_f = sf.iter;
+                // compte f64 brut (ce que la correction reçoit)
+                let mut plain = St { x: F(0.0), y: F(0.0), e: 0.0, iter: 0 };
+                let _ = run(cf, &mut plain, u32::MAX, cap, bailout, f64::INFINITY);
+                let n_hat = plain.iter;
+                it_f64 += n_hat as u64;
+                if matches!(end_f, End::Cap | End::Escaped(true)) {
+                    continue;
+                }
+                n_flag += 1;
+                let cd = (dd(x), dd(y));
+                let mut sd = St { x: dd(0.0), y: dd(0.0), e: 0.0, iter: 0 };
+                let end_d = run(cd, &mut sd, u32::MAX, cap, bailout, E_MAX);
+                let k_dd = sd.iter;
+                if matches!(end_d, End::Cap | End::Escaped(true)) {
+                    n_dd += 1;
+                    it_dd_ok += k_dd as u64;
+                    // descente dd → f64 : fin de l'orbite en f64
+                    for (r, &rho) in rhos.iter().enumerate() {
+                        let tail = (rho * k_f as f64) as u32;
+                        let k_s = n_hat.saturating_sub(tail);
+                        let mut a = St { x: dd(0.0), y: dd(0.0), e: 0.0, iter: 0 };
+                        let e1 = run(cd, &mut a, k_s, cap, bailout, E_MAX);
+                        if e1 != End::Stop {
+                            dd_desc[r].0 += a.iter as u64;
+                            continue;
+                        }
+                        let nz = a.x.hi().abs() + a.y.hi().abs();
+                        let mut b = St {
+                            x: F(a.x.hi), y: F(a.y.hi),
+                            e: a.e + nz / (1u64 << 52) as f64, iter: a.iter,
+                        };
+                        let e2 = run(cf, &mut b, u32::MAX, cap, bailout, 1e30);
+                        dd_desc[r].1 += (b.iter - k_s) as u64;
+                        if matches!(e2, End::Cap | End::Escaped(true)) {
+                            dd_desc[r].0 += k_s as u64;
+                            if b.iter != k_dd { mismatch += 1; }
+                        } else {
+                            dd_desc[r].0 += k_dd as u64;
+                            dd_desc[r].2 += 1;
+                        }
+                    }
+                    continue;
+                }
+                it_dd_ko += k_dd as u64;
+                let cq = (Qd::from_f64(x), Qd::from_f64(y));
+                let mut sq = St { x: Qd::from_f64(0.0), y: Qd::from_f64(0.0), e: 0.0, iter: 0 };
+                let end_q = run(cq, &mut sq, u32::MAX, cap, bailout, E_MAX);
+                if !matches!(end_q, End::Cap | End::Escaped(true)) {
+                    n_rest += 1;
+                    continue;
+                }
+                n_qd += 1;
+                let n_q = sq.iter;
+                it_qd += n_q as u64;
+                for (r, &rho) in rhos.iter().enumerate() {
+                    let tail = (rho * k_dd as f64) as u32;
+                    let k_s = n_hat.saturating_sub(tail);
+                    let mut a = St { x: Qd::from_f64(0.0), y: Qd::from_f64(0.0), e: 0.0, iter: 0 };
+                    let e1 = run(cq, &mut a, k_s, cap, bailout, E_MAX);
+                    if e1 != End::Stop {
+                        qd_desc[r].0 += a.iter as u64;
+                        continue;
+                    }
+                    let nz = a.x.hi().abs() + a.y.hi().abs();
+                    let mut b = St {
+                        x: Dd::new(a.x.0[0], a.x.0[1]), y: Dd::new(a.y.0[0], a.y.0[1]),
+                        e: a.e + DD_UNIT * nz, iter: a.iter,
+                    };
+                    let e2 = run(cd, &mut b, u32::MAX, cap, bailout, E_MAX);
+                    qd_desc[r].1 += (b.iter - k_s) as u64;
+                    if matches!(e2, End::Cap | End::Escaped(true)) {
+                        qd_desc[r].0 += k_s as u64;
+                        if b.iter != n_q { mismatch += 1; }
+                    } else {
+                        qd_desc[r].0 += n_q as u64;
+                        qd_desc[r].2 += 1;
+                    }
+                }
+            }
+        }
+        let px = (w * h) as u64;
+        eprintln!("pixels={px} signalés={n_flag} dd={n_dd} qd={n_qd} au-delà={n_rest} désaccords={mismatch}");
+        eprintln!("itérations : f64 {it_f64}  dd gardé {it_dd_ok}  dd refusé {it_dd_ko}  qd {it_qd}");
+        let base_dd = ns_d * it_dd_ok as f64;
+        let base_qd = ns_q * it_qd as f64;
+        eprintln!("coût de base (ms·fil) : dd gardé {:.0}  dd refusé {:.0}  qd {:.0}",
+            base_dd / 1e6, ns_d * it_dd_ko as f64 / 1e6, base_qd / 1e6);
+        for (r, rho) in rhos.iter().enumerate() {
+            let (q, d, ko) = qd_desc[r];
+            let c = ns_q * q as f64 + ns_d * d as f64;
+            eprintln!("qd→dd ρ={rho} : qd {q} it + dd {d} it, fins refusées {ko}/{n_qd} → {:.0} ms ({:+.0} %)",
+                c / 1e6, 100.0 * (c / base_qd - 1.0));
+            let (dq, f, ko) = dd_desc[r];
+            let c = ns_d * dq as f64 + ns_f * f as f64;
+            eprintln!("dd→f64 ρ={rho} : dd {dq} it + f64 {f} it, fins refusées {ko}/{n_dd} → {:.0} ms ({:+.0} %)",
+                c / 1e6, 100.0 * (c / base_dd - 1.0));
+        }
     }
 }

@@ -16,6 +16,7 @@ Sans dépendance (stdlib : `struct` + `zlib` pour lire le `.fmap`).
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import struct
@@ -41,10 +42,28 @@ _PATH_RE = re.compile(r"\[FRACTALL\][^\n]*?\bpath=(\S+)")
 
 
 def read_fmap_iterations(path: Path) -> list[int]:
-    """Canal itérations (id 0, u32 LE) d'un `.fmap` (layout `io/fmap.rs`)."""
+    """Canal itérations (id 0, u32 LE) d'un `.fmap` (layout `io/fmap.rs`).
+
+    Version 2 (cartes de DENSITÉ, 2026-12-02) : pas de canaux binaires mais un
+    JSON `(FractalParams, DensityOutput)` — on rend alors, par pixel, la somme
+    des histogrammes entiers (1 canal Buddhabrot, 3 canaux Nebulabrot). Cette
+    valeur ne sert qu'aux verdicts de déterminisme et de vue uniforme : elle
+    n'a pas le sens d'un compte d'itérations."""
     data = path.read_bytes()
     if data[:4] != b"FMAP":
         raise ValueError(f"{path}: magic invalide")
+    (version,) = struct.unpack_from("<I", data, 4)
+    if version == 2:
+        (json_len,) = struct.unpack_from("<Q", data, 8)
+        if 16 + json_len != len(data):
+            raise ValueError(f"{path}: carte de densité tronquée")
+        _params, density = json.loads(data[16:16 + json_len])
+        channels = density["channels"]
+        if not channels or len({len(c) for c in channels}) != 1:
+            raise ValueError(f"{path}: histogrammes de densité incohérents")
+        return [sum(px) for px in zip(*channels)]
+    if version != 1:
+        raise ValueError(f"{path}: version fmap {version} inconnue du harness")
     off = 8
     (json_len,) = struct.unpack_from("<I", data, off)
     off += 4 + json_len

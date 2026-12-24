@@ -474,7 +474,7 @@ fn csqrt_principal(z: Complex64) -> Complex64 {
 /// `hypot` + `atan2` + `pow` + `sincos` ~110 ns), plus précis (aucune
 /// exponentielle d'un logarithme arrondi). Pas les mêmes bits que `powf`.
 #[inline(always)]
-fn cpow_half_int(z: Complex64, k: u32) -> Complex64 {
+pub(crate) fn cpow_half_int(z: Complex64, k: u32) -> Complex64 {
     // `z^k` ne dépend pas de la racine : calculée en parallèle de la chaîne
     // racine → racine → division (la boucle est bornée par la latence).
     let s = csqrt_principal(z);

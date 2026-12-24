@@ -53,11 +53,28 @@ from .config import BENCH, CLI, HARNESS_DIR
 from .guard import _classify_rc, _rlimit_preexec, journal_begin, journal_end
 
 TYPE_SCENES = HARNESS_DIR / "type-scenes.json"
+# Défauts de correction CONNUS de l'axe types : scène → {max_frac, reason}.
+# Un FAIL enregistré reste affiché FAIL et listé dans les gaps (sévérité 4)
+# tant que sa fraction de pixels faux ne dépasse pas `max_frac` ; au-delà il
+# redevient un gap de correction (sévérité 1). Le gate CI attrape ainsi les
+# RÉGRESSIONS sans que le défaut existant soit caché sous une étiquette.
+TYPES_KNOWN = HARNESS_DIR / "types-known.json"
 ALL_TYPES = list(range(1, 34))
 # Pas de rendu GMP par pixel qui ait un sens : la sortie n'est pas un compte
 # d'itérations d'une orbite (vectoriel, densité, exposant de Lyapunov).
 NO_JUDGE = {1, 2, 16, 17, 24, 33}
 JUDGE_SIZE = (64, 40)
+# Échelle du juge quand la production diffère du GMP 256 b. Un pixel est
+# DÉCIDÉ quand tous les barreaux rendus s'accordent sur lui ; la production
+# n'est jugée que sur les pixels décidés ÉVADÉS (compte fini identique à
+# toutes les précisions). Un accord « au plafond » ne décide rien : une
+# orbite chaotique bornée qui fuit donne le plafond à 256, 512 et 1024 b
+# alors que l'orbite exacte peut s'évader — c'est le seul vrai `CHAOS`.
+JUDGE_LADDER = (256, 512, 1024)
+# Une scène ne juge rien si moins de 5 % de ses pixels (et moins de 64) sont
+# décidés évadés.
+MIN_DECIDED_FRAC = 0.05
+MIN_DECIDED_PX = 64
 SCOUT_SIZE = (128, 80)
 SCOUT_STAGES = 4            # ×8 par étape → ×4096
 # Plafond EXPLICITE des scènes jugées (éclairage compris). La sonde
@@ -74,6 +91,15 @@ def load_scenes() -> dict[str, dict]:
     if not TYPE_SCENES.exists():
         return {}
     return json.loads(TYPE_SCENES.read_text()).get("types", {})
+
+
+def load_known() -> dict[str, dict]:
+    if not TYPES_KNOWN.exists():
+        return {}
+    try:
+        return json.loads(TYPES_KNOWN.read_text()).get("cases", {})
+    except json.JSONDecodeError:
+        return {}
 
 
 def scene_args(tid: int, sc: dict, which: str) -> list[str] | None:
@@ -141,16 +167,54 @@ def edge_pixel(it: list[int], w: int, h: int, cap: int) -> tuple[int, int]:
     return best[1], best[2]
 
 
+def classify_pixels(prod: list[int], judges: list[list[int]], cap: int) -> dict:
+    """Décidabilité PAR PIXEL contre une échelle de juges (précision
+    croissante). `decided_escaped` : tous les juges rendent le même compte
+    < plafond (`wrong_escaped` = la production en rend un autre) ;
+    `decided_capped` : tous au plafond (`leak` = la production s'évade —
+    informatif, cf. `JUDGE_LADDER`) ; `undecided` : les juges divergent."""
+    esc = wrong = capd = leak = und = 0
+    for i, p in enumerate(prod):
+        v = judges[0][i]
+        if all(j[i] == v for j in judges[1:]):
+            if v < cap:
+                esc += 1
+                wrong += p != v
+            else:
+                capd += 1
+                leak += p != v
+        else:
+            und += 1
+    return {"decided_escaped": esc, "wrong_escaped": wrong,
+            "decided_capped": capd, "leak": leak, "undecided": und,
+            "levels": len(judges)}
+
+
+def decided_frac(decided: dict | None, pixels: int) -> float | None:
+    """Fraction de pixels faux parmi les décidés évadés, ou None si la scène
+    en décide trop peu pour juger (ou si un seul barreau a été rendu)."""
+    if not decided or decided.get("levels", 0) < 2:
+        return None
+    esc = decided["decided_escaped"]
+    if esc < max(MIN_DECIDED_PX, MIN_DECIDED_FRAC * pixels):
+        return None
+    return decided["wrong_escaped"] / esc
+
+
 def scene_verdict(frac: float | None, deterministic: bool | None,
-                  flat: bool, judge_frac: float | None = None) -> str:
+                  flat: bool, judge_frac: float | None = None,
+                  decided: dict | None = None, pixels: int = 0) -> str:
     """Verdict de correction d'une scène. `judge_frac` = fraction de pixels
     qui diffèrent entre le juge à 256 b et le juge à 512 b (None = non
-    mesuré) : un juge non convergé ne juge rien (`CHAOS`)."""
+    mesuré). Juge non convergé sur la scène ENTIÈRE : la production est
+    jugée sur les seuls pixels décidés (`classify_pixels`) ; `CHAOS`
+    seulement quand la scène n'en décide pas assez."""
     if deterministic is False:
         return "FAIL"
     if frac is not None:
         if judge_frac is not None and judge_frac > PASS_MAX_FRAC:
-            return "CHAOS"
+            df = decided_frac(decided, pixels)
+            return "CHAOS" if df is None else verdict_for(df)
         return verdict_for(frac)
     if flat:
         return "WARN"            # vue uniforme : rien n'est jugé
@@ -233,6 +297,26 @@ def cmd_types_scout(args) -> None:
     print(f"✓ {TYPE_SCENES}")
 
 
+def judge_summary(c: dict) -> str:
+    """Colonne « juge » d'une scène (console et scorecard)."""
+    if c.get("frac") is None:
+        return str(c.get("judge"))
+    j = f"{c['diff_px']} px ≠ GMP 256 b ({100 * c['frac']:.2f} %)"
+    jf, d = c.get("judge_frac"), c.get("decided")
+    if jf is None:
+        return j
+    if jf <= PASS_MAX_FRAC:
+        return j + " — juge convergé"
+    if not d:
+        return j + (f" — juge NON convergé ({100 * jf:.0f} % entre 256 et "
+                    f"512 b)")
+    top = JUDGE_LADDER[d["levels"] - 1]
+    return (f"{d['wrong_escaped']}/{d['decided_escaped']} px décidés faux "
+            f"({100 * d['wrong_escaped'] / max(d['decided_escaped'], 1):.1f} %)"
+            f" · {d['undecided']} indécis · {d['leak']}/{d['decided_capped']} "
+            f"fuites au plafond — juge 256…{top} b par pixel")
+
+
 # --- axe --------------------------------------------------------------------
 
 def _scene(tid: int, sc: dict, which: str, size: tuple[int, int],
@@ -268,7 +352,7 @@ def _scene(tid: int, sc: dict, which: str, size: tuple[int, int],
     if st != "ok":
         return {**res, "status": st}
     a = read_fmap_iterations(m_a)
-    frac = det = judge_frac = None
+    frac = det = judge_frac = decided = None
     if tid in NO_JUDGE:
         m_b = outdir / f"{stem}.b.fmap"
         st, _, _ = _run(args, m_b, JUDGE_SIZE, timeout, mem_limit_mb, env)
@@ -296,9 +380,24 @@ def _scene(tid: int, sc: dict, which: str, size: tuple[int, int],
                     judge_frac = (sum(1 for x, y in zip(g, g2) if x != y)
                                   / max(len(g), 1))
                     res["judge_frac"] = round(judge_frac, 6)
+                    if judge_frac > PASS_MAX_FRAC:
+                        # Juge non convergé sur la scène : décider PAR PIXEL,
+                        # avec un troisième barreau si le délai le permet.
+                        ladder = [g, g2]
+                        m_g3 = outdir / f"{stem}.gmp1024.fmap"
+                        st3, _, _ = _run(
+                            args + ["--algorithm", "gmp", "--precision-bits",
+                                    str(JUDGE_LADDER[2])], m_g3, JUDGE_SIZE,
+                            judge_timeout * 6, mem_limit_mb, env)
+                        if st3 == "ok":
+                            ladder.append(read_fmap_iterations(m_g3))
+                        cap = fmap_params(m_a).get("iteration_max") or 0
+                        decided = classify_pixels(a, ladder, cap)
+                        res["decided"] = decided
         else:
             res["judge"] = f"gmp:{st}"
-    res["verdict"] = scene_verdict(frac, det, res["flat"], judge_frac)
+    res["verdict"] = scene_verdict(frac, det, res["flat"], judge_frac,
+                                   decided, len(a))
     return res
 
 
@@ -329,10 +428,8 @@ def axis_types(size: tuple[int, int] = (256, 160), judge_timeout: float = 20.0,
         if r.get("status") != "ok":
             print(f"✗ {r.get('status')}")
             continue
-        j = (f"{r['diff_px']} px ≠ GMP ({100 * r['frac']:.2f} %)"
-             if r.get("frac") is not None else r.get("judge"))
         print(f"{r['verdict']:4s} {r['path'] or '—':12s} {r['secs']:.3f}s "
-              f"{r['ns_px_iter']} ns/px·it — {j}")
+              f"{r['ns_px_iter']} ns/px·it — {judge_summary(r)}")
     counts: dict[str, int] = {}
     for r in cases.values():
         if r.get("status") == "ok":
@@ -342,7 +439,8 @@ def axis_types(size: tuple[int, int] = (256, 160), judge_timeout: float = 20.0,
             "total_s": round(sum(r.get("secs") or 0 for r in cases.values()), 3)}
 
 
-def types_gaps(card: dict) -> list[dict]:
+def types_gaps(card: dict, known: dict | None = None) -> list[dict]:
+    known = load_known() if known is None else known
     out = []
     for name, c in (card.get("types", {}).get("cases") or {}).items():
         st = c.get("status")
@@ -355,13 +453,35 @@ def types_gaps(card: dict) -> list[dict]:
             continue
         v = c["verdict"]
         unverified = False
+        accepted = False
         if c.get("frac") is not None:
             unverified = c.get("judge_frac") is None
-            note = (f"{c['diff_px']} px ≠ GMP pur ({100 * c['frac']:.2f} %, "
-                    f"path {c.get('path')}) — "
-                    + ("juge 512 b hors délai : NON vérifié" if unverified
-                       else "juge convergé (256 b ≡ 512 b)"))
-            metric, value = "frac", c["frac"]
+            d = c.get("decided")
+            pixels = (d["decided_escaped"] + d["decided_capped"]
+                      + d["undecided"]) if d else 0
+            df = decided_frac(d, pixels)
+            if df is not None:
+                top = JUDGE_LADDER[d["levels"] - 1]
+                note = (f"{d['wrong_escaped']} px faux sur "
+                        f"{d['decided_escaped']} décidés ({100 * df:.2f} %, "
+                        f"path {c.get('path')}) — juge 256…{top} b d'accord "
+                        f"pixel par pixel ; {d['undecided']} indécis")
+                metric, value = "decided_frac", round(df, 6)
+            else:
+                note = (f"{c['diff_px']} px ≠ GMP pur ({100 * c['frac']:.2f} %, "
+                        f"path {c.get('path')}) — "
+                        + ("juge 512 b hors délai : NON vérifié" if unverified
+                           else "juge convergé (256 b ≡ 512 b)"))
+                metric, value = "frac", c["frac"]
+            k = known.get(name)
+            if k and v == "FAIL" and not unverified:
+                if value <= k.get("max_frac", 0):
+                    accepted = True
+                    note += (f" — défaut CONNU (plafond {100 * k['max_frac']:.2f}"
+                             f" % : {k.get('reason', '?')})")
+                else:
+                    note += (f" — AGGRAVÉ au-delà du plafond connu "
+                             f"({100 * k.get('max_frac', 0):.2f} %)")
         elif c.get("flat"):
             note = "vue uniforme : la scène ne juge rien (types-scout)"
             metric, value = "flat", True
@@ -370,7 +490,8 @@ def types_gaps(card: dict) -> list[dict]:
             metric, value = "deterministic", False
         out.append({"axis": "types", "case": name, "metric": metric,
                     "value": value, "baseline": None,
-                    "severity": 1 if (v == "FAIL" and not unverified) else 4,
+                    "severity": (1 if (v == "FAIL" and not unverified
+                                       and not accepted) else 4),
                     "note": note})
     return out
 
@@ -390,14 +511,15 @@ def types_md(t: dict) -> list[str]:
             L.append(f"| {tid} {tname} | {which} | — | — | — | — | "
                      f"{c.get('status')} | — |")
             continue
-        j = (f"{c['diff_px']} px ({100 * c['frac']:.2f} %)"
-             if c.get("frac") is not None else c.get("judge"))
-        if c.get("judge_frac") is not None:
-            j += (" — juge convergé" if c["judge_frac"] <= PASS_MAX_FRAC else
-                  f" — juge NON convergé ({100 * c['judge_frac']:.0f} % "
-                  f"entre 256 et 512 b)")
+        j = judge_summary(c)
         L.append(f"| {tid} {tname} | {which} | {c.get('path') or '—'} | "
                  f"{c['secs']:.3f} | {c.get('ns_px_iter')} | "
                  f"{c.get('mean_iter')} | {j} | {c['verdict']} |")
+    L.append("")
+    L.append("_« px décidés faux » : quand le juge GMP ne converge pas sur la "
+             "scène entière, la production est jugée sur les seuls pixels où "
+             "256, 512 et 1024 b rendent le même compte fini. `CHAOS` = la "
+             "scène en décide moins de 5 %. Les FAIL connus et leur plafond : "
+             "`harness/types-known.json`._")
     L.append("")
     return L

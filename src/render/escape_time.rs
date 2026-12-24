@@ -403,7 +403,15 @@ fn render_escape_time_f64_cancellable_with_reuse(
     // pixels signalés (chantier de correction n° 1, `render::std_reliability`).
     let tracking = batch_phase
         .as_ref()
-        .and_then(|phase| crate::render::std_reliability::std_tracking_plan(params, phase));
+        .and_then(|phase| {
+            use crate::render::std_reliability::{self as sr, StdCorrection};
+            let plan = sr::std_tracking_plan(params, phase)?;
+            // Bord d'une famille à pliage : la correction renoncerait — ne pas
+            // payer le traqueur (mode `observe` : il est là pour rapporter).
+            let hopeless =
+                plan == (StdCorrection::Budgeted, true) && sr::budgeted_probe_gives_up(params, phase);
+            (!hopeless).then_some(plan)
+        });
     let flagged_all: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     // Types à boucle scalaire suivie (Barnsley — `render::scalar_reliability`).
     let scalar_track = if batch_phase.is_none() && !need_orbits && !need_distances {
