@@ -651,6 +651,48 @@ fn deep_hybrid_perturbation_matches_gmp() {
     }
 }
 
+/// Hybride au noyau : l'image garde le centre de la VUE, la grille prend le
+/// repère K du noyau. Sur la vue de la golden `hybrid_mbs_nucleus_5e28`
+/// (561 pixels sur 16 000 y dépassaient 980 bits et restaient faux), puis
+/// décalée d'un tiers de vue : l'écart au noyau passait par K, ce qui
+/// déplaçait l'image, sauf les pixels corrigés.
+#[test]
+fn hybrid_nucleus_view_matches_gmp() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (w, h) = (64u32, 40u32);
+    let y = "-0.63273825005467603656355404952516412508248012347974";
+    for x in [
+        "-0.47440497922134294393257782108631901088365424440068",
+        "-0.474404979221342943932577821113",
+    ] {
+        let mut p = default_params_for_type(FractalType::Mandelbrot, w, h);
+        p.formula.hybrid_phases = Some(vec![FractalType::Mandelbrot, FractalType::BurningShip]);
+        p.engine.find_nucleus = true;
+        crate::fractal::ViewHp::from_center_and_zoom(x, y, "5e28", w, h, 256).unwrap().write_to_params(&mut p);
+        p.iteration_max = 12_000;
+        let mut cache = None;
+        let out = crate::render::render_request(crate::render::RenderRequest::new(&p, &cancel), &mut cache).unwrap();
+        let (k, rotation) = cache.and_then(|c| c.nucleus_transform).expect("noyau trouvé");
+        p.engine.find_nucleus = false;
+        (p.transform_k, p.rotation) = (Some(k), rotation);
+        let all: Vec<usize> = (0..(w * h) as usize).collect();
+        let judge = |bits: u32| {
+            let mut q = p.clone();
+            q.engine.precision_bits = bits;
+            gmp_pixels(&q, &GmpPointContext::new(&q), &cancel, &all).unwrap()
+        };
+        let (a, b) = std::thread::scope(|s| {
+            let a = s.spawn(|| judge(2000));
+            (judge(3000), a.join().unwrap())
+        });
+        assert!(a.iter().zip(&b).all(|(a, b)| a.1 == b.1), "juge non convergé");
+        let wrong = b.iter().filter(|g| out.iterations[g.0] != g.1).count();
+        let distinct = b.iter().map(|g| g.1).collect::<std::collections::HashSet<_>>().len();
+        println!("{wrong} faux, {distinct} comptes");
+        assert!(distinct > 300 && wrong == 0, "{x} : {wrong} pixels faux, {distinct} comptes");
+    }
+}
+
 /// Vue profonde traversée par le cercle d'évasion : `||z| − R|` y est sous
 /// l'arrondi f64, la perturbation non corrigée décale d'une itération jusqu'à
 /// la moitié des pixels. Axe réel, `z_12 = R` résolu en GMP : la même vue vaut

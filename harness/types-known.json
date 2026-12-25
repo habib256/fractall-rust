@@ -1,35 +1,4 @@
 {
- "note": "Défauts de correction CONNUS de l'axe types (harness.py score). Une scène listée reste FAIL au scorecard et dans les gaps (sévérité 4) tant que sa fraction de pixels faux — parmi les pixels décidés par l'échelle du juge GMP 256/512/1024 b — ne dépasse pas max_frac ; au-delà elle redevient un gap de correction (sévérité 1, gate CI). Retirer une entrée quand le défaut est corrigé. Mesures du 2026-12-04, 64×40, 5000 itérations.",
- "cases": {
-  "8:Buffalo:edge": {
-   "max_frac": 0.9,
-   "measured": 0.859873,
-   "reason": "bord ×4096 : ~98 % de pixels signalés, au-delà du budget de 12 % du mode Budgeted — la sonde renonce avant la frame, f64 gardé avec avertissement stderr (suivi complet en opt-in FRACTALL_RELIABILITY_STD=all, ×5 à ×8)"
-  },
-  "13:BurningShip:edge": {
-   "max_frac": 0.88,
-   "measured": 0.832685,
-   "reason": "bord ×4096 : ~98 % de pixels signalés, au-delà du budget de 12 % du mode Budgeted — la sonde renonce avant la frame, f64 gardé avec avertissement stderr (suivi complet en opt-in FRACTALL_RELIABILITY_STD=all, ×5 à ×8)"
-  },
-  "18:PerpendicularBurningShip:edge": {
-   "max_frac": 0.88,
-   "measured": 0.837104,
-   "reason": "bord ×4096 : 98 % de pixels signalés, au-delà du budget de 12 % du mode Budgeted — f64 gardé, avertissement stderr depuis le 2026-12-04"
-  },
-  "19:Celtic:edge": {
-   "max_frac": 0.87,
-   "measured": 0.825472,
-   "reason": "bord ×4096 : ~98 % de pixels signalés, au-delà du budget de 12 % du mode Budgeted — la sonde renonce avant la frame, f64 gardé avec avertissement stderr (suivi complet en opt-in FRACTALL_RELIABILITY_STD=all, ×5 à ×8)"
-  },
-  "10:BarnsleyMandelbrot:edge": {
-   "max_frac": 0.74,
-   "measured": 0.69112,
-   "reason": "type fuyant : 99 % de pixels signalés, 97 % au-delà du dd et du budget GMP — f64 gardé AVEC avertissement stderr"
-  },
-  "23:Multibrot:edge": {
-   "max_frac": 0.68,
-   "measured": 0.632429,
-   "reason": "puissance demi-entière SUIVIE depuis le 2026-12-04 (f64 tracé → dd → qd → GMP sous budget) : la coupure de √z replie le plan, ~30 % d'orbites bornées chaotiques et des évadés qui exigent le qd/GMP hors budget — pixels laissés en f64 avec avertissement"
-  }
- }
+ "note": "Défauts de correction CONNUS de l'axe types (harness.py score). Une scène listée reste FAIL au scorecard et dans les gaps (sévérité 4) tant que sa fraction de pixels faux — parmi les pixels décidés par l'échelle du juge GMP — ne dépasse pas max_frac ; au-delà elle redevient un gap de correction (sévérité 1, gate CI). Retirer une entrée quand le défaut est corrigé. Vide depuis le 2026-12-26 : les six bords chaotiques sont justes (0 pixel faux contre GMP convergé).",
+ "cases": {}
 }

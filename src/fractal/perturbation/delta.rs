@@ -203,8 +203,16 @@ pub(crate) fn bla_c_norm(params: &FractalParams) -> f64 {
 /// (chemin par pixel : une seule évaluation au lieu de deux).
 #[inline]
 fn bla_c_norm_for(params: &FractalParams, pixel_spacing: f64) -> f64 {
+    pixel_spacing * bla_radius_px(params)
+}
+
+/// max |δc| majoré, en pixels : la diagonale entière (deux fois l'écart au
+/// centre), étirée par σ₁(K) — davantage si la référence est un noyau à plus
+/// d'une demi-diagonale du centre de vue.
+fn bla_radius_px(params: &FractalParams) -> f64 {
     let diag_px = ((params.width as f64).powi(2) + (params.height as f64).powi(2)).sqrt();
-    pixel_spacing * diag_px * params.transform_sigma1()
+    let radius = diag_px * params.transform_sigma1();
+    radius.max(0.5 * radius + params.sampling.reference_distance_px)
 }
 
 /// Construit l'entrée cache BLA (table unifiée + éventuelle table dd) pour ce
@@ -334,10 +342,7 @@ fn build_bla_entry(
                     sy.abs()
                         .div(FloatExp::from_f64(params.height.max(1) as f64)),
                 );
-            let diag_px = ((params.width as f64).powi(2) + (params.height as f64).powi(2)).sqrt();
-            // Même facteur σ₁(K) que `bla_c_norm` (grille δc étirée par un
-            // K skewé — no-op à 1.0 pour rotation pure).
-            px * (diag_px * params.transform_sigma1())
+            px * bla_radius_px(params)
         };
         Some(
             formula

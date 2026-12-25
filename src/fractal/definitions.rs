@@ -51,6 +51,7 @@ pub fn default_params_for_type(fractal_type: FractalType, width: u32, height: u3
             jitter_scale: 0.0,
             aa_subpixel_offset: [0.0, 0.0],
             aa_jitter: None,
+            reference_distance_px: 0.0,
         },
         engine: EngineParams {
             algorithm_mode: AlgorithmMode::Auto,

@@ -704,10 +704,16 @@ def run_types_axis():
     known = T.load_known()
     scenes = {f"{t}:{v['name']}:{w}" for t, v in sc.items()
               for w in ("home", "edge")}
-    _check(known and all(n in scenes and 0 < e["max_frac"] <= 1
+    _check(all(n in scenes and 0 < e["max_frac"] <= 1
                          and e["measured"] <= e["max_frac"] and e.get("reason")
                          for n, e in known.items()),
            "types-known.json : scènes existantes, plafond ≥ mesure, raison")
+    _check(T.differing([1, 2, 3, 4], [1, 2, 3, 5]) == 0.25
+           and T.JUDGE_MAX_BITS >= 8192,
+           "types : l'échelle du juge monte jusqu'à converger (Buffalo 4 400 b)")
+    _check("GMP 4096 b" in T.judge_summary(
+               {"frac": 0.0, "diff_px": 0, "judge_frac": 0.0, "judge_bits": 4096}),
+           "types : la précision du juge convergé est affichée")
     _check(T.ns_per_px_iter(1.0, 1000.0, 1000, 4) == 4000.0,
            "types : ns par pixel·itération·thread")
     micro = config.tier_config("micro")

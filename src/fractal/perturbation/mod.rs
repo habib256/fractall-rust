@@ -624,6 +624,16 @@ fn settle_circle_pixels(
     Some(())
 }
 
+/// Distance du centre de vue à la référence, en pixels.
+fn reference_distance_px(params: &FractalParams, cache: &ReferenceOrbitCache) -> f64 {
+    let plan = ResolvedSamplingPlan::with_reference(params, cache.precision_bits.max(256), cache);
+    let Some((x, y)) = plan.ref_offset else { return 0.0 };
+    let (sx, sy) = effective_spans_fexp(params);
+    let px = sx.abs().div(FloatExp::from_f64(params.width.max(1) as f64));
+    let py = sy.abs().div(FloatExp::from_f64(params.height.max(1) as f64));
+    FloatExp::from_gmp(&x.hypot(&y)).div(px.max(py)).to_f64()
+}
+
 /// Taille de pixel au-dessus de laquelle une vue est « peu profonde » pour la
 /// correction dd : le domaine que le mode Auto rend par le path f64 standard
 /// (pixel > ~1e-12), avec une décade de marge.
@@ -805,13 +815,6 @@ fn correct_pixels_dd(
                 re = re.add(jit_re.mul(DdE::from_f64(jx)));
                 im = im.add(jit_im.mul(DdE::from_f64(jy)));
             }
-            // Décalage vers la référence AVANT la rotation, comme le
-            // plein cadre (la réutilisation hors centre est gatée sans
-            // rotation : l'ordre est sans effet, on garde le même).
-            if let Some((off_re, off_im)) = offset_dd {
-                re = re.add(off_re);
-                im = im.add(off_im);
-            }
             // Rotation/transform K (coefficients f64, comme le plein
             // cadre) appliquée au dc dd : sans elle, une scène tournée
             // (olbaid3) partait au GMP par pixel — 11 s pour 1 pixel.
@@ -820,6 +823,12 @@ fn correct_pixels_dd(
                     re.mul_f64(a).add(im.mul_f64(b)),
                     re.mul_f64(c).add(im.mul_f64(d)),
                 ),
+                None => (re, im),
+            };
+            // `centre_vue − cref` n'est pas dans le repère de la grille : ajouté
+            // APRÈS K, comme `DcGmpContext::compute_dc_ref`.
+            let (re, im) = match offset_dd {
+                Some((off_re, off_im)) => (re.add(off_re), im.add(off_im)),
                 None => (re, im),
             };
             ComplexDDExp { re, im }
@@ -1385,12 +1394,15 @@ pub fn render_perturbation_with_cache(
     // utilisateur plus haut (5000) réutilisé à 2000 imposait ses 5000, et un
     // cache bâti à 200 sans ajustement servi à 40 ne relevait pas à 160.
     let cache_lift = effective_cap;
-    let params = if cache_lift > params.iteration_max || nucleus_k.is_some() {
+    let params = if cache_lift > params.iteration_max || params.engine.find_nucleus {
         let mut adjusted = params.clone();
         adjusted.iteration_max = adjusted.iteration_max.max(cache_lift);
         if let Some((k, rot_deg)) = nucleus_k {
             adjusted.transform_k = Some(k);
             adjusted.rotation = rot_deg;
+        }
+        if params.engine.find_nucleus {
+            adjusted.sampling.reference_distance_px = reference_distance_px(params, &cache);
         }
         std::borrow::Cow::Owned(adjusted)
     } else {
@@ -1514,14 +1526,20 @@ pub fn render_perturbation_with_cache(
     // G10.2 : offset dc = centre_vue − centre_référence. La boucle calcule
     // `c = cref + dc` ; pour que `c` soit la coordonnée réelle du pixel il faut
     // `dc = grille + (centre_vue − cref)`. NUL quand la référence est centrée
-    // (exact-reuse / rebuild, tous les chemins actuels) ; non-nul UNIQUEMENT en
-    // réutilisation subset off-center (G10.2), qui est gated sans rotation → on
-    // peut l'ajouter à la grille pré-rotation (séparable) sans risque.
+    // (exact-reuse / rebuild) ; non nul en réutilisation subset off-center
+    // (G10.2, sans rotation : ajouté à la grille séparable) et quand la
+    // référence est un NOYAU, dont le repère K tourne la grille mais pas cet
+    // écart — ajouté alors par pixel, après K.
     let (off_re_fexp, off_im_fexp) = resolved_sampling
         .ref_offset
         .as_ref()
         .map(|(re, im)| (FloatExp::from_gmp(re), FloatExp::from_gmp(im)))
         .unwrap_or((FloatExp::from_f64(0.0), FloatExp::from_f64(0.0)));
+    let after_k = rot.is_some().then_some((off_re_fexp, off_im_fexp));
+    let (off_re_fexp, off_im_fexp) = match after_k {
+        Some(_) => (FloatExp::from_f64(0.0), FloatExp::from_f64(0.0)),
+        None => (off_re_fexp, off_im_fexp),
+    };
     let dc_re_fexp: Vec<FloatExp> = (0..width)
         .map(|i| x_range_fexp * ((i as f64 + 0.5 + aa_dx) * inv_width - 0.5) + off_re_fexp)
         .collect();
@@ -1761,6 +1779,10 @@ pub fn render_perturbation_with_cache(
                             re: dc.re * a + dc.im * b,
                             im: dc.re * c + dc.im * d,
                         },
+                        None => dc,
+                    };
+                    let dc = match after_k {
+                        Some((re, im)) => ComplexExp { re: dc.re + re, im: dc.im + im },
                         None => dc,
                     };
 
