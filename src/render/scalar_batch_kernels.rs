@@ -436,21 +436,30 @@ impl<const L: usize> Kernel<L> for Nova<'_> {
         let n2 = norm2(s.zr, s.zi);
         let denom = select(lt(n2, one), one, n2);
         let converged = lt(div(diff, denom), k(1e-7 * 1e-7));
-        // Borne (`scalar_newton`, opération par opération ; `bad` y est
-        // collant, `e` n'est lue que tant qu'il est faux).
+        // Borne (`scalar_newton::nova_f64`, opération par opération ; `bad` y
+        // est collant, `e` n'est lue que tant qu'il est faux).
         let b = nw::Bound::new(3, U64);
-        let (a, q, e, r) = (s.n2.sqrt(), dd.sqrt(), s.e, self.0.bailout);
+        let (a, q, e, r) = (s.n2.sqrt(), three * s.n2, s.e, self.0.bailout);
+        let inv = div(one, a);
         let sa = norm2(sr_, si_).sqrt();
         let rs = k(2.0 * U64) * a + k(b.step) * sa;
         let near = le(e * k(b.radius), a);
-        let pole = lt(q * (div(k(b.pole_e) * e, a) + k(b.pole_u)), (q - k(nw::NOVA_POLE)).abs());
-        let prop = e * (div(k(b.d1) * (sa + rs), a) + div(k(b.second) * e, q * (a * a)));
+        let pole = lt(q * (k(b.pole_e) * e * inv + k(b.pole_u)), (q - k(nw::NOVA_POLE)).abs());
+        let inv2 = inv * inv;
+        let prop = e * (k(b.d1) * (sa + rs) * inv + k(b.second / 3.0) * e * (inv2 * inv2));
         let rnd = rs + k(U64) * ((tr.abs() + ti.abs()) + (s.zr.abs() + s.zi.abs())) + s.p[2];
         let en = (prop + rnd) * k(1.0 + 64.0 * U64);
         let esc = le((n2 - k(r * r)).abs(), en * k(2.0 * r + E_MAX_NL)).or(lt(en, k(E_MAX_NL)).not());
-        let (df, lim) = (diff.sqrt(), k(nw::NOVA_CONV) * denom.sqrt());
-        let conv = le((df - lim).abs(), (e + en) * k(1.0 + 1e-6) + k(8.0 * U64) * (df + lim));
-        s.bad = s.bad.or(near.not()).or(pole.not()).or(esc).or(conv);
+        s.bad = s.bad.or(near.not()).or(pole.not()).or(esc);
+        // Convergence : indéterminée seulement si |z' − z| < 2·seuil ou si
+        // l'erreur atteint le quart du seuil (sinon |z' − z| − seuil ≥ seuil
+        // ≥ 1e-7 dépasse la marge) — deux racines épargnées presque partout.
+        let eps = nw::NOVA_CONV;
+        let close = lt(diff, k(4.0 * eps * eps) * denom).or(lt(k(0.25 * eps), e + en));
+        if close.and(s.bad.not()).any() {
+            let (df, lim) = (diff.sqrt(), k(eps) * denom.sqrt());
+            s.bad = s.bad.or(le((df - lim).abs(), (e + en) * k(1.0 + 1e-6) + k(8.0 * U64) * (df + lim)));
+        }
         s.e = en;
         s.n2 = n2;
         (converged.or(lt(k(self.0.bailout * self.0.bailout), n2)), flat)

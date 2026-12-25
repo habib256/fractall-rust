@@ -163,6 +163,10 @@ pub(super) fn newton_f64(z0: Complex64, degree: u32, e0: f64, iteration_max: u32
 
 /// Nova (`p = 3`, relaxation 1) : `iterations::nova` tracée. `e_c` : erreur
 /// du pixel.
+///
+/// Même borne qu'[`advance`], écrite pour le débit : `|q| = 3|z|²` à quelques
+/// `u` près (couverts par `pole_u` et par l'arrondi de `0,57`), donc ni racine
+/// de `|q|²` ni division de plus que `1/a`.
 pub(super) fn nova_f64(c: Complex64, e_c: f64, iteration_max: u32, bailout: f64) -> (u32, Complex64, bool) {
     let b = Bound::new(3, U64);
     let bailout_sqr = bailout * bailout;
@@ -180,7 +184,11 @@ pub(super) fn nova_f64(c: Complex64, e_c: f64, iteration_max: u32, bailout: f64)
         let denominator = three * z_sq;
         let q2 = denominator.norm_sqr();
         let a = f64::sqrt(n2);
-        bad = bad || pole_undetermined(&b, a, q2, e, NOVA_POLE);
+        let inv = 1.0 / a;
+        let q = 3.0 * n2;
+        bad = bad
+            || !(e * b.radius <= a)
+            || !(q * (b.pole_e * e * inv + b.pole_u) < (q - NOVA_POLE).abs());
         if q2 < 1e-20 {
             break;
         }
@@ -192,10 +200,14 @@ pub(super) fn nova_f64(c: Complex64, e_c: f64, iteration_max: u32, bailout: f64)
         n2 = z.norm_sqr();
         let denom = if n2 < 1.0 { 1.0 } else { n2 };
         if !bad {
-            let (en, far) = advance(&b, a, s, q2, t, z, e, e_c);
+            let sa = s.norm_sqr().sqrt();
+            let rs = 2.0 * U64 * a + b.step * sa;
+            let inv2 = inv * inv;
+            let prop = e * (b.d1 * (sa + rs) * inv + b.second / 3.0 * e * (inv2 * inv2));
+            let rnd = rs + U64 * ((t.re.abs() + t.im.abs()) + (z.re.abs() + z.im.abs())) + e_c;
+            let en = (prop + rnd) * (1.0 + 64.0 * U64);
             let (diff, lim) = (diff_sq.sqrt(), NOVA_CONV * denom.sqrt());
-            bad = far
-                || escape_undetermined(n2, bailout, en)
+            bad = escape_undetermined(n2, bailout, en)
                 || (diff - lim).abs() <= (e + en) * (1.0 + 1e-6) + 8.0 * U64 * (diff + lim);
             e = en;
         }

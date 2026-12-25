@@ -50,7 +50,14 @@
 - ✅ (après-midi du 25) Types hors bytecode en vue profonde : Newton, Nova et
   Alpha Julia suivis, étages td / qd toujours tentés sous un pixel de 1e-13. Les
   27 types escape-time jugés à 1e14, 1e18 et 1e24 sur un bord (600 it., GMP 384 =
-  768 b) : 0 pixel faux, Burning Ship excepté (correction en option).
+  768 b) : 0 pixel faux, sauf Burning Ship à 1e24 (50 %, une itération d'écart).
+- Ouvert : Burning Ship en perturbation, vue traversée par le cercle d'évasion.
+  `FRACTALL_RELIABILITY_FAMILY=all` n'y suffit pas : il faut aussi
+  `FRACTALL_F64_MARGIN=1` (test de détermination à l'évasion, coupé au tier f64
+  parce qu'il coûte +75 à +195 %).
+- Ouvert : Nova 1e9 en 720p 0,24 → 1,7 s, un tiers des pixels part au dd parce
+  que le seuil de convergence traverse la vue ; accueils Newton / Nova +4 à +6 ms
+  en 640×360.
 - Ouvert : Barnsley Mandelbrot 1e14 à 1e20 : 8 à 11 s en 720p, 20 % des pixels
   dépassent le qd et finissent en GMP (256 b, puis la précision que leur compte
   exige). Étages en virgule fixe à écrire.

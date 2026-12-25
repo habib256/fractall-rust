@@ -1272,9 +1272,11 @@ dd / td / qd en voies (`scalar_lanes_steps::newton_step`, degré dans `k`), GMP
 ensuite. Newton : degrés 2 à 64, pixel > 1e-45 (GMP au-delà). ⚠️ Le test de
 convergence de Nova se forme en pleine précision dans les voies : sur les normes
 f64 une vue profonde traversée par le seuil partait ENTIÈRE au GMP. Coût 720p :
-accueils +20 à +30 ms, Newton 1e14 > 25 → 0,8 s, Nova 1e14 0,2 → 4,4 s.
+accueils +20 à +30 ms, Newton 1e14 > 25 → 0,7 s, Nova 1e2 0,15 → 0,32 s, 1e9
+0,24 → 1,7 s, 1e14 0,2 → 4,2 s.
 Verrous `tracked_newton_and_nova_are_bit_identical_to_production_loops`,
-`deep_newton_nova_and_alpha_julia_match_gmp`.
+`deep_newton_nova_and_alpha_julia_match_gmp`, `newton_basins_match_gmp` (racine
+atteinte : un pixel convergé vaut toujours le plafond, son compte ne juge rien).
 **Vues profondes des boucles scalaires (même jour)** — sous un pixel de 1e-13 les
 étages td / qd tournent TOUJOURS (le GMP qui suit y est sans budget : les sauter
 coûtait ×2 à ×6 — Multibrot 2,5 1e20 > 25 → 3,7 s, Mandelbrot Sin > 25 → 6 s) ;
