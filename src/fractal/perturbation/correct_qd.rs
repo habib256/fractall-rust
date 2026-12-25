@@ -17,7 +17,7 @@ use super::orbit_qd::build_qd_orbit;
 use super::qd::ComplexQd;
 use super::sampling::DcGmpContext;
 use crate::fractal::bytecode::pixel_loop::PixelLoopLimits;
-use crate::fractal::bytecode::pixel_loop_qd::{iterate_pixel_qd_mandelbrot, qd_scale_for};
+use crate::fractal::bytecode::pixel_loop_qd::{iterate_pixel_qd_mandelbrot, lanes, qd_scale_for};
 use crate::fractal::FractalParams;
 
 /// Résultat qd d'un pixel : `(index, itérations, z_final, fiable)`. Un pixel
@@ -51,42 +51,68 @@ pub(super) fn correct_pixels_qd(
     let limits = PixelLoopLimits::from(params);
     let runaway = crate::fractal::bytecode::reliability::reliability_runaway() as f32;
     let width = params.width.max(1) as usize;
-    let res: Vec<QdFix> = indices
+    // Même critère d'évasion relatif que le dd.
+    let judge = |(it, z, bound): (u32, Complex64, f32)| {
+        let bound = if it < limits.iteration_max {
+            crate::fractal::bytecode::pixel_loop_dd::dd_escape_bound(bound, z)
+        } else {
+            bound
+        };
+        (it, z, bound < runaway)
+    };
+    // dc·2^s exact, puis arrondi en qd ; `None` hors du domaine d'échelle.
+    let scaled: Vec<Option<(ComplexQd, i32)>> = indices
         .par_iter()
         .map(|&idx| {
-            let fail = (idx, 0, Complex64::new(0.0, 0.0), false);
-            if cancel.load(Ordering::Relaxed) {
-                return fail;
-            }
-            let dc = dc_ctx.compute_dc_ref(idx % width, idx / width);
-            let e = [dc.real(), dc.imag()]
-                .iter()
-                .filter_map(|f| f.get_exp())
-                .max();
-            let Some(s) = e.and_then(|e| qd_scale_for(e as i64)) else {
-                return fail;
-            };
-            let mut dc_s = dc;
-            dc_s <<= s as u32;
+            let mut dc = dc_ctx.compute_dc_ref(idx % width, idx / width);
+            let e = [dc.real(), dc.imag()].iter().filter_map(|f| f.get_exp()).max()?;
+            let s = qd_scale_for(e as i64)?;
+            dc <<= s as u32;
             let mut scratch = rug::Float::new(prec.max(64));
-            let dc_q = ComplexQd::from_complex(&dc_s, &mut scratch);
-            let (r, bound) =
-                iterate_pixel_qd_mandelbrot(orbit, &zq.z, dc_q, s, zq.prec, limits, true);
-            // Même critère d'évasion relatif que le dd.
-            let bound = if r.iteration < limits.iteration_max {
-                crate::fractal::bytecode::pixel_loop_dd::dd_escape_bound(bound, r.z_final)
-            } else {
-                bound
-            };
-            (idx, r.iteration, r.z_final, bound < runaway)
+            Some((ComplexQd::from_complex(&dc, &mut scratch), s))
         })
         .collect();
+    let mut res: Vec<QdFix> = indices.iter().map(|&i| (i, 0, Complex64::new(0.0, 0.0), false)).collect();
+    let mut td_kept = 0;
+    if lanes::supported(orbit, &zq.z) {
+        // Triple-double d'abord : la plupart des refus du dd n'ont besoin que
+        // de quelques dizaines de bits de plus.
+        for (k, stage) in [lanes::td_stage, lanes::qd_stage].into_iter().enumerate() {
+            let todo: Vec<usize> = (0..res.len()).filter(|&i| !res[i].3 && scaled[i].is_some()).collect();
+            if todo.is_empty() || cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let points: Vec<_> = todo.iter().filter_map(|&i| scaled[i]).collect();
+            let got = stage(&lanes::Stage {
+                z: &zq.z,
+                points: &points,
+                ref_prec: zq.prec,
+                iteration_max: limits.iteration_max,
+                bailout: limits.bailout,
+                cancel,
+            });
+            for (&i, r) in todo.iter().zip(got) {
+                let (it, z, ok) = judge(r);
+                res[i] = (indices[i], it, z, ok);
+                td_kept += (ok && k == 0) as usize;
+            }
+        }
+    } else {
+        res.par_iter_mut().zip(&scaled).for_each(|(out, point)| {
+            let (Some((dc, s)), false) = (*point, cancel.load(Ordering::Relaxed)) else {
+                return;
+            };
+            let (r, bound) = iterate_pixel_qd_mandelbrot(orbit, &zq.z, dc, s, zq.prec, limits, true);
+            let (it, z, ok) = judge((r.iteration, r.z_final, bound));
+            *out = (out.0, it, z, ok);
+        });
+    }
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
     if super::perf_enabled() {
         eprintln!(
-            "[RELIABILITY-QD] px={} qd_runaway={} orbit_prec={} orbit={:.3}s pixels={:.3}s",
+            "[RELIABILITY-QD] px={} td_kept={td_kept} qd_runaway={} orbit_prec={} orbit={:.3}s pixels={:.3}s",
             indices.len(),
             res.iter().filter(|r| !r.3).count(),
             zq.prec,

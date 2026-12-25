@@ -26,6 +26,9 @@ use crate::fractal::perturbation::counter::PixelCounter;
 use crate::fractal::perturbation::orbit::ReferenceOrbit;
 use crate::fractal::perturbation::qd::{ComplexQd, Qd};
 
+#[path = "pixel_loop_qd_lanes.rs"]
+pub(crate) mod lanes;
+
 /// Unité d'arrondi du qd pour le traqueur : erreur relative mesurée des
 /// opérations sloppy ≤ 2⁻²¹⁰ (test `ops_match_rug_within_qd_unit`), marge ×16.
 pub const U_QD: f64 = 1.214_306_433_183_765e-62; // 2^-206
@@ -444,6 +447,7 @@ mod tests {
             let limits = PixelLoopLimits::uncapped(iter_max, 25.0);
             let span = Float::with_val(prec, 4) / Float::with_val(prec, 10).pow(log10_zoom);
             let mut seen = std::collections::BTreeSet::new();
+            let (mut points, mut want) = (Vec::new(), Vec::new());
             for j in 0..8 {
                 for i in 0..8 {
                     let fx = Float::with_val(prec, (i as f64 + 0.5) / 8.0 - 0.5) * &span;
@@ -460,7 +464,33 @@ mod tests {
                     let (it, _) = iterate_point_mpc(&g, &c);
                     assert_eq!(r.iteration, it, "zoom 1e{log10_zoom} pixel ({i},{j})");
                     seen.insert(it);
+                    points.push((dq, s));
+                    want.push((it, r.z_final));
                 }
+            }
+            // Mêmes pixels par les voies : qd toujours garanti, td s'il le dit.
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let st = lanes::Stage {
+                z: &zq.z,
+                points: &points,
+                ref_prec: zq.prec,
+                iteration_max: iter_max,
+                bailout: 25.0,
+                cancel: &cancel,
+            };
+            for (name, got) in [("td", lanes::td_stage(&st)), ("qd", lanes::qd_stage(&st))] {
+                let mut kept = 0;
+                for (k, (g, w)) in got.iter().zip(&want).enumerate() {
+                    if g.2 < 1e-6 {
+                        kept += 1;
+                        assert_eq!(g.0, w.0, "{name} 1e{log10_zoom} point {k}");
+                        assert!((g.1 - w.1).norm() <= 1e-5 * w.1.norm().max(1.0), "{name} 1e{log10_zoom} z {k}");
+                    }
+                }
+                assert!(kept == want.len(), "{name} 1e{log10_zoom} : {kept} garantis");
+                let one = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+                let alone = one.install(|| if name == "td" { lanes::td_stage(&st) } else { lanes::qd_stage(&st) });
+                assert!(got.iter().zip(&alone).all(|(a, b)| a.0 == b.0 && a.2.to_bits() == b.2.to_bits()));
             }
             // Anti-vacuité : la grille n'est pas uniforme (les niveaux
             // profonds — intérieur à 1e30, bande lisse à 1e200 — n'exercent
@@ -476,6 +506,7 @@ mod tests {
     fn qd_sources_only_read_env_through_once_lock() {
         let sources = [
             ("bytecode/pixel_loop_qd.rs", include_str!("pixel_loop_qd.rs")),
+            ("bytecode/pixel_loop_qd_lanes.rs", include_str!("pixel_loop_qd_lanes.rs")),
             ("perturbation/qd.rs", include_str!("../perturbation/qd.rs")),
             ("perturbation/orbit_qd.rs", include_str!("../perturbation/orbit_qd.rs")),
             ("perturbation/correct_qd.rs", include_str!("../perturbation/correct_qd.rs")),
@@ -523,6 +554,16 @@ mod tests {
             true,
         );
         assert!(b.is_infinite() || b >= 1e30, "borne {b:e}");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let st = lanes::Stage {
+            z: &zq,
+            points: &[(dq, s)],
+            ref_prec: 1000,
+            iteration_max: n as u32 - 1,
+            bailout: 25.0,
+            cancel: &cancel,
+        };
+        assert!(lanes::td_stage(&st)[0].2.is_infinite() && lanes::qd_stage(&st)[0].2.is_infinite());
     }
 
     pub(crate) fn lean_orbit() -> ReferenceOrbit {
