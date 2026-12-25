@@ -548,7 +548,8 @@ AlgorithmMode::Auto :
   - Escape-time (Mandelbrot, Julia, BS, Tricorn, Celtic, Buffalo, PerpBS,
     Multibrot puiss. entière, + variantes Julia) :
       should_use_perturbation() (zoom > ~1e13) → perturbation + BLA
-      should_use_gmp_reference() (zoom > 1e16) → GMP reference
+      should_use_gmp_reference() (zoom > 1e16) → GMP reference, sauf si le
+        path f64 suivi certifie la vue (plans ≠ Mu : std_certifies_deep_view)
       sinon                                    → CPU f64 standard
   - Perturbation incompatible avec plane_transform != Mu → fallback f64/GMP
 
@@ -1041,6 +1042,19 @@ justes, bords laissés en f64 avec avertissement ; `all` rend 0 pixel faux mais
 6 à 18 s en 720p). `--algorithm gmp` rend désormais un hybride en GMP pur qui
 cycle les phases (`gmp::iterate_formula_mpc`) : c'est son juge — avant, il
 retombait en silence sur le f64.
+**Vues PROFONDES des types sans perturbation (2026-12-25)** — le dispatcher ne
+consulte le plan du sage que pour la famille perturbation : Celtic, Buffalo et
+Perp. BS rendaient à toute profondeur l'image f64 brute (85 à 100 % de pixels
+faux dès 1e14), la correction y renonçant au budget. Sous un pixel de 1e-13
+(`deep_view`) elles passent en `GmpCapped` ; les étages directs dépendent de la
+profondeur (`direct_stage_fits` : `bits ≥ −log2(pixel) + 32`), jusqu'au 980 b
+pour tous les pixels restants, puis GMP sans budget quand aucun étage ne porte
+assez loin. Plans ≠ Mu au-delà de 1e16 : ce même path au lieu du GMP de chaque
+pixel (`std_certifies_deep_view`, lu par `wisdom::select_algorithm`). 720p,
+1 000 it., 1e20 : plan 4 18 → 1,1 s ; Celtic 1,2 s, Perp. BS 0,7 s, Buffalo
+7,7 s (orbites chaotiques menées au 980 b) — justes. Les étages en virgule fixe
+relèvent l'annulation (`Queue::pop`). Verrou
+`deep_views_without_perturbation_match_gmp`.
 **Tricorn suivi par défaut + étage double-double DIRECT (2026-11-19)** —
 l'axe `types` du harness a montré 2,5 % de pixels faux sur un bord Tricorn
 ×4096 (juge convergé). Tricorn est désormais traité comme Mandelbrot/Julia :
@@ -1050,7 +1064,7 @@ Julia — par `bytecode/direct_dd.rs` : l'itération directe en double-double
 (~106 b, 10-15 ns/itération) avec sa propre borne (`E_MAX`, marge
 d'évasion), avant le GMP pur (150 ns/itération). Conditions
 (`direct_dd_phase`) : formule mono-phase à opcodes simples, plan Mu, pixel
-≥ 1e-22, PAS le Mandelbrot non hybride (son tier dd de perturbation passe
+à portée du 980 b, PAS le Mandelbrot non hybride (son tier dd de perturbation passe
 avant). Sortie identique au chemin tout-GMP ; Tricorn bord 128×80 :
 correction 0,17-0,27 s → 0,033 s. Burning Ship reste en opt-in : son bord
 est `CHAOS` (98 % de pixels signalés, juge 256 b ≠ 512 b).

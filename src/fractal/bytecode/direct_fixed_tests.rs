@@ -5,6 +5,8 @@ use crate::fractal::bytecode::compile_formula;
 use crate::fractal::FractalType;
 use rug::Float;
 
+static NEVER: AtomicBool = AtomicBool::new(false);
+
 fn value(d: &[i64]) -> Float {
     let mut v = rug::Integer::new();
     for &x in d.iter().rev() {
@@ -134,7 +136,7 @@ fn reliable_fixed_pixels_match_high_precision_gmp() {
             n: u32,
         ) -> Vec<DirectDdResult> {
             let d: Vec<_> = pts.iter().map(dig::<N>).collect();
-            iterate(phase, &d, dig(seed), julia, n, 25.0)
+            iterate(phase, &d, dig(seed), julia, n, 25.0, &NEVER)
         }
         let runs = [
             go::<5>(phase, &pts, &seed, julia, n),
@@ -185,9 +187,9 @@ fn avx2_fixed_lanes_match_portable_lanes() {
             v.sort_by_key(|r| r.0);
             v
         };
-        let a = sorted(drive::<N, Row>(&phase, &pts, &AtomicUsize::new(0), zero, false, 800, 25.0));
+        let a = sorted(drive::<N, Row>(&phase, &pts, &Queue::new(&NEVER), zero, false, 800, 25.0));
         // SAFETY : `avx2` et `fma` viennent d'être détectés.
-        let b = sorted(unsafe { drive_avx2(&phase, &pts, &AtomicUsize::new(0), zero, false, 800, 25.0) });
+        let b = sorted(unsafe { drive_avx2(&phase, &pts, &Queue::new(&NEVER), zero, false, 800, 25.0) });
         assert_eq!(a, b, "{ft:?} N={N}");
         assert!(a.iter().any(|r| r.1.reliable && r.1.iteration < 800));
     }
@@ -207,7 +209,7 @@ fn bench_fixed() {
         let pts = vec![dig::<N>(&c); 8];
         let zero = ([0; N], [0; N]);
         let t = std::time::Instant::now();
-        let r = worker(phase, &pts, &AtomicUsize::new(0), zero, false, 300_000, 25.0);
+        let r = worker(phase, &pts, &Queue::new(&NEVER), zero, false, 300_000, 25.0);
         let its: u64 = r.iter().map(|r| r.1.iteration as u64).sum();
         println!("{} b : {:.1} ns/it", frac_bits(N), t.elapsed().as_secs_f64() * 1e9 / its as f64);
     }

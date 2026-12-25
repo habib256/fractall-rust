@@ -29,6 +29,12 @@
   pliage) de pixels faux sur leurs bords, sans avertissement. Restent budgétés
   les bords d'hybrides à pliage (justes avec `FRACTALL_RELIABILITY_STD=all`,
   6 à 18 s en 720p).
+- ✅ Vues profondes (pixel < 1e-13) de Celtic, Buffalo, Perp. BS : 85 à 100 % de
+  pixels faux → 0 jusqu'à 1e60 ; plans ≠ Mu ×10 à ×15 plus rapides au-delà de
+  1e16.
+- Ouvert : types hors bytecode en vue très profonde. Leur dernier étage est le qd
+  (212 b), puis le GMP sous budget : Multibrot 2,5 1e16 5 % de pixels faux,
+  Barnsley Julia 1e14 à 1e20 5 à 14 %. Non mesuré au-delà de 1e20.
 - Ouvert : les rayons BLA sont stockés au carré en f64 (r² sous-déborde pour
   r < ~1e-162, zooms > ~1e154) — effet non mesuré.
 

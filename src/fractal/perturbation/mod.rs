@@ -185,13 +185,16 @@ fn with_uncapped_perturb_limits(params: &FractalParams) -> FractalParams {
 /// n'a pu être construite (annulation). `track` : détecteur de fiabilité dd
 /// (faux = boucle dd complète « meilleur effort », celle d'avant le
 /// garde-fou, pour les pixels laissés hors budget GMP).
-/// Taille de pixel minimale de l'étage double-double DIRECT : en dessous, `c`
-/// ne tient plus dans 106 bits avec une marge utile (|c|·2⁻¹⁰⁴ ≈ 1e-31).
-pub(crate) const DIRECT_DD_MIN_PIXEL: f64 = 1e-22;
+/// Un étage direct de `bits` bits sert-il à cette profondeur ? Le pixel en
+/// absorbe `−log2(taille)` ; il en faut encore une trentaine pour
+/// l'amplification des erreurs, sans quoi l'étage refuse presque tout.
+pub(crate) fn direct_stage_fits(params: &FractalParams, bits: f64) -> bool {
+    bits >= 32.0 - effective_pixel_size(params).log2()
+}
 
 /// Phase à itérer par l'étage double-double direct de la correction, ou
 /// `None` s'il ne s'applique pas : formule mono-phase à opcodes simples, plan
-/// Mu, vue assez peu profonde, et — sauf `with_dd_tier_types` — PAS le
+/// Mu, vue à portée d'un étage, et — sauf `with_dd_tier_types` — PAS le
 /// Mandelbrot non hybride (dans la correction par perturbation son tier dd
 /// de perturbation, plus rapide, passe avant ; la correction `GmpCapped` du
 /// path standard, qui sert le Mandelbrot TOURNÉ, n'a pas ce tier). Graine
@@ -216,7 +219,7 @@ pub(crate) fn direct_dd_phases(
     use crate::fractal::bytecode::{direct_dd, formula_for_params, Formula};
     if !direct_dd::direct_dd_enabled()
         || (!with_dd_tier_types && crate::fractal::wisdom::dd_tier_applicable(params))
-        || !(effective_pixel_size(params) >= DIRECT_DD_MIN_PIXEL)
+        || !direct_stage_fits(params, DEEPEST_DIRECT_BITS)
     {
         return None;
     }
@@ -395,10 +398,12 @@ pub(crate) fn direct_beyond_dd_pixels(
     cy: &Float,
     dc_ctx: &DcGmpContext,
     flagged: &[usize],
+    cancel: &AtomicBool,
 ) -> (Vec<(usize, u32, Complex64)>, Vec<usize>, std::time::Duration, usize) {
     use crate::fractal::bytecode::direct_dd;
     let t = Instant::now();
-    let (mut fixed, rest) = if !flagged.is_empty() && direct_dd::direct_td_enabled() {
+    let td = direct_dd::direct_td_enabled() && direct_stage_fits(params, 159.0);
+    let (mut fixed, rest) = if !flagged.is_empty() && td {
         direct_td_pixels(params, phase, cx, cy, dc_ctx, flagged)
     } else {
         (Vec::new(), flagged.to_vec())
@@ -409,8 +414,10 @@ pub(crate) fn direct_beyond_dd_pixels(
         // 224 bits en virgule fixe : plus de bits que le quad-double, pour
         // moitié moins cher. Le qd reste le repli des formules et des rayons
         // d'évasion hors du domaine de la virgule fixe.
-        let (fq, rq) = if direct_fixed_applies(params, phase) {
-            fixed_stage::<9>(params, phase, rest)
+        let (fq, rq) = if !direct_stage_fits(params, 212.0) {
+            (Vec::new(), rest)
+        } else if direct_fixed_applies(params, phase) {
+            fixed_stage::<9>(params, phase, rest, cancel)
         } else {
             direct_qd_pixels(params, phase, cx, cy, dc_ctx, &rest)
         };
@@ -419,10 +426,16 @@ pub(crate) fn direct_beyond_dd_pixels(
     } else {
         rest
     };
-    let (more, rest) = direct_fixed_pixels(params, phase, rest);
+    let (more, rest) = direct_fixed_pixels(params, phase, rest, cancel);
     fixed.extend(more);
     (fixed, rest, t_td, n_td)
 }
+
+/// Bits du dernier étage direct.
+pub(crate) const DEEPEST_DIRECT_BITS: f64 = 980.0;
+
+/// Pour les corrections sans jeton d'annulation.
+static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
 
 /// Part des pixels au-delà de laquelle l'étage 980 b ne tourne pas.
 const FIXED_LONG_MAX_FRACTION: f64 = 0.01;
@@ -431,20 +444,28 @@ const FIXED_LONG_MAX_FRACTION: f64 = 0.01;
 /// pixels que le quad-double ne garantit pas. Le point du pixel est recalculé
 /// à la précision de l'étage (le `dc` de la correction n'a que ~256 bits).
 /// Le 980 b coûte trois fois le 476 b : il ne tourne que s'il reste au plus
-/// [`FIXED_LONG_MAX_FRACTION`] des pixels (plancher 16).
+/// [`FIXED_LONG_MAX_FRACTION`] des pixels (plancher 16) — sauf en vue
+/// profonde, où la valeur f64 de repli ne vaut rien.
 fn direct_fixed_pixels(
     params: &FractalParams,
     phase: &[crate::fractal::bytecode::Phase],
     flagged: Vec<usize>,
+    cancel: &AtomicBool,
 ) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
     use crate::fractal::bytecode::reliability as rel;
     if flagged.is_empty() || !direct_fixed_applies(params, phase) {
         return (Vec::new(), flagged);
     }
-    let (mut fixed, mut rest) = fixed_stage::<18>(params, phase, flagged);
+    let (mut fixed, mut rest) = if direct_stage_fits(params, 476.0) {
+        fixed_stage::<18>(params, phase, flagged, cancel)
+    } else {
+        (Vec::new(), flagged)
+    };
     let frame = params.width as usize * params.height as usize;
-    if !rest.is_empty() && rel::gmp_escalation_allowed(rest.len(), frame, FIXED_LONG_MAX_FRACTION) {
-        let (more, left) = fixed_stage::<36>(params, phase, rest);
+    let allowed = effective_pixel_size(params) < SHALLOW_DD_PIXEL
+        || rel::gmp_escalation_allowed(rest.len(), frame, FIXED_LONG_MAX_FRACTION);
+    if !rest.is_empty() && allowed && direct_stage_fits(params, DEEPEST_DIRECT_BITS) {
+        let (more, left) = fixed_stage::<36>(params, phase, rest, cancel);
         fixed.extend(more);
         rest = left;
     }
@@ -463,6 +484,7 @@ fn fixed_stage<const N: usize>(
     params: &FractalParams,
     phase: &[crate::fractal::bytecode::Phase],
     flagged: Vec<usize>,
+    cancel: &AtomicBool,
 ) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
     use crate::fractal::bytecode::direct_fixed as fx;
     let t = Instant::now();
@@ -488,7 +510,7 @@ fn fixed_stage<const N: usize>(
     let (flagged, points): (Vec<usize>, Vec<_>) = all.into_iter().filter_map(|(i, p)| Some((i, p?))).unzip();
     let is_julia = crate::fractal::bytecode::Formula::is_julia_for(params.fractal_type);
     let t_pts = t.elapsed();
-    let tried = fx::iterate(phase, &points, seed, is_julia, params.iteration_max, params.bailout);
+    let tried = fx::iterate(phase, &points, seed, is_julia, params.iteration_max, params.bailout, cancel);
     let n = flagged.len();
     let its: u64 = tried.iter().map(|r| r.iteration as u64).sum();
     let (fixed, mut rest) = split_direct_results(&flagged, tried);
@@ -515,13 +537,18 @@ pub(crate) fn direct_stages(
     cy: &Float,
     dc_ctx: &DcGmpContext,
     flagged: &[usize],
+    cancel: &AtomicBool,
 ) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
     let t = Instant::now();
-    let (mut fixed, rest) = direct_dd_pixels(params, phase, cx, cy, dc_ctx, flagged);
+    let (mut fixed, rest) = if direct_stage_fits(params, 106.0) {
+        direct_dd_pixels(params, phase, cx, cy, dc_ctx, flagged)
+    } else {
+        (Vec::new(), flagged.to_vec())
+    };
     let t_dd = t.elapsed();
     let n_dd = fixed.len();
     let t = Instant::now();
-    let (more, rest, t_td, n_td) = direct_beyond_dd_pixels(params, phase, cx, cy, dc_ctx, &rest);
+    let (more, rest, t_td, n_td) = direct_beyond_dd_pixels(params, phase, cx, cy, dc_ctx, &rest, cancel);
     fixed.extend(more);
     if perf_enabled() {
         let n_qd = fixed.len() - n_dd - n_td;
@@ -990,7 +1017,7 @@ pub fn recompute_pixels_cpu(
         // itération que le GMP ; un pixel qu'ils ne garantissent pas garde le
         // chemin GMP (cf. `bytecode::direct_dd`).
         if let Some(phase) = direct_dd_phase(params, shallow_direct) {
-            let (fixed, rest) = direct_stages(params, &phase, &cx, &cy, &dc_ctx, &escalate);
+            let (fixed, rest) = direct_stages(params, &phase, &cx, &cy, &dc_ctx, &escalate, &NEVER_CANCELLED);
             out.extend(fixed);
             escalate = rest;
         }
@@ -2253,7 +2280,7 @@ pub fn render_perturbation_with_cache(
                     // Triple-double puis quad-double (mêmes interrupteurs que
                     // `direct_stages`).
                     let (fixed, rest, _, _) =
-                        direct_beyond_dd_pixels(params, &phase, &cx, &cy, &dc_ctx, &dd_unreliable);
+                        direct_beyond_dd_pixels(params, &phase, &cx, &cy, &dc_ctx, &dd_unreliable, cancel);
                     if cancel.load(Ordering::Relaxed) {
                         return None;
                     }

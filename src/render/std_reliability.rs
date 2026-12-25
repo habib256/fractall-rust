@@ -45,8 +45,8 @@ use crate::fractal::bytecode::reliability::{self as rel, ReliabilityMode};
 use crate::fractal::bytecode::{Op, Phase};
 use crate::fractal::gmp::{complex_from_xy, complex_to_complex64, iterate_formula_mpc, iterate_point_mpc, MpcParams};
 use crate::fractal::perturbation::{
-    compute_perturbation_precision_bits, direct_dd_phases, direct_fixed_applies, direct_point, direct_stages, perf_enabled,
-    recompute_pixels_cpu, DcGmpContext,
+    compute_perturbation_precision_bits, direct_dd_phases, direct_fixed_applies, direct_point, direct_stage_fits, direct_stages,
+    effective_pixel_size, perf_enabled, recompute_pixels_cpu, DcGmpContext, SHALLOW_DD_PIXEL,
 };
 use crate::fractal::perturbation::ReferenceOrbitCache;
 use crate::fractal::{FractalParams, FractalType, PlaneTransform};
@@ -295,9 +295,28 @@ fn plan_for(
         return Some((StdCorrection::GmpCapped, escalate));
     }
     if fold_mandelbrot_budgeted_by_default(params.fractal_type) {
-        return Some((StdCorrection::Budgeted, escalate));
+        // Vue profonde : la grille f64 ne sépare plus les pixels, renoncer
+        // rendrait une image entièrement fausse.
+        let correction = if deep_view(params) { StdCorrection::GmpCapped } else { StdCorrection::Budgeted };
+        return Some((correction, escalate));
     }
     None
+}
+
+/// Vue où l'image f64 brute ne vaut plus rien (pixel < 1e-13, ~450 ulp de 1).
+fn deep_view(params: &FractalParams) -> bool {
+    effective_pixel_size(params) < SHALLOW_DD_PIXEL
+}
+
+/// Le path f64 standard rend-il cette vue profonde JUSTE — traqueur actif,
+/// pixels signalés refaits par les étages directs à la précision voulue ? Il
+/// remplace alors le GMP de chaque pixel (×20 à ×50 plus lent).
+pub fn std_certifies_deep_view(params: &FractalParams) -> bool {
+    crate::render::escape_time::batch_phase_for(params).is_some_and(|phase| {
+        std_tracking_plan(params, &phase) == Some((StdCorrection::GmpCapped, true))
+            && direct_fixed_applies(params, &phase)
+            && direct_dd_phases(params, true).is_some()
+    })
 }
 
 /// Recalcule les pixels `flagged` (indices plein cadre) et écrit les valeurs
@@ -399,10 +418,15 @@ pub fn correct_std_pixels_cached(
             // Un pixel que les 476 b n'ont pas garanti ne l'est pas
             // davantage par le GMP à 256 b — il garde sa valeur f64.
             let mut gmp_useful = true;
+            // Vue profonde hors de portée de tout étage direct : GMP pour
+            // tous, sans budget (le f64 de repli serait faux partout).
+            let mut gmp_only = deep_view(params);
             let (mut fixed, rest) = match direct_dd_phases(params, true) {
                 Some(phase) => {
-                    gmp_useful = !direct_fixed_applies(params, &phase) || ctx.prec > 476;
-                    direct_stages(params, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, flagged)
+                    let fixed_point = direct_fixed_applies(params, &phase);
+                    gmp_only &= !fixed_point && !direct_stage_fits(params, 212.0);
+                    gmp_useful = !fixed_point || ctx.prec > 476;
+                    direct_stages(params, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, flagged, cancel)
                 }
                 None => (Vec::new(), flagged.to_vec()),
             };
@@ -416,6 +440,7 @@ pub fn correct_std_pixels_cached(
             // itérations y coûtait ×4 (Perp. BS accueil 720p : 1 056 pixels
             // évadés au-delà du dd, 1,25 s de GMP pour un rendu de 0,28 s).
             if rest.is_empty()
+                || gmp_only
                 || (gmp_useful
                     && rel::gmp_escalation_allowed(
                         rest.len(),
@@ -759,7 +784,7 @@ mod tests {
             }
         }
         // Chaîne td → qd == qd seul, pixel pour pixel.
-        let (chain, chain_rest, _, _) = direct_beyond_dd_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &refused);
+        let (chain, chain_rest, _, _) = direct_beyond_dd_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &refused, &AtomicBool::new(false));
         let chain_of: std::collections::HashMap<usize, u32> = chain.iter().map(|f| (f.0, f.1)).collect();
         for (idx, q) in &qd_of {
             assert_eq!(chain_of.get(idx), Some(q), "pixel {idx} : chaîne td→qd ≠ qd seul");
@@ -884,6 +909,52 @@ mod tests {
             println!("{label}: {wrong} wrong, {distinct} distinct");
             assert!(distinct > 100, "{label} : vue sans structure");
             assert_eq!(wrong, 0, "{label}");
+        }
+    }
+
+    /// Vues profondes des types sans perturbation (1e20 : la grille f64 ne
+    /// sépare plus les pixels). Jusqu'au 2026-12-25, Celtic, Buffalo et
+    /// Perp. BS y rendaient l'image f64 brute, fausse sur 85 à 100 % des pixels.
+    #[test]
+    fn deep_views_without_perturbation_match_gmp() {
+        use FractalType::*;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (w, h) = (96u32, 60u32);
+        for (ty, plane, x, y) in [
+            (Celtic, PlaneTransform::Mu, "-1.411822551461201868580208332", "-0.001409857768102767851874999998"),
+            (Buffalo, PlaneTransform::Mu, "-1.328821474242731148404791666", "-0.9180134680134680134681249997"),
+            (PerpendicularBurningShip, PlaneTransform::Mu, "-0.6695062114130551154456250001", "-0.7160136915637293055131249999"),
+            (Mandelbrot, PlaneTransform::InversionLambda, "1.172875843535932835201458332", "-0.2311318505260947392602083332"),
+        ] {
+            let mut p = default_params_for_type(ty, w, h);
+            let view = crate::fractal::ViewHp::from_center_and_zoom(x, y, "1e20", w, h, 256).unwrap();
+            view.write_to_params(&mut p);
+            p.plane_transform = plane;
+            p.iteration_max = 1000;
+            assert!(std_certifies_deep_view(&p), "{ty:?}");
+            assert_eq!(
+                crate::fractal::wisdom::plan(&p).algorithm,
+                crate::fractal::wisdom::Algorithm::StandardF64,
+                "{ty:?} : plan annoncé"
+            );
+            let out = crate::render::render_request(crate::render::RenderRequest::new(&p, &cancel), &mut None)
+                .unwrap();
+            let all: Vec<usize> = (0..(w * h) as usize).collect();
+            let judge = |bits: u32| {
+                let mut q = p.clone();
+                q.engine.precision_bits = bits;
+                gmp_pixels(&q, &GmpPointContext::new(&q), &cancel, &all).unwrap()
+            };
+            let (a, b) = (judge(512), judge(1024));
+            let decided = a.iter().zip(&b).filter(|(a, b)| a.1 == b.1);
+            let (mut n, mut wrong) = (0, 0);
+            for (g, _) in decided {
+                n += 1;
+                wrong += (out.iterations[g.0] != g.1) as usize;
+            }
+            let distinct = a.iter().map(|g| g.1).collect::<std::collections::HashSet<_>>().len();
+            println!("{ty:?} {plane:?} : {wrong} faux / {n}, {distinct} comptes");
+            assert!(distinct > 100 && n > 4500 && wrong == 0, "{ty:?} {plane:?} : {wrong} faux");
         }
     }
 

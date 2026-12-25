@@ -18,7 +18,7 @@
 //! par pas, en module, moins de `2·N u` arrondi final et troncature de `c`
 //! compris — compté [`step_ulps`] = `4·N`.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use num_complex::Complex64;
 use rayon::prelude::*;
@@ -365,6 +365,25 @@ pub fn supported(phase: &[Phase], bailout: f64) -> bool {
         })
 }
 
+/// File de points commune aux fils ; vide dès que `cancel` est levé.
+struct Queue<'a> {
+    next: AtomicUsize,
+    cancel: &'a AtomicBool,
+}
+
+impl<'a> Queue<'a> {
+    fn new(cancel: &'a AtomicBool) -> Self {
+        Queue { next: AtomicUsize::new(0), cancel }
+    }
+
+    fn pop(&self) -> usize {
+        if self.cancel.load(Ordering::Relaxed) {
+            return usize::MAX;
+        }
+        self.next.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
 /// Itère `phase` sur `points` (chiffres de [`digits`]) : même sémantique de
 /// compte et même garantie que `direct_dd::iterate_direct_dd`. `julia` : le
 /// point est le `z` de départ et `other` la constante ; sinon l'inverse.
@@ -372,7 +391,7 @@ pub fn supported(phase: &[Phase], bailout: f64) -> bool {
 fn drive<const N: usize, V: Lanes>(
     phase: &[Phase],
     points: &[([i64; N], [i64; N])],
-    queue: &AtomicUsize,
+    queue: &Queue,
     other: ([i64; N], [i64; N]),
     julia: bool,
     iteration_max: u32,
@@ -434,7 +453,7 @@ fn drive<const N: usize, V: Lanes>(
                 if drained || ph != 0 {
                     break;
                 }
-                let next = queue.fetch_add(1, Ordering::Relaxed);
+                let next = queue.pop();
                 let Some(&p) = points.get(next) else {
                     drained = true;
                     break;
@@ -549,7 +568,7 @@ fn drive<const N: usize, V: Lanes>(
 /// paquets fixes, un pixel long laissait sept voies vides). Entiers et voies
 /// indépendantes : sortie identique au bit près quels que soient le nombre de
 /// fils et le jeu d'instructions. Hors domaine ([`supported`]) : rien de
-/// garanti.
+/// garanti. `cancel` levé : plus aucun point n'est commencé.
 pub fn iterate<const N: usize>(
     phase: &[Phase],
     points: &[([i64; N], [i64; N])],
@@ -557,13 +576,14 @@ pub fn iterate<const N: usize>(
     julia: bool,
     iteration_max: u32,
     bailout: f64,
+    cancel: &AtomicBool,
 ) -> Vec<DirectDdResult> {
     let none = DirectDdResult { iteration: 0, z: Complex64::new(0.0, 0.0), reliable: false };
     let mut out = vec![none; points.len()];
     if points.is_empty() || !supported(phase, bailout) {
         return out;
     }
-    let queue = AtomicUsize::new(0);
+    let queue = Queue::new(cancel);
     let parts: Vec<_> = (0..rayon::current_num_threads().clamp(1, points.len()))
         .into_par_iter()
         .with_max_len(1)
@@ -578,7 +598,7 @@ pub fn iterate<const N: usize>(
 fn worker<const N: usize>(
     phase: &[Phase],
     points: &[([i64; N], [i64; N])],
-    queue: &AtomicUsize,
+    queue: &Queue,
     other: ([i64; N], [i64; N]),
     julia: bool,
     iteration_max: u32,
@@ -598,7 +618,7 @@ fn worker<const N: usize>(
 fn drive_avx2<const N: usize>(
     phase: &[Phase],
     points: &[([i64; N], [i64; N])],
-    queue: &AtomicUsize,
+    queue: &Queue,
     other: ([i64; N], [i64; N]),
     julia: bool,
     iteration_max: u32,

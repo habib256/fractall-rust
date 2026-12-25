@@ -357,7 +357,10 @@ pub fn select_algorithm(params: &FractalParams, device: Device) -> Algorithm {
         AlgorithmMode::Auto => {
             if perturbation_viable && should_use_perturbation(params, device == Device::Gpu) {
                 Algorithm::Perturbation
-            } else if should_use_gmp_reference(params) || seeded_needs_gmp {
+            } else if seeded_needs_gmp
+                || (should_use_gmp_reference(params)
+                    && !crate::render::std_reliability::std_certifies_deep_view(params))
+            {
                 Algorithm::ReferenceGmp
             } else {
                 Algorithm::StandardF64

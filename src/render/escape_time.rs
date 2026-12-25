@@ -338,7 +338,7 @@ fn render_escape_time_f64_cancellable(
 /// formule non compilable, ou canal annexe demandé
 /// (orbit traps / distance / intérieur — ils suivent `dz` point par point).
 /// `FRACTALL_STD_BATCH=0` force le scalaire (A/B).
-fn batch_phase_for(params: &FractalParams) -> Option<Vec<crate::fractal::bytecode::Phase>> {
+pub(crate) fn batch_phase_for(params: &FractalParams) -> Option<Vec<crate::fractal::bytecode::Phase>> {
     if !std_batch_enabled() {
         return None;
     }
