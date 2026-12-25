@@ -187,6 +187,7 @@ src/
 │   ├── definitions.rs   # constantes par type + LyapunovPreset
 │   ├── iterations.rs    # escape-time f64 + dispatch bytecode unifié
 │   ├── cycle.rs         # raccourci des cycles EXACTS (points intérieurs, boucles scalaires)
+│   ├── vsin.rs          # sin/cos/sinh/cosh f64 sans branchement, 1 ou 8 voies (types Sin)
 │   ├── jitter.rs        # AA : radical_inverse + triangle + burtle_hash décorr. par pixel (port F3)
 │   ├── xaos.rs          # G10.4 réutilisation pixels inter-frame (XaoS)
 │   ├── gmp.rs           # précision arbitraire (rug / mpc)
@@ -1064,6 +1065,14 @@ l'ancien chemin scalaire : intérieur, orbites brutes, `--no-bytecode`.
 `channels_never_change_the_render`, `replayed_channels_match_the_scalar_loop`,
 `distance_matches_the_gradient_of_the_smooth_count`,
 `deep_channels_match_direct_iteration`, `distance_modes_look_the_same_at_every_zoom`.
+**Sinus maison vectorisé (`fractal/vsin.rs`, 2026-12-25)** — sin / cos / sinh /
+cosh sans branchement (réductions et polynômes de fdlibm, ≤ 1,1 ulp contre
+MPFR), une voie ou huit, mêmes bits partout : `csin` ne dépend plus de la libm
+du système, et Sin passe par les lots f64 de `scalar_batch`. Bord 640×360 :
+Julia Sin 1,63 → 0,47 s, Mandelbrot Sin 5,4 → 2,8 s, comptes inchangés.
+⚠️ Jamais de `mul_add` dans ce fichier (bits différents selon le CPU) ;
+domaine |x| ≤ 1e5, |y| ≤ 700, libm au-delà. Verrous `parts_match_mpfr`,
+`lanes_match_one_point_bit_for_bit`.
 **Plans ≠ Mu et Multibrot entier suivis (2026-12-25)** — 3 à 14 % de pixels
 faux sans avertissement sur leurs bords ×1e5, 0 après (juge GMP 1024 b).
 Plans : `std_reliability::plane_error` (arrondi du pixel porté par la dérivée,
