@@ -990,10 +990,8 @@ itérations de la frame (`FAMILY_GMP_ITER_BUDGET`), valeur f64 + avertissement
 au-delà. Depuis le 2026-12-25 les étages DIRECTS (dd → td → virgule fixe) passent AVANT
 ce budget, qui ne vaut plus que pour ce qu'ils refusent (verrou
 `family_correction_runs_direct_stages_before_the_gmp_budget`). Tricorn est suivi
-par défaut ; Burning Ship reste en opt-in `FRACTALL_RELIABILITY_FAMILY=all`
-⚠️ alors que ses bords y sont faux à 55-60 % (1e13 à 1e20, juge GMP 1024 b) :
-`all` les ramène à 6-10 pixels sur 5 760, 720p 0,4 → 2 s ; par défaut elle est
-SUIVIE et avertit une fois par processus (`warn_family_left`). **Sans suivi** :
+par défaut, Burning Ship aussi depuis le 2026-12-25 (bords 1e13 à 1e20 faux à
+55-60 % avant ; 720p 0,4 → 2 s ; `FRACTALL_RELIABILITY_FAMILY=0` coupe tout). **Sans suivi** :
 DE, Julia et hybrides au tier exp.
 **Perturbation multi-phase suivie et corrigée (2026-12-25)** — hybrides et
 opcodes, mono-phase compris (`multi_phase_loop<O: StepObserver>`, production
@@ -1262,6 +1260,13 @@ par pas dans les copies AVX2 (`drive_avx2`) : tout inliner dans une seule
 triplait la compilation baseline. (3) Barnsley Mandelbrot : la borne en voies
 compte l'arrondi de `z ∓ 1` que l'étage scalaire oubliait (5 pixels
 « fiables » faux d'une itération sur 23 désormais refusés).
+**Vue profonde traversée par le cercle d'évasion (2026-12-25)** — `||z| − R|` y
+est sous l'arrondi et le compte faux d'une itération sur jusqu'à la moitié des
+pixels, sans emballement. Familles : `delta::circle_undetermined` (pas de sortie
+ET précédent, à 1e-9 de R). Mandelbrot : `settle_circle_pixels` en fin de rendu,
+étages directs — PAS dans le traqueur : la correction dd a la même faiblesse
+au-delà de ~1e30. Verrou `deep_views_crossed_by_the_escape_circle_match_gmp`
+(1e18 à 1e100).
 **Newton, Nova et Alpha Mandelbrot Julia suivis (2026-12-25,
 `render/scalar_newton.rs`)** — aucun suivi avant : Alpha Julia 100 % de pixels
 faux à 1e18, Nova 50 % (une itération d'écart), Newton 3 % à 1e14 puis GMP de
@@ -1288,7 +1293,8 @@ norme f64 ne tranche pas l'évasion, `direct_fixed::side` la forme en entiers
 par morceaux, l'erreur croît d'exactement |c| par pas : un pixel sorti au pas n
 exige `n·log2|c| + 80` bits. Le GMP 256 b, non vérifié, rendait 5 à 7 % de pixels
 faux à 3000 it. (1e14, 1e20) ; `scalar_reliability::raise_barnsley_precision` les
-refait par paliers ×2 jusqu'à 4096 b → 0. Verrou
+refait par paliers ×2 → 0. Aucun plafond de bits : un budget de TRAVAIL
+(`BARNSLEY_WORK_BUDGET`, ~400 s·cœur), avertissement au-delà. Verrou
 `deep_barnsley_escalates_gmp_precision`.
 **Multibrot DEMI-entier suivi (2026-12-04)** — types 23 et 29, `d = k + ½`
 avec k ≥ 2 SEULEMENT (défaut 2,5 ; d = 1,5 et puissances non demi-entières :
@@ -1557,7 +1563,7 @@ Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
 | `FRACTALL_RELIABILITY=off\|observe\|escalate` | détecteur de fiabilité (défaut `escalate`) |
 | `FRACTALL_RELIABILITY_EXP=0` | coupe le traqueur du tier exp |
 | `FRACTALL_RELIABILITY_DD=0` | coupe le traqueur du tier dd (⚠️ rend l'ε 2⁻⁸⁰ de la BLA dd non gardé) |
-| `FRACTALL_RELIABILITY_FAMILY=0\|all` | suivi de fiabilité hors Mandelbrot en perturbation : défaut Julia + Tricorn + hybrides/opcodes corrigés, Burning Ship suivi avec avertissement ; `all` corrige aussi Burning Ship ; `0` coupe tout |
+| `FRACTALL_RELIABILITY_FAMILY=0` | coupe le suivi et la correction hors Mandelbrot en perturbation (Julia, Tricorn, Burning Ship, hybrides, opcodes : actifs par défaut) |
 | `FRACTALL_QD=0` | pas de tier quad-double : les pixels au-delà du dd vont droit au GMP |
 | `FRACTALL_QD_MAX_FRACTION=f` | plafond du tier qd (défaut 0,01 ; plancher 16 pixels ; ≥ 1 = illimité) |
 | `FRACTALL_DD_RETRY_NOBLA=0` | pas de second essai dd sans BLA avant le GMP |

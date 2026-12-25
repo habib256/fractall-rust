@@ -1428,9 +1428,10 @@ pub fn correct(
     Some(())
 }
 
-/// Précision la plus haute de [`raise_barnsley_precision`] : ~9 000 pas à
-/// |c| = 1,36. Au-delà, valeur GMP de meilleur effort, comme avant.
-const BARNSLEY_MAX_BITS: u32 = 4096;
+/// Budget de travail de [`raise_barnsley_precision`], en itérations GMP 256 b
+/// (~100 ns) : ~400 s·cœur. Aucune limite de PRÉCISION : un pixel isolé a les
+/// bits que son compte exige, si nombreux soient-ils.
+const BARNSLEY_WORK_BUDGET: f64 = 4e9;
 
 /// Barnsley : refait les pixels rendus par le GMP avec trop peu de bits.
 ///
@@ -1439,8 +1440,8 @@ const BARNSLEY_MAX_BITS: u32 = 4096;
 /// `n·log2|c|` bits, plus 80 de marge (arrondis cumulés, et tests
 /// `Re z ≥ 0` et d'évasion à moins de ~2⁻⁶⁰ du seuil) ; sinon il est refait
 /// au palier qui couvre `n`, jusqu'à ce que son PROPRE compte soit couvert.
-/// Le plafond est un budget de travail : un pixel de 50 000 pas voudrait
-/// 22 000 bits, soit près d'une seconde à lui seul.
+/// Les pixels les moins chers passent d'abord ; budget épuisé, les autres
+/// gardent leur valeur, avec un avertissement.
 fn raise_barnsley_precision(
     params: &FractalParams,
     cancel: &AtomicBool,
@@ -1463,19 +1464,33 @@ fn raise_barnsley_precision(
     let growth = c.max(1.0).log2() * (1.0 + 1e-12);
     let need = |n: u32| 80.0 + n as f64 * growth;
     let mut bits = compute_perturbation_precision_bits(params).max(GMP_FLOOR_BITS);
+    let mut budget = BARNSLEY_WORK_BUDGET;
+    let mut left = 0usize;
     loop {
         pixels.retain(|&i| need(iterations[i]) > bits as f64);
-        if pixels.is_empty() || bits >= BARNSLEY_MAX_BITS {
+        if pixels.is_empty() || bits == u32::MAX {
             break;
         }
-        bits = (bits * 2).min(BARNSLEY_MAX_BITS);
-        // Chaque pixel va droit au palier qui couvre son compte ; hors de
-        // portée du dernier, il n'y gagnerait rien de vérifiable.
-        let now: Vec<usize> =
+        bits = bits.saturating_mul(2);
+        // Chaque pixel va droit au palier qui couvre son compte.
+        let mut now: Vec<usize> =
             pixels.iter().copied().filter(|&i| need(iterations[i]) <= bits as f64).collect();
         if now.is_empty() {
             continue;
         }
+        now.sort_unstable_by_key(|&i| (iterations[i], i));
+        let weight = (bits as f64 / 256.0).powf(1.5);
+        let fits = now
+            .iter()
+            .take_while(|&&i| {
+                budget -= iterations[i] as f64 * weight;
+                budget >= 0.0
+            })
+            .count();
+        if fits < now.len() {
+            left = pixels.len() - fits;
+        }
+        now.truncate(fits);
         let mut gp = params.clone();
         gp.engine.precision_bits = bits;
         crate::render::std_reliability::correct_std_pixels(
@@ -1486,14 +1501,15 @@ fn raise_barnsley_precision(
             iterations,
             zs,
         )?;
+        if left > 0 {
+            break;
+        }
     }
-    if !pixels.is_empty() {
+    if left > 0 {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
             eprintln!(
-                "[RELIABILITY-SCALAR] {} Barnsley pixels need more than {} bits: best-effort GMP value kept",
-                pixels.len(),
-                BARNSLEY_MAX_BITS
+                "[RELIABILITY-SCALAR] {left} Barnsley pixels need more than {bits} bits and exceed the work budget: best-effort GMP value kept"
             )
         });
     }

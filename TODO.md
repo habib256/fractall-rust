@@ -41,7 +41,7 @@
   4×4 : ≤ 10 % à 36 chiffres, plus lent en dessous. Une fonction déroulée par
   colonne donne 13 à 20 % au banc isolé (non intégrée : ~8 % sur Buffalo seul).
 - Ouvert, à décider : Burning Ship en perturbation (suivi en opt-in) 55 à 60 % de
-  pixels faux de 1e12 à 1e18 sur un bord ; `FRACTALL_RELIABILITY_FAMILY=all`
+  pixels faux de 1e12 à 1e18 sur un bord ; par défaut depuis le 25 au soir (alors `…FAMILY=all`)
   les ramène à 6 à 10 sur 5 760 depuis que les étages directs passent avant le
   budget GMP, pour 0,4 → 2,2 s en 720p. Suivi et averti par défaut depuis
   l'après-midi du 25 ; corriger par défaut ?
@@ -51,10 +51,14 @@
   Alpha Julia suivis, étages td / qd toujours tentés sous un pixel de 1e-13. Les
   27 types escape-time jugés à 1e14, 1e18 et 1e24 sur un bord (600 it., GMP 384 =
   768 b) : 0 pixel faux, sauf Burning Ship à 1e24 (50 %, une itération d'écart).
-- Ouvert : Burning Ship en perturbation, vue traversée par le cercle d'évasion.
-  `FRACTALL_RELIABILITY_FAMILY=all` n'y suffit pas : il faut aussi
-  `FRACTALL_F64_MARGIN=1` (test de détermination à l'évasion, coupé au tier f64
-  parce qu'il coûte +75 à +195 %).
+- ✅ Burning Ship corrigé par défaut en perturbation ; vues traversées par le
+  cercle d'évasion justes jusqu'à 1e100 (Mandelbrot, Burning Ship, Tricorn, Julia).
+- Impasse mesurée : bords CHAOTIQUES ×4096 (Buffalo, Burning Ship, Perp. BS,
+  Celtic, Barnsley M, Multibrot 2,5 ; 5000 it.). Un juge à 5120 = 6144 b y tranche
+  2560 pixels sur 2560 : 66 à 87 % faux par défaut, encore 44 à 78 % avec
+  `FRACTALL_RELIABILITY_STD=all` (3,5 à 12 s en 720p). Une orbite sortie au pas n
+  exige ~n bits : 3000 bits × 3000 pas ≈ plusieurs minutes par image. Pour une
+  image exacte : `--algorithm gmp --precision-bits 5120`.
 - Ouvert : Nova 1e9 en 720p 0,24 → 1,7 s, un tiers des pixels part au dd parce
   que le seuil de convergence traverse la vue ; accueils Newton / Nova +4 à +6 ms
   en 640×360.
