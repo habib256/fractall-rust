@@ -28,6 +28,9 @@ use crate::fractal::perturbation::dd::{ComplexDDExp, DoubleDoubleExp};
 use crate::fractal::perturbation::orbit::ReferenceOrbit;
 use crate::fractal::perturbation::types::FloatExp;
 
+#[path = "pixel_loop_dd_lanes.rs"]
+pub(crate) mod lanes;
+
 /// Norme² d'un delta dd en `FloatExp` (mantisse 53 b + exposant) pour comparer
 /// au rayon de validité BLA `r²` (magnitude, la précision dd y est superflue).
 #[inline]
@@ -149,7 +152,7 @@ pub(crate) fn dd_escape_bound(bound: f32, z_final: Complex64) -> f32 {
 }
 
 /// `FRACTALL_DD_RETRY_NOBLA=0` coupe le second essai sans BLA (A/B).
-fn dd_retry_without_bla() -> bool {
+pub(crate) fn dd_retry_without_bla() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         !matches!(std::env::var("FRACTALL_DD_RETRY_NOBLA").as_deref(), Ok("0") | Ok("off"))

@@ -18,6 +18,7 @@ pub mod bla_dual_exp;
 pub mod compile;
 pub mod delta_form;
 pub mod direct_dd;
+pub mod direct_fixed;
 pub mod direct_simd;
 pub mod harmonic_mla;
 pub mod interp;
@@ -36,7 +37,7 @@ pub mod reliability_dd_exp;
 mod tests;
 
 pub use bla_dual::build_bla_table_for_formula;
-pub use compile::{compile_formula, formula_for_params};
+pub use compile::{compile_formula, formula_for_params, hybrid_formula};
 pub use compile::{compile_hybrid_formula, parse_opcodes_formula};
 pub use interp::iterate_bytecode_f64;
 pub use interp_gmp::GmpInterpState;

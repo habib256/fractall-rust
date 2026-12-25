@@ -186,7 +186,38 @@ fn compute_lyapunov_exponent(a: f64, b: f64, iter_max: u32, sequence: &[bool]) -
     compute_lyapunov_exponents([a], [b], iter_max, sequence)[0]
 }
 
+/// Aiguillage à l'exécution du binaire x86-64 de base vers une copie compilée
+/// avec `avx2,fma` (huit voies = deux `ymm`) : mêmes opérations IEEE, mêmes bits.
 fn compute_lyapunov_exponents<const N: usize>(
+    a: [f64; N],
+    b: [f64; N],
+    iter_max: u32,
+    sequence: &[bool],
+) -> [f64; N] {
+    #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
+    if crate::fractal::eft::avx2_fma_dispatch() {
+        // SAFETY : `avx2` et `fma` présents (détection `cpuid`, lue une fois).
+        return unsafe { lyapunov_exponents_avx2(a, b, iter_max, sequence) };
+    }
+    lyapunov_exponents_body(a, b, iter_max, sequence)
+}
+
+#[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
+#[target_feature(enable = "avx2,fma")]
+fn lyapunov_exponents_avx2<const N: usize>(
+    a: [f64; N],
+    b: [f64; N],
+    iter_max: u32,
+    sequence: &[bool],
+) -> [f64; N] {
+    lyapunov_exponents_body(a, b, iter_max, sequence)
+}
+
+#[cfg_attr(
+    all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))),
+    inline(always)
+)]
+fn lyapunov_exponents_body<const N: usize>(
     a: [f64; N],
     b: [f64; N],
     iter_max: u32,
@@ -203,6 +234,10 @@ fn compute_lyapunov_exponents<const N: usize>(
     }
 }
 
+#[cfg_attr(
+    all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))),
+    inline(always)
+)]
 fn iterate_logistic<const N: usize, const CHECK_DOMAIN: bool>(
     a: [f64; N],
     b: [f64; N],
@@ -693,6 +728,25 @@ mod tests {
                 let checked = iterate_logistic::<8, true>(a, b, n, sequence);
                 assert_eq!(block.map(f64::to_bits), checked.map(f64::to_bits));
             }
+        }
+    }
+
+    /// Binaire x86-64 de base : la copie `avx2,fma` rend les mêmes bits, dans
+    /// et hors de la plage où le contrôle du domaine est inutile.
+    #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
+    #[test]
+    fn avx2_exponents_match_baseline_bit_for_bit() {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+            return;
+        }
+        let seq = sequence_from_str("AABAB");
+        for k in 0..400 {
+            let a: [f64; 8] = std::array::from_fn(|l| 2.0 + 0.0051 * k as f64 + 0.013 * l as f64);
+            let b: [f64; 8] = std::array::from_fn(|l| 4.1 - 0.0047 * k as f64 - 0.017 * l as f64);
+            let x = lyapunov_exponents_body(a, b, 337, &seq);
+            // SAFETY : `avx2` et `fma` détectés ci-dessus.
+            let y = unsafe { lyapunov_exponents_avx2(a, b, 337, &seq) };
+            assert_eq!(x.map(f64::to_bits), y.map(f64::to_bits), "k = {k}");
         }
     }
 

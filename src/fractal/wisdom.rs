@@ -291,9 +291,12 @@ pub fn select_algorithm(params: &FractalParams, device: Device) -> Algorithm {
     // jalon 4 — deep > 1e13). Viable dès que la perturbation l'est
     // (`should_use_perturbation`) ; le tier f64/exp est choisi par pixel dans
     // `try_bytecode_unified_path` (`wants_exp`). Hors zone perturbation :
-    // StandardF64 (`iterate_bytecode_f64` cycle aussi les phases). Le GMP
-    // par-pixel (`iterate_point_mpc`) ne cycle pas → jamais routé pour un hybride.
+    // StandardF64 (le noyau par lots cycle aussi les phases). GMP par pixel
+    // seulement s'il est demandé (`iterate_formula_mpc`).
     if params.is_hybrid_formula() {
+        if params.engine.algorithm_mode == crate::fractal::types::AlgorithmMode::ReferenceGmp {
+            return Algorithm::ReferenceGmp;
+        }
         // (Graine non nulle : même garde que plus bas — `Z[0] ≠ 0`.)
         if params.engine.algorithm_mode != crate::fractal::types::AlgorithmMode::StandardF64
             && should_use_perturbation(params, false)
@@ -354,7 +357,10 @@ pub fn select_algorithm(params: &FractalParams, device: Device) -> Algorithm {
         AlgorithmMode::Auto => {
             if perturbation_viable && should_use_perturbation(params, device == Device::Gpu) {
                 Algorithm::Perturbation
-            } else if should_use_gmp_reference(params) || seeded_needs_gmp {
+            } else if seeded_needs_gmp
+                || (should_use_gmp_reference(params)
+                    && !crate::render::std_reliability::std_certifies_deep_view(params))
+            {
                 Algorithm::ReferenceGmp
             } else {
                 Algorithm::StandardF64

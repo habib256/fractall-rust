@@ -57,6 +57,9 @@ use rayon::prelude::*;
 
 use crate::fractal::perturbation::dd::DoubleDouble as Dd;
 
+#[path = "scalar_phoenix_lanes.rs"]
+mod lanes;
+
 /// Constantes de la boucle de production (`iterations::phoenix`, et
 /// `gmp::phoenix_mpc` qui les forme depuis les MÊMES littéraux f64).
 pub const P1: f64 = 0.56667;
@@ -98,7 +101,7 @@ const K_D: f64 = SPLIT_X + 8.0 * U64;
 /// Les deux formes majorent pareil : un arrondi de moins ou de plus est
 /// couvert par la marge des arrondis de [`Ell::step`].
 #[inline(always)]
-fn fma(a: f64, b: f64, c: f64) -> f64 {
+pub(crate) fn fma(a: f64, b: f64, c: f64) -> f64 {
     #[cfg(any(target_feature = "fma", target_arch = "aarch64"))]
     {
         a.mul_add(b, c)
@@ -166,6 +169,44 @@ impl Ell {
     fn undetermined(&self, n2: f64, b2: f64, two_r_emax_sq: f64, n2_err: f64) -> bool {
         let m = (n2 - b2).abs() - n2_err;
         m <= 0.0 || m * m <= self.a * two_r_emax_sq || !(self.a < E_MAX_NL * E_MAX_NL)
+    }
+}
+
+/// Constantes de [`phoenix_f64`] et [`Ell::step`], dans les mêmes
+/// regroupements (mêmes bits), pour les voies de `render::scalar_batch`.
+#[derive(Clone, Copy)]
+pub(crate) struct BatchCoefs {
+    pub rho_1: f64,
+    pub rho_y: f64,
+    pub rho_0: f64,
+    pub b2_safe: f64,
+    pub k2: f64,
+    pub d: f64,
+    pub zb: f64,
+    pub aa: f64,
+    pub n2: f64,
+    pub b: f64,
+    pub kd: f64,
+}
+
+impl BatchCoefs {
+    #[inline(always)]
+    pub fn new(bailout: f64) -> Self {
+        let sw = (2.0 * SPLIT_Y).sqrt() * (1.0 + 1e-12);
+        let k2 = slack_coef(bailout);
+        BatchCoefs {
+            rho_1: sw * (4.02 * U64 * 2.0),
+            rho_y: sw * (4.02 * U64 * 0.3536),
+            rho_0: sw * (4.02 * U64 * (P1 + 0.3536)),
+            b2_safe: if bailout > E_MAX_NL { (bailout - E_MAX_NL) * (bailout - E_MAX_NL) } else { 0.0 },
+            k2,
+            d: SPLIT_X * P2 * P2 + k2,
+            zb: 4.0 * SPLIT_X * P2 * (2.0 * SPLIT_X),
+            aa: 2.0 * SPLIT_Y,
+            n2: 4.0 * SPLIT_X,
+            b: SPLIT_X * P2,
+            kd: K_D,
+        }
     }
 }
 
@@ -412,6 +453,14 @@ fn dd_lanes(points: &[Cdd], iteration_max: u32, bailout: f64) -> Vec<(u32, Compl
 /// Étage double-double de la correction : `points` = point exact de chaque
 /// pixel (centre HP + dc en GMP), arrondi en dd. `(itérations, z, fiable)`.
 pub(crate) fn dd_stage(points: &[(Dd, Dd)], iteration_max: u32, bailout: f64) -> Vec<(u32, Complex64, bool)> {
+    if crate::render::scalar_lanes::enabled() {
+        return lanes::dd_stage(points, iteration_max, bailout);
+    }
+    scalar_dd_stage(points, iteration_max, bailout)
+}
+
+/// Étage dd en voies entrelacées SCALAIRES (`FRACTALL_SIN_LANES=0`, témoin).
+fn scalar_dd_stage(points: &[(Dd, Dd)], iteration_max: u32, bailout: f64) -> Vec<(u32, Complex64, bool)> {
     const CHUNK: usize = 64;
     let pts: Vec<Cdd> = points.iter().map(|&(re, im)| Cdd { re, im }).collect();
     pts.par_chunks(CHUNK).flat_map_iter(|ch| dd_lanes(ch, iteration_max, bailout)).collect()
@@ -641,5 +690,31 @@ mod tests {
                 100.0 * flagged as f64 / pts.len() as f64
             );
         }
+    }
+
+    /// Voies vectorielles contre voies scalaires, bord ×4096 : même compte et
+    /// même z (à la borne près) sur tout pixel que les deux garantissent, et
+    /// presque aucun pixel garanti perdu ; indépendant du nombre de fils.
+    #[test]
+    fn vector_dd_lanes_agree_with_scalar_dd_lanes() {
+        let p = scene(Some((0.151763916015625, -0.415435791015625, 4096.0)), 96, 60, 5000);
+        let pts: Vec<(Dd, Dd)> =
+            points(&p, 96, 60).iter().map(|z| (Dd::from_f64(z.re), Dd::from_f64(z.im))).collect();
+        let old = scalar_dd_stage(&pts, p.iteration_max, p.bailout);
+        let new = lanes::dd_stage(&pts, p.iteration_max, p.bailout);
+        let (mut both, mut lost, mut escaped) = (0usize, 0usize, 0usize);
+        for (o, n) in old.iter().zip(&new) {
+            if o.2 && n.2 {
+                assert_eq!(o.0, n.0);
+                assert!((o.1 - n.1).norm() < 0.5, "{} ≠ {}", o.1, n.1);
+                both += 1;
+                escaped += (o.0 < p.iteration_max) as usize;
+            }
+            lost += (o.2 && !n.2) as usize;
+        }
+        assert!(both > 5000 && escaped > 500 && lost * 200 <= both, "{both} communs, {escaped} évadés, {lost} perdus");
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let one = pool.install(|| lanes::dd_stage(&pts[..500], p.iteration_max, p.bailout));
+        assert!(one.iter().zip(&new).all(|(a, b)| a == b), "dépend du nombre de fils");
     }
 }

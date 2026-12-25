@@ -4,7 +4,7 @@ use std::sync::Arc;
 use num_complex::Complex64;
 use rug::Float;
 
-use crate::fractal::gmp::{complex_from_xy, complex_to_complex64, iterate_point_mpc, MpcParams};
+use crate::fractal::gmp::{complex_from_xy, complex_to_complex64, iterate_formula_mpc, iterate_point_mpc, MpcParams};
 use crate::fractal::iterations::{iterate_point_with_formula, standard_formula};
 use crate::fractal::lyapunov::{render_lyapunov_cancellable, render_lyapunov_mpc_cancellable};
 use crate::fractal::orbit_traps::OrbitData;
@@ -333,14 +333,13 @@ fn render_escape_time_f64_cancellable(
     render_escape_time_f64_cancellable_with_reuse(params, cancel, None, None, None, false, None)
 }
 
-/// Phase unique à itérer par lots sur le path f64 standard, ou `None` quand le
+/// Phases à itérer par lots sur le path f64 standard, ou `None` quand le
 /// chemin scalaire (`iterate_point`) doit rester : moteur bytecode coupé,
-/// formule non compilable ou multi-phase (hybride), ou canal annexe demandé
+/// formule non compilable, ou canal annexe demandé
 /// (orbit traps / distance / intérieur — ils suivent `dz` point par point).
 /// `FRACTALL_STD_BATCH=0` force le scalaire (A/B).
-fn batch_phase_for(params: &FractalParams) -> Option<crate::fractal::bytecode::Phase> {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ENABLED.get_or_init(|| std::env::var("FRACTALL_STD_BATCH").as_deref() != Ok("0")) {
+pub(crate) fn batch_phase_for(params: &FractalParams) -> Option<Vec<crate::fractal::bytecode::Phase>> {
+    if !std_batch_enabled() {
         return None;
     }
     if !params.engine.use_bytecode_engine
@@ -350,8 +349,13 @@ fn batch_phase_for(params: &FractalParams) -> Option<crate::fractal::bytecode::P
     {
         return None;
     }
-    let mut formula = crate::fractal::bytecode::formula_for_params(params)?;
-    (formula.phases.len() == 1).then(|| formula.phases.remove(0))
+    crate::fractal::bytecode::formula_for_params(params).map(|f| f.phases)
+}
+
+/// Noyaux par voies (bytecode et types hors bytecode) actifs ? Lu une fois.
+fn std_batch_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("FRACTALL_STD_BATCH").as_deref() != Ok("0"))
 }
 
 fn render_escape_time_f64_cancellable_with_reuse(
@@ -412,6 +416,7 @@ fn render_escape_time_f64_cancellable_with_reuse(
                 plan == (StdCorrection::Budgeted, true) && sr::budgeted_probe_gives_up(params, phase);
             (!hopeless).then_some(plan)
         });
+    let tracks_plane = tracking.is_some() && params.plane_transform != PlaneTransform::Mu;
     let flagged_all: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     // Types à boucle scalaire suivie (Barnsley — `render::scalar_reliability`).
     let scalar_track = if batch_phase.is_none() && !need_orbits && !need_distances {
@@ -419,6 +424,11 @@ fn render_escape_time_f64_cancellable_with_reuse(
     } else {
         None
     };
+    // Même traitement par voies pour les types hors bytecode qui ont un noyau
+    // (`render::scalar_batch`, bit-identique aux boucles scalaires).
+    let scalar_batch =
+        batch_phase.is_none() && std_batch_enabled() && crate::render::scalar_batch::supported(params);
+    let batched = batch_phase.is_some() || scalar_batch;
     // Chemin scalaire restant (hybrides, canaux annexes, types hors bytecode) :
     // formule compilée une fois aussi.
     let scalar_formula = standard_formula(params);
@@ -451,8 +461,10 @@ fn render_escape_time_f64_cancellable_with_reuse(
             // Points de la tuile à itérer par lot + leur case (ligne, colonne).
             let mut batch_points: Vec<Complex64> = Vec::new();
             let mut batch_cells: Vec<(u32, u32)> = Vec::new();
+            // Erreur de la transformation de plan (vide si Mu ou sans suivi).
+            let mut batch_err: Vec<f64> = Vec::new();
             let mut scalar_flagged: Vec<usize> = Vec::new();
-            if batch_phase.is_some() {
+            if batched {
                 batch_points.reserve(tw * th);
                 batch_cells.reserve(tw * th);
             }
@@ -507,8 +519,11 @@ fn render_escape_time_f64_cancellable_with_reuse(
                         None => (dx, dy),
                     };
                     let z_pixel = Complex64::new(params.center_x + dx_r, params.center_y + dy_r);
+                    if tracks_plane {
+                        batch_err.push(crate::render::std_reliability::plane_error(params.plane_transform, z_pixel));
+                    }
                     let z_pixel = params.plane_transform.transform(z_pixel);
-                    if batch_phase.is_some() {
+                    if batched {
                         batch_points.push(z_pixel);
                         batch_cells.push((dj as u32, di as u32));
                         continue;
@@ -548,6 +563,16 @@ fn render_escape_time_f64_cancellable_with_reuse(
                     }
                 }
             }
+            if scalar_batch {
+                let res = crate::render::scalar_batch::iterate(params, &batch_points);
+                for (&(dj, di), (it, z, unreliable)) in batch_cells.iter().zip(res) {
+                    it_rows[dj as usize][di as usize] = it;
+                    z_rows[dj as usize][di as usize] = z;
+                    if unreliable && scalar_track.is_some() {
+                        scalar_flagged.push((y0 + dj as usize) * width + x0 + di as usize);
+                    }
+                }
+            }
             if !scalar_flagged.is_empty() {
                 flagged_all
                     .lock()
@@ -569,6 +594,7 @@ fn render_escape_time_f64_cancellable_with_reuse(
                         &mut batch_iter,
                         &mut batch_z,
                         &mut unreliable,
+                        &batch_err,
                     );
                     let flagged: Vec<usize> = batch_cells
                         .iter()
@@ -712,6 +738,7 @@ fn render_escape_time_gmp_cancellable_with_reuse(
     }
 
     let gmp = MpcParams::from_params(params);
+    let hybrid = crate::fractal::bytecode::hybrid_formula(params);
     let prec = gmp.prec;
     let t_render = std::time::Instant::now();
 
@@ -888,7 +915,10 @@ fn render_escape_time_gmp_cancellable_with_reuse(
                     let z_gmp = complex_from_xy(prec, xg, yg);
                     let z_transformed = params.plane_transform.transform_gmp(&z_gmp, prec);
                     let z_pixel = z_transformed;
-                    let (iter_val, z_final) = iterate_point_mpc(&gmp, &z_pixel);
+                    let (iter_val, z_final) = match hybrid.as_ref() {
+                        Some(f) => iterate_formula_mpc(&gmp, f, &z_pixel),
+                        None => iterate_point_mpc(&gmp, &z_pixel),
+                    };
                     *iter = iter_val;
                     *z = complex_to_complex64(&z_final);
                 }

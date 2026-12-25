@@ -134,7 +134,7 @@ fn cycle_shortcut_enabled() -> bool {
 /// # Panics
 /// Si `out_iter` ou `out_z` n'ont pas la longueur de `points`.
 pub fn iterate_bytecode_f64_batch(
-    phase: &Phase,
+    phases: &[Phase],
     points: &[Complex64],
     seed: Complex64,
     is_julia: bool,
@@ -144,7 +144,7 @@ pub fn iterate_bytecode_f64_batch(
     out_z: &mut [Complex64],
 ) {
     iterate_batch_impl(
-        phase,
+        phases,
         points,
         seed,
         is_julia,
@@ -156,32 +156,66 @@ pub fn iterate_bytecode_f64_batch(
     );
 }
 
-/// La borne d'erreur du traqueur vaut-elle pour cette phase ? Phase carrée à
-/// `Sqr` unique, opérations 1-lipschitziennes (abs, neg) et `Add` final
-/// unique : Mandelbrot, Burning Ship, Tricorn, Celtic, Buffalo, PerpBS (et
-/// Julia). `Mul`, `Store`, `Rot` : non suivies.
-pub fn phase_trackable(phase: &Phase) -> bool {
-    let sqr = phase.ops.iter().filter(|op| matches!(op, Op::Sqr)).count();
-    let add = phase.ops.iter().filter(|op| matches!(op, Op::Add)).count();
-    sqr == 1
-        && add == 1
-        && matches!(phase.ops.last(), Some(Op::Add))
-        && phase.ops.iter().all(|op| {
-            matches!(
-                op,
-                Op::Sqr | Op::AbsX | Op::AbsY | Op::NegX | Op::NegY | Op::Add
-            )
-        })
+/// La borne d'erreur du traqueur vaut-elle pour cette phase ? Une puissance
+/// `|z|^d` ([`phase_shape`]), opérations 1-lipschitziennes (abs, neg) et
+/// `Add` final unique : Mandelbrot, Burning Ship, Tricorn, Celtic, Buffalo,
+/// PerpBS, Multibrot entier (et Julia), rotations, et leurs hybrides.
+pub fn phases_trackable(phases: &[Phase]) -> bool {
+    !phases.is_empty() && phases.iter().all(|p| phase_shape(p).is_some())
+}
+
+/// Forme d'une phase suivable (cf. [`phase_shape`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PhaseShape {
+    /// `d` et `κ` : le module avant `Add` vaut `κ·|z|^d`.
+    pub degree: u32,
+    pub scale: f64,
+    /// Produits complexes arrondis (`Sqr`, `Mul`, `Rot`).
+    pub products: u32,
+}
+
+impl PhaseShape {
+    /// `z² + c`, pliages compris.
+    const SQUARE: PhaseShape = PhaseShape { degree: 2, scale: 1.0, products: 1 };
+}
+
+/// Forme d'une phase dont le module avant `Add` vaut `κ·|z|^d` : `Sqr` double
+/// le degré, `Mul` ajoute celui du dernier `Store`, `Rot` multiplie κ par le
+/// module de son facteur (cos/sin en f32 : 1 à ~1e-7 près), abs et neg gardent
+/// le module. `None` si la phase a une autre forme.
+pub fn phase_shape(phase: &Phase) -> Option<PhaseShape> {
+    let (last, body) = phase.ops.split_last()?;
+    if !matches!(last, Op::Add) {
+        return None;
+    }
+    let (mut d, mut k, mut products) = (1u32, 1.0f64, 0u32);
+    let mut stored = None;
+    for op in body {
+        match op {
+            Op::Sqr => (d, k) = (d.checked_mul(2)?, k * k),
+            Op::Store => stored = Some((d, k)),
+            Op::Mul => {
+                let (ds, ks) = stored?;
+                (d, k) = (d.checked_add(ds)?, k * ks);
+            }
+            Op::Rot { cos_theta, sin_theta } => k *= cos_theta.hypot(*sin_theta),
+            Op::AbsX | Op::AbsY | Op::NegX | Op::NegY => continue,
+            Op::Add => return None,
+        }
+        products += matches!(op, Op::Sqr | Op::Mul | Op::Rot { .. }) as u32;
+    }
+    (d >= 2).then_some(PhaseShape { degree: d, scale: k, products })
 }
 
 /// Comme [`iterate_bytecode_f64_batch`], avec le traqueur de borne d'erreur :
 /// `out_unreliable[i]` vaut `true` quand la borne du point `i` s'est emballée
 /// (compte d'itérations non garanti). Comptes et z identiques au bit près à
-/// la version sans suivi. La phase doit être [`phase_trackable`] (sinon tous
+/// la version sans suivi. `point_err` : erreur absolue de chaque point, en
+/// plus de son arrondi (transformation de plan) ; vide = aucune. La phase doit être [`phases_trackable`] (sinon tous
 /// les points sont déclarés fiables : l'appelant doit vérifier).
 #[allow(clippy::too_many_arguments)]
 pub fn iterate_bytecode_f64_batch_tracked(
-    phase: &Phase,
+    phases: &[Phase],
     points: &[Complex64],
     seed: Complex64,
     is_julia: bool,
@@ -190,17 +224,18 @@ pub fn iterate_bytecode_f64_batch_tracked(
     out_iter: &mut [u32],
     out_z: &mut [Complex64],
     out_unreliable: &mut [bool],
+    point_err: &[f64],
 ) {
     assert_eq!(out_unreliable.len(), points.len());
-    if !phase_trackable(phase) {
+    if !phases_trackable(phases) {
         out_unreliable.fill(false);
         iterate_bytecode_f64_batch(
-            phase, points, seed, is_julia, iteration_max, bailout, out_iter, out_z,
+            phases, points, seed, is_julia, iteration_max, bailout, out_iter, out_z,
         );
         return;
     }
     iterate_batch_core::<true>(
-        phase,
+        phases,
         points,
         seed,
         is_julia,
@@ -212,6 +247,7 @@ pub fn iterate_bytecode_f64_batch_tracked(
         out_unreliable,
         super::reliability::reliability_runaway(),
         std_margin_enabled(),
+        point_err,
     );
 }
 
@@ -219,7 +255,7 @@ pub fn iterate_bytecode_f64_batch_tracked(
 /// les tests (les deux réglages rendent les mêmes sorties).
 #[allow(clippy::too_many_arguments)]
 fn iterate_batch_impl(
-    phase: &Phase,
+    phases: &[Phase],
     points: &[Complex64],
     seed: Complex64,
     is_julia: bool,
@@ -230,7 +266,7 @@ fn iterate_batch_impl(
     cycle_shortcut: bool,
 ) {
     iterate_batch_core::<false>(
-        phase,
+        phases,
         points,
         seed,
         is_julia,
@@ -242,6 +278,7 @@ fn iterate_batch_impl(
         &mut [],
         f64::INFINITY,
         false,
+        &[],
     );
 }
 
@@ -271,7 +308,7 @@ const TRACK_GAMMA: f64 = 4.0 * super::reliability::U;
 /// `avx2_batch_matches_baseline_batch_bit_for_bit`).
 #[allow(clippy::too_many_arguments)]
 fn iterate_batch_core<const TRACK: bool>(
-    phase: &Phase,
+    phases: &[Phase],
     points: &[Complex64],
     seed: Complex64,
     is_julia: bool,
@@ -283,6 +320,7 @@ fn iterate_batch_core<const TRACK: bool>(
     out_unreliable: &mut [bool],
     runaway: f64,
     margin: bool,
+    point_err: &[f64],
 ) {
     #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
     if crate::fractal::eft::avx2_fma_dispatch() {
@@ -290,15 +328,15 @@ fn iterate_batch_core<const TRACK: bool>(
         // (`avx2_fma_dispatch` = détection `cpuid`, lue une fois).
         unsafe {
             iterate_batch_core_avx2::<TRACK>(
-                phase, points, seed, is_julia, iteration_max, bailout, out_iter, out_z,
-                cycle_shortcut, out_unreliable, runaway, margin,
+                phases, points, seed, is_julia, iteration_max, bailout, out_iter, out_z,
+                cycle_shortcut, out_unreliable, runaway, margin, point_err,
             )
         };
         return;
     }
     iterate_batch_body::<TRACK>(
-        phase, points, seed, is_julia, iteration_max, bailout, out_iter, out_z, cycle_shortcut,
-        out_unreliable, runaway, margin,
+        phases, points, seed, is_julia, iteration_max, bailout, out_iter, out_z, cycle_shortcut,
+        out_unreliable, runaway, margin, point_err,
     );
 }
 
@@ -308,7 +346,7 @@ fn iterate_batch_core<const TRACK: bool>(
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
 fn iterate_batch_core_avx2<const TRACK: bool>(
-    phase: &Phase,
+    phases: &[Phase],
     points: &[Complex64],
     seed: Complex64,
     is_julia: bool,
@@ -320,10 +358,11 @@ fn iterate_batch_core_avx2<const TRACK: bool>(
     out_unreliable: &mut [bool],
     runaway: f64,
     margin: bool,
+    point_err: &[f64],
 ) {
     iterate_batch_body::<TRACK>(
-        phase, points, seed, is_julia, iteration_max, bailout, out_iter, out_z, cycle_shortcut,
-        out_unreliable, runaway, margin,
+        phases, points, seed, is_julia, iteration_max, bailout, out_iter, out_z, cycle_shortcut,
+        out_unreliable, runaway, margin, point_err,
     );
 }
 
@@ -337,7 +376,7 @@ fn iterate_batch_core_avx2<const TRACK: bool>(
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(all(target_feature = "avx2", target_feature = "fma")), inline(always))]
 fn iterate_batch_body<const TRACK: bool>(
-    phase: &Phase,
+    phases: &[Phase],
     points: &[Complex64],
     seed: Complex64,
     is_julia: bool,
@@ -349,6 +388,46 @@ fn iterate_batch_body<const TRACK: bool>(
     out_unreliable: &mut [bool],
     runaway: f64,
     margin: bool,
+    point_err: &[f64],
+) {
+    // Cas courant : une phase, et sous traqueur un carré simple (borne en 2|z|).
+    let square = |p: &Phase| phase_shape(p) == Some(PhaseShape::SQUARE);
+    if phases.len() == 1 && (!TRACK || square(&phases[0])) {
+        iterate_batch_run::<TRACK, false>(
+            phases, points, seed, is_julia, iteration_max, bailout, out_iter, out_z, cycle_shortcut,
+            out_unreliable, runaway, margin, point_err,
+        )
+    } else {
+        iterate_batch_run::<TRACK, true>(
+            phases, points, seed, is_julia, iteration_max, bailout, out_iter, out_z, cycle_shortcut,
+            out_unreliable, runaway, margin, point_err,
+        )
+    }
+}
+
+/// Corps de [`iterate_batch_body`]. `GENERIC` : phases à cycler, ou borne de
+/// degré quelconque. ⚠️ Rien de cela ne doit rester dans la boucle chaude du
+/// cas courant : un simple test de forme y cassait la vectorisation (phase
+/// pixels ×2, mesuré).
+/// ⚠️ `inline(never)` en natif : fondu dans la fermeture des tuiles, le noyau
+/// tracé est 50 % plus lent (mesuré à un fil, comptes identiques).
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(all(target_feature = "avx2", target_feature = "fma")), inline(always))]
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline(never))]
+fn iterate_batch_run<const TRACK: bool, const GENERIC: bool>(
+    phases: &[Phase],
+    points: &[Complex64],
+    seed: Complex64,
+    is_julia: bool,
+    iteration_max: u32,
+    bailout: f64,
+    out_iter: &mut [u32],
+    out_z: &mut [Complex64],
+    cycle_shortcut: bool,
+    out_unreliable: &mut [bool],
+    runaway: f64,
+    margin: bool,
+    point_err: &[f64],
 ) {
     let n = points.len();
     assert_eq!(out_iter.len(), n);
@@ -359,7 +438,22 @@ fn iterate_batch_body<const TRACK: bool>(
     let bailout_sqr = bailout * bailout;
     // Nombre de `Add` de la phase (= incrément du compteur par passe ; 1 en
     // pratique, `Add` terminant la phase).
-    let adds = phase.ops.iter().filter(|op| matches!(op, Op::Add)).count() as u32;
+    let adds: Vec<u32> = phases
+        .iter()
+        .map(|p| p.ops.iter().filter(|op| matches!(op, Op::Add)).count() as u32)
+        .collect();
+
+    // Forme des phases (lue seulement si TRACK).
+    let plain = PhaseShape::SQUARE;
+    let shapes: Vec<PhaseShape> =
+        if TRACK { phases.iter().map(|p| phase_shape(p).unwrap_or(plain)).collect() } else { Vec::new() };
+    // Seuil du test « évadé un pas plus tôt », par phase.
+    let near_miss: Vec<f64> =
+        shapes.iter().map(|s| s.scale * bailout.powi(s.degree as i32) * (1.0 - 1e-12)).collect();
+    // Phase courante. Les voies avancent ensemble : une voie qui finit au
+    // milieu d'un cycle de phases attend le cycle suivant pour repartir.
+    let mut ph = 0usize;
+    let (first_ops, first_add) = (&phases[0].ops[..], adds[0]);
 
     let mut re = [0.0f64; LANES];
     let mut im = [0.0f64; LANES];
@@ -385,10 +479,8 @@ fn iterate_batch_body<const TRACK: bool>(
     let mut next = 0usize;
     let mut live = 0usize;
 
-    // Charge le prochain point non trivial dans la voie `l`. Les points
-    // résolus sans itérer (déjà échappés à l'entrée, plafond nul) sont écrits
-    // directement — mêmes sorties anticipées que l'interpréteur scalaire.
-    macro_rules! load {
+    // Vide la voie `l`.
+    macro_rules! park {
         ($l:expr) => {{
             let l = $l;
             slot[l] = NO_SLOT;
@@ -402,6 +494,16 @@ fn iterate_batch_body<const TRACK: bool>(
             ck[l] = [NO_CHECKPOINT; 4];
             ck_iter[l] = 0;
             ck_next[l] = CYCLE_CHECK_PERIOD;
+        }};
+    }
+
+    // Charge le prochain point non trivial dans la voie `l`. Les points
+    // résolus sans itérer (déjà échappés à l'entrée, plafond nul) sont écrits
+    // directement — mêmes sorties anticipées que l'interpréteur scalaire.
+    macro_rules! load {
+        ($l:expr) => {{
+            let l = $l;
+            park!(l);
             while next < n {
                 let i = next;
                 next += 1;
@@ -420,9 +522,15 @@ fn iterate_batch_body<const TRACK: bool>(
                 if TRACK {
                     // z₀ = pixel en Julia : arrondi du mapping (u·|z₀|₁) ;
                     // l'arrondi de `c` est compté à chaque passe par γ.
+                    let extra = point_err.get(i).copied().unwrap_or(0.0);
                     err[l] = super::reliability::U * (z0.re.abs() + z0.im.abs());
                     nprev[l] = z0.re * z0.re + z0.im * z0.im;
                     cabs[l] = TRACK_GAMMA * (c.re.abs() + c.im.abs());
+                    if is_julia {
+                        err[l] += extra;
+                    } else {
+                        cabs[l] += extra;
+                    }
                 }
                 re[l] = z0.re;
                 im[l] = z0.im;
@@ -441,10 +549,16 @@ fn iterate_batch_body<const TRACK: bool>(
         load!(l);
     }
 
-    while live > 0 {
-        // Passes de phase jusqu'à ce qu'au moins une voie termine.
+    while live > 0 || (GENERIC && next < n) {
+        // Passes de phase jusqu'à ce qu'au moins une voie termine, ou qu'un
+        // cycle de phases finisse avec une voie à recharger.
         loop {
-            for op in &phase.ops {
+            let k = if GENERIC { ph } else { 0 };
+            if GENERIC {
+                ph = if ph + 1 == phases.len() { 0 } else { ph + 1 };
+            }
+            let (ops, add) = if GENERIC { (&phases[k].ops[..], adds[k]) } else { (first_ops, first_add) };
+            for op in ops {
                 match *op {
                     Op::Sqr => {
                         for l in 0..LANES {
@@ -508,10 +622,29 @@ fn iterate_batch_body<const TRACK: bool>(
             // deux premiers (une composante non finie donne une norme
             // infinie ou NaN), avec le même z et le même compteur.
             let mut any = false;
+            if TRACK && GENERIC {
+                // |(z + e)^d − z^d| ≤ E·d·(|z| + E)^(d−1), au facteur κ près.
+                let PhaseShape { degree, scale, products } = shapes[k];
+                let gamma = TRACK_GAMMA * products as f64;
+                let (mut sd, mut pw) = ([1.0f64; LANES], [scale * degree as f64; LANES]);
+                for l in 0..LANES {
+                    nprev[l] = nprev[l].sqrt();
+                }
+                for _ in 1..degree {
+                    for l in 0..LANES {
+                        sd[l] *= nprev[l];
+                        pw[l] *= nprev[l] + err[l];
+                    }
+                }
+                for l in 0..LANES {
+                    err[l] = err[l] * pw[l] + (gamma * scale * (sd[l] * nprev[l]) + cabs[l]);
+                    nprev[l] = re[l] * re[l] + im[l] * im[l];
+                }
+            }
             for l in 0..LANES {
-                iter[l] += adds;
+                iter[l] += add;
                 let norm_sqr = re[l] * re[l] + im[l] * im[l];
-                if TRACK {
+                if TRACK && !GENERIC {
                     let s = nprev[l].sqrt();
                     let f = 2.0 * s + err[l];
                     err[l] = err[l] * f + (TRACK_GAMMA * nprev[l] + cabs[l]);
@@ -521,8 +654,12 @@ fn iterate_batch_body<const TRACK: bool>(
                 done[l] = d;
                 any |= d;
             }
-            if any {
+            if any || (GENERIC && ph == 0 && live < LANES && next < n) {
                 break;
+            }
+            // Cycles exacts : état relevé en début de cycle de phases.
+            if GENERIC && ph != 0 {
+                continue;
             }
             passes = passes.wrapping_add(1);
             if cycle_shortcut && passes % CYCLE_CHECK_PERIOD == 0 {
@@ -552,6 +689,7 @@ fn iterate_batch_body<const TRACK: bool>(
                 }
             }
         }
+        let last = if ph == 0 { phases.len() - 1 } else { ph - 1 };
         for l in 0..LANES {
             if done[l] {
                 if slot[l] != NO_SLOT {
@@ -563,13 +701,39 @@ fn iterate_batch_body<const TRACK: bool>(
                             // Évasion indéterminée : l'écart possible au z
                             // exact dépasse la distance au cercle d'évasion.
                             let nz = re[l] * re[l] + im[l] * im[l];
-                            u = !(nz < bailout_sqr) && err[l] >= nz.sqrt() - bailout;
+                            let zn = nz.sqrt();
+                            u = !(nz < bailout_sqr) && err[l] >= zn - bailout;
+                            // Le pas d'avant a pu frôler le cercle par
+                            // l'intérieur : le point exact s'évadait alors un
+                            // pas PLUS TÔT. κ·|z₋|^d = |z − c| (cf.
+                            // `phase_shape`) et E majore κ·((|z₋| + E₋)^d −
+                            // |z₋|^d), d'où κ·(|z₋| + E₋)^d ≤ |z − c| + E.
+                            let (dx, dy) = (re[l] - c_re[l], im[l] - c_im[l]);
+                            let before = (dx * dx + dy * dy).sqrt();
+                            u |= before + err[l] >= near_miss[last];
                         }
                         out_unreliable[slot[l]] = u;
                     }
                     live -= 1;
                 }
-                load!(l);
+                if GENERIC {
+                    park!(l);
+                } else {
+                    load!(l);
+                }
+            }
+        }
+        if !GENERIC {
+            continue;
+        }
+        if live == 0 {
+            ph = 0;
+        }
+        if ph == 0 && next < n {
+            for l in 0..LANES {
+                if slot[l] == NO_SLOT {
+                    load!(l);
+                }
             }
         }
     }
@@ -636,11 +800,10 @@ mod tests {
         iteration_max: u32,
         bailout: f64,
     ) {
-        assert_eq!(formula.phases.len(), 1, "{label} : mono-phase attendu");
         let mut it = vec![u32::MAX; points.len()];
         let mut zs = vec![Complex64::new(f64::NAN, f64::NAN); points.len()];
         iterate_bytecode_f64_batch(
-            &formula.phases[0],
+            &formula.phases,
             points,
             seed,
             is_julia,
@@ -716,6 +879,15 @@ mod tests {
                 120,
                 25.0,
             );
+        }
+        // Plusieurs phases : voies qui finissent au milieu d'un cycle de phases.
+        for text in ["sqr add absx absy sqr add", "sqr add sqr rot{20} add store sqr mul add"] {
+            let formula = parse_opcodes_formula(text).expect("opcodes");
+            for max in [0u32, 1, 2, 7, 300, 301] {
+                for (seed, julia) in [(Complex64::new(0.0, 0.0), false), (julia_seed, true)] {
+                    assert_batch_matches_scalar(text, &formula, &points, seed, julia, max, 25.0);
+                }
+            }
         }
         // Opcodes F3 avec rotation et négations, bailout historique 2.
         let formula = parse_opcodes_formula("negx sqr rot{30} absy add").expect("opcodes");
@@ -801,7 +973,7 @@ mod tests {
                     let mut it = vec![u32::MAX; pts.len()];
                     let mut zs = vec![Complex64::new(f64::NAN, f64::NAN); pts.len()];
                     iterate_batch_impl(
-                        &formula.phases[0],
+                        &formula.phases,
                         &pts,
                         *seed,
                         *is_julia,
@@ -848,7 +1020,7 @@ mod tests {
         let mut zs = vec![Complex64::new(0.0, 0.0); pts.len()];
         let t = std::time::Instant::now();
         iterate_batch_impl(
-            &formula.phases[0],
+            &formula.phases,
             &pts,
             Complex64::new(0.0, 0.0),
             false,
@@ -896,7 +1068,7 @@ mod tests {
         let mut zs = vec![Complex64::new(f64::NAN, f64::NAN); pts.len()];
         let mut fl = vec![true; pts.len()];
         iterate_batch_core::<true>(
-            &formula.phases[0],
+            &formula.phases,
             pts,
             seed,
             is_julia,
@@ -908,6 +1080,7 @@ mod tests {
             &mut fl,
             1e30,
             true,
+            &[],
         );
         (it, zs, fl)
     }
@@ -941,7 +1114,7 @@ mod tests {
             forms.push(("rot30".into(), parse_opcodes_formula("negx sqr rot{30} absy add").unwrap()));
             let points = probe_points(700, 0x51ED_2701_A1B2_C3D4);
             for (name, formula) in &forms {
-                let phase = &formula.phases[0];
+                let phase = &formula.phases;
                 for (seed, julia) in [
                     (Complex64::new(0.0, 0.0), false),
                     (Complex64::new(-0.8, 0.156), true),
@@ -957,7 +1130,7 @@ mod tests {
                                     ($f:ident, $t:literal) => {
                                         $f::<$t>(
                                             phase, &points, seed, julia, 3000, 25.0, &mut it,
-                                            &mut zs, shortcut, &mut fl, 1e30, true,
+                                            &mut zs, shortcut, &mut fl, 1e30, true, &[],
                                         )
                                     };
                                 }
@@ -986,6 +1159,20 @@ mod tests {
         }
     }
 
+    /// Un point resté tout juste SOUS le cercle d'évasion à l'avant-dernier
+    /// pas est signalé : le point exact a pu s'évader un pas plus tôt (sept
+    /// pixels en retard d'une itération, éléphants 1e7, 2026-12-25).
+    #[test]
+    fn near_miss_before_the_escape_step_is_flagged() {
+        let phase = compile_formula(FractalType::Julia, 2.0).unwrap().phases;
+        let pts = [Complex64::new(25.0f64.next_down(), 0.0), Complex64::new(24.9, 0.0)];
+        let (mut it, mut z, mut bad) = ([0; 2], [Complex64::new(0.0, 0.0); 2], [false; 2]);
+        iterate_batch_core::<true>(
+            &phase, &pts, Complex64::new(0.0, 0.0), true, 50, 25.0, &mut it, &mut z, true, &mut bad, 1e30, true, &[],
+        );
+        assert_eq!((it, bad), ([1, 1], [true, false]));
+    }
+
     /// Le traqueur ne fait que LIRE l'état : comptes et z au bit près ceux
     /// de la boucle sans suivi, avec et sans raccourci des cycles, sur toutes
     /// les familles suivables, en Mandelbrot et en Julia.
@@ -999,9 +1186,10 @@ mod tests {
             FractalType::Celtic,
             FractalType::Buffalo,
             FractalType::PerpendicularBurningShip,
+            FractalType::Multibrot,
         ] {
-            let formula = compile_formula(ty, 2.0).unwrap();
-            assert!(phase_trackable(&formula.phases[0]), "{ty:?} suivable");
+            let formula = compile_formula(ty, 3.0).unwrap();
+            assert!(phases_trackable(&formula.phases), "{ty:?} suivable");
             for (seed, is_julia) in [
                 (Complex64::new(0.0, 0.0), false),
                 (Complex64::new(-0.8, 0.156), true),
@@ -1011,7 +1199,7 @@ mod tests {
                         let mut it = vec![u32::MAX; points.len()];
                         let mut zs = vec![Complex64::new(f64::NAN, f64::NAN); points.len()];
                         iterate_batch_impl(
-                            &formula.phases[0], &points, seed, is_julia, max, 25.0,
+                            &formula.phases, &points, seed, is_julia, max, 25.0,
                             &mut it, &mut zs, shortcut,
                         );
                         let (it_t, zs_t, _) =
@@ -1028,14 +1216,14 @@ mod tests {
             }
         }
         // Formules non suivables : jamais signalées, sorties inchangées.
-        let formula = compile_formula(FractalType::Multibrot, 3.0).unwrap();
-        assert!(!phase_trackable(&formula.phases[0]));
+        let formula = parse_opcodes_formula("rot{30} add").unwrap();
+        assert!(!phases_trackable(&formula.phases));
         let mut it = vec![0u32; points.len()];
         let mut zs = vec![Complex64::new(0.0, 0.0); points.len()];
         let mut fl = vec![true; points.len()];
         iterate_bytecode_f64_batch_tracked(
-            &formula.phases[0], &points, Complex64::new(0.0, 0.0), false, 200, 25.0,
-            &mut it, &mut zs, &mut fl,
+            &formula.phases, &points, Complex64::new(0.0, 0.0), false, 200, 25.0,
+            &mut it, &mut zs, &mut fl, &[],
         );
         assert!(fl.iter().all(|&f| !f));
     }

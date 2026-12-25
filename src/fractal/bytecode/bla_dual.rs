@@ -502,8 +502,8 @@ impl BlaTableUnified {
         // valeurs (bit-identique au serial). Sous le seuil (goldens ~2,5 k iter),
         // on reste serial pour éviter l'overhead rayon. ⚠️ Le gain n'existe QUE si
         // le build tourne avec des cœurs libres (cf. `delta::prewarm_bla_entry`,
-        // appelé hors de la boucle pixel) — sous le lock global les autres workers
-        // sont parqués et rayon ne peut pas les voler.
+        // appelé hors de la boucle pixel). ⚠️ Parallèle ⇒ à ne jamais appeler
+        // sous un verrou qu'un pixel peut redemander (vol de tâche → blocage).
         const PAR_BLA_MIN: usize = 1 << 16; // 65536
 
         // Single-step level-0 par index d'orbite (jamais matérialisé en entier).

@@ -10,7 +10,44 @@
 
 ---
 
-## 🧭 État au 2026-12-04 — lire ceci en premier
+## 🧭 Nuit du 2026-12-24 au 25 — vitesse et qualité des générateurs
+
+- ✅ Boucles f64 hors bytecode par lots ; étages en voies pour Barnsley,
+  Multibrot demi-entier, Phoenix (bords ×1,6 à ×3).
+- ✅ Tier dd de la perturbation en voies (`--dd-tier` e50 29,3 → 6,1 s, e227
+  25,6 → 8,7 s ; correction e227 6,35 → 3,30 s).
+- ✅ Étages directs en virgule fixe 224 / 476 / 980 b (`direct_fixed.rs`) :
+  accueils Buffalo 11 → 2 px faux, Celtic 11 → 3, Burning Ship 2 → 0 (64×40) ;
+  éléphants 1e7 21 → 0 px faux contre GMP 1024 b.
+- ❌ **Impasse mesurée : boucle f64 de PERTURBATION en voies** (8 pixels de
+  front, bits identiques) : 4 à 85 % plus LENTE (e50 0,63 → 0,81 s, layers
+  2,44 → 3,50, dragon 0,68 → 1,16 ; variante à pas unifié 0,78 → 0,83 / 2,50 →
+  3,22 / 0,69 → 1,28). Le coût est la recherche BLA par pixel (accès dispersés)
+  et la boucle mono-pixel sature déjà le cœur. Ne vaut que pour le tier dd.
+- ✅ Plans ≠ Mu, Multibrot entier, hybrides et opcodes suivis et corrigés sur le
+  path f64 standard : jusqu'à 14 % (plans, Multibrot) et 82 % (hybrides à
+  pliage) de pixels faux sur leurs bords, sans avertissement. Restent budgétés
+  les bords d'hybrides à pliage (justes avec `FRACTALL_RELIABILITY_STD=all`,
+  6 à 18 s en 720p).
+- ✅ Vues profondes (pixel < 1e-13) de Celtic, Buffalo, Perp. BS : 85 à 100 % de
+  pixels faux → 0 (vues structurées jugées : Celtic et Buffalo jusqu'à 1e60,
+  Perp. BS jusqu'à 1e20) ; plans ≠ Mu ×10 à ×15 plus rapides au-delà de 1e16.
+- Ouvert : perturbation multi-phase non suivie. `sqr rot{30} add` 1e12 et 1e14 :
+  20 pixels faux sur 5 760 ; [M,BS] et [Celtic,PerpBS] 1e12 à 1e18 : 30 à 60 %.
+- Ouvert, à décider : Burning Ship en perturbation (suivi en opt-in) 55 à 60 % de
+  pixels faux de 1e12 à 1e18 sur un bord ; `FRACTALL_RELIABILITY_FAMILY=all`
+  les ramène à 6 à 10 sur 5 760 depuis que les étages directs passent avant le
+  budget GMP, pour 0,4 → 3 s en 720p. Le mettre par défaut ?
+- Ouvert : Julia en perturbation, 0 à 3 pixels faux sur 5 760 de 1e18 à 1e120
+  (préimages d'un point fixe, juges 640 = 1280 b) — défaut ancien.
+- Ouvert : types hors bytecode en vue très profonde. Leur dernier étage est le qd
+  (212 b), puis le GMP sous budget : Multibrot 2,5 1e16 5 % de pixels faux,
+  Barnsley Julia 1e14 à 1e20 5 à 14 %. Non mesuré au-delà de 1e20.
+- Ouvert : les rayons BLA sont stockés au carré en f64 (r² sous-déborde pour
+  r < ~1e-162, zooms > ~1e154) — effet non mesuré.
+
+## État au 2026-12-04
+
 
 Session « 3 axes » (CI, prix de la justesse, statut CHAOS). 725 tests lib,
 goldens (natif ET baseline x86-64), verrous du harness verts ; micro
@@ -117,6 +154,24 @@ tests lib, goldens, navigation profonde verts.
    du sinus ~15 µs/it. sur 1,8 % de pixels), Magnet Mandelbrot 0,15 → 1,1 s,
    Alpha / Mandelbulb ×1,9-2,3. Levier : étage quad-double scalaire avant le
    GMP, dd du sinus plus rapide.
+   *2026-12-24* : étage triple-double + file commune + copie AVX2 effective.
+   Mandelbrot Sin bord 256×160 1,5 → 0,92 s (release x86-64 : 0,90 s),
+   Magnet M 0,81 → 0,54 s. Reste la phase f64 tracée (~50 %) ; en release,
+   l'étage dd Magnet scalaire n'a pas de copie AVX2 (0,69 s contre 0,16 s
+   en natif).
+   *2026-12-24 (suite)* : Alpha Mandelbrot et Mandelbulb passent eux aussi en
+   voies (dd, td, qd) ; `add_fast` dans les voies dd (Sin compris). 640×400,
+   bord : Mandelbrot Sin 5,66 → 5,22 s (étage dd −23 %) ; release x86-64
+   Alpha 2,08 → 1,23 s, Mandelbulb 1,71 → 0,86 s ; en natif −2 à −6 %
+   seulement. ⚠️ Le banc à un fil annonçait ×3 sur l'étage dd : la boucle
+   scalaire du binaire natif est déjà vectorisée et profite du SMT. Juger un
+   étage à 16 fils, dans le CLI.
+   ❌ **Impasse mesurée : entrelacer la boucle f64 tracée du sinus** (2 à 16
+   pixels de front, mêmes appels libm, donc mêmes bits) : ×1,03 au mieux sur
+   un fil, ×1,00 à ×0,76 sur 16 fils — la boucle est bornée par le débit de
+   `sincos` + `expm1`, pas par leur latence. Seul un sincos/expm1 maison
+   vectorisé la débloquerait ; il change les bits du z final (pas les
+   comptes des pixels fiables) : décision à prendre avant.
 2. **Binaires de RELEASE sans FMA** : `perturbation/dd.rs` et `qd.rs`
    utilisent `mul_add`, appel libm en `target-cpu=x86-64` ; le harness mesure
    en natif et ne le voit pas. À mesurer en baseline ; dispatch à l'exécution

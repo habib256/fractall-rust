@@ -40,13 +40,13 @@ use num_complex::Complex64;
 use rayon::prelude::*;
 use rug::Float;
 
-use crate::fractal::bytecode::interp_batch::phase_trackable;
+use crate::fractal::bytecode::interp_batch::phases_trackable;
 use crate::fractal::bytecode::reliability::{self as rel, ReliabilityMode};
-use crate::fractal::bytecode::Phase;
-use crate::fractal::gmp::{complex_from_xy, complex_to_complex64, iterate_point_mpc, MpcParams};
+use crate::fractal::bytecode::{Op, Phase};
+use crate::fractal::gmp::{complex_from_xy, complex_to_complex64, iterate_formula_mpc, iterate_point_mpc, MpcParams};
 use crate::fractal::perturbation::{
-    compute_perturbation_precision_bits, direct_dd_phase, direct_stages, perf_enabled,
-    recompute_pixels_cpu, DcGmpContext,
+    compute_perturbation_precision_bits, direct_dd_phases, direct_fixed_applies, direct_point, direct_stage_fits, direct_stages,
+    effective_pixel_size, perf_enabled, recompute_pixels_cpu, DcGmpContext, SHALLOW_DD_PIXEL,
 };
 use crate::fractal::perturbation::ReferenceOrbitCache;
 use crate::fractal::{FractalParams, FractalType, PlaneTransform};
@@ -136,7 +136,7 @@ fn fold_mandelbrot_budgeted_by_default(ft: FractalType) -> bool {
 /// payer le traqueur (+30 % sur un bord Burning Ship / Buffalo 720p). Entre le
 /// budget et son double, la frame entière décide. Les valeurs f64 du noyau
 /// sont les mêmes avec ou sans traqueur : la sonde ne change aucun pixel.
-pub fn budgeted_probe_gives_up(params: &FractalParams, phase: &Phase) -> bool {
+pub fn budgeted_probe_gives_up(params: &FractalParams, phase: &[Phase]) -> bool {
     use crate::fractal::bytecode::interp_batch::iterate_bytecode_f64_batch_tracked;
     let (w, h) = (params.width as usize, params.height as usize);
     let n = w * h;
@@ -156,7 +156,7 @@ pub fn budgeted_probe_gives_up(params: &FractalParams, phase: &Phase) -> bool {
                 Some((a, b, c, d)) => (a * dx + b * dy, c * dx + d * dy),
                 None => (dx, dy),
             };
-            Complex64::new(params.center_x + dx, params.center_y + dy)
+            params.plane_transform.transform(Complex64::new(params.center_x + dx, params.center_y + dy))
         })
         .collect();
     let bad: usize = points
@@ -175,6 +175,7 @@ pub fn budgeted_probe_gives_up(params: &FractalParams, phase: &Phase) -> bool {
                 &mut it,
                 &mut z,
                 &mut unreliable,
+                &[],
             );
             unreliable.iter().filter(|&&u| u).count()
         })
@@ -193,28 +194,58 @@ pub fn budgeted_probe_gives_up(params: &FractalParams, phase: &Phase) -> bool {
     give_up
 }
 
+/// Erreur absolue que la transformation de plan f64 ajoute au point `p` :
+/// arrondi du pixel (`e_p`, centre + décalage) transporté par la dérivée,
+/// plus l'arrondi des opérations de [`PlaneTransform::transform`].
+pub fn plane_error(plane: PlaneTransform, p: Complex64) -> f64 {
+    const U4: f64 = 4.0 * rel::U;
+    let l1 = |z: Complex64| z.re.abs() + z.im.abs();
+    let e_p = U4 * l1(p);
+    let one = Complex64::new(1.0, 0.0);
+    // 4p(1 − p) : dérivée 4(1 − 2p), reste 4e² ; trois produits, une somme.
+    let lambda = || {
+        let e = 4.0 * l1(one - p * 2.0) * e_p + 4.0 * e_p * e_p + 4.0 * U4 * l1(p) * (1.0 + l1(p));
+        (p * (one - p) * 4.0, e)
+    };
+    // 1/w connu à `e` près : |1/w − 1/ŵ| = |w − ŵ| / (|w|·|ŵ|).
+    let inverse = |w: Complex64, e: f64| {
+        let n = w.norm();
+        if n > e { e / (n * (n - e)) + 2.0 * U4 / n } else { f64::INFINITY }
+    };
+    let shifted = |a: f64| {
+        let w = p + Complex64::new(a, 0.0);
+        inverse(w, e_p + U4 * l1(w))
+    };
+    match plane {
+        PlaneTransform::Mu => 0.0,
+        PlaneTransform::Inversion => shifted(0.0),
+        PlaneTransform::InversionShifted => shifted(0.25),
+        PlaneTransform::InversionSpecial => shifted(-1.40115),
+        PlaneTransform::Lambda => lambda().1,
+        PlaneTransform::InversionLambda | PlaneTransform::InversionLambdaMinus1 => {
+            let (w, e) = lambda();
+            inverse(w, e) + U4
+        }
+    }
+}
+
 /// Plan de suivi du path standard pour ce rendu : `Some((correction,
 /// escalade))` si le noyau par lots doit tourner avec le traqueur.
 /// `escalade == false` : mode `observe` (rapport seulement).
 pub fn std_tracking_plan(
     params: &FractalParams,
-    phase: &Phase,
+    phase: &[Phase],
 ) -> Option<(StdCorrection, bool)> {
     plan_for(params, phase, rel::reliability_mode(), std_scope())
 }
 
 fn plan_for(
     params: &FractalParams,
-    phase: &Phase,
+    phase: &[Phase],
     mode: ReliabilityMode,
     scope: StdScope,
 ) -> Option<(StdCorrection, bool)> {
-    if !mode.tracks() || scope == StdScope::Off || !phase_trackable(phase) {
-        return None;
-    }
-    // La correction recalcule c depuis le centre HP : le plan doit être Mu
-    // (la transformation de plan n'est appliquée que par le path f64).
-    if params.plane_transform != PlaneTransform::Mu || params.is_hybrid_formula() {
+    if !mode.tracks() || scope == StdScope::Off || !phases_trackable(phase) {
         return None;
     }
     let mandelbrot_like = !crate::fractal::bytecode::Formula::is_julia_for(params.fractal_type);
@@ -231,22 +262,61 @@ fn plan_for(
         params.fractal_type,
         FractalType::Mandelbrot | FractalType::Julia | FractalType::Tricorn
     ) && params.engine.use_bytecode_engine
+        && params.plane_transform == PlaneTransform::Mu
+        && !params.is_hybrid_formula()
         && params.transform_matrix().is_none()
         && params.sampling.aa_subpixel_offset == [0.0, 0.0];
     if perturbable {
         return Some((StdCorrection::Perturbation, escalate));
     }
-    // Mandelbrot / Julia tournés : GMP pur sous plafond (DcGmpContext porte K).
-    if matches!(params.fractal_type, FractalType::Mandelbrot | FractalType::Julia)
+    // Hybride ou opcodes avec un pliage : comme les familles à pliage, bords
+    // justes mais 6 à 18 s en 720p (1 à 2 s en f64) — budgétés.
+    let hybrid = params.is_hybrid_formula();
+    if hybrid && mandelbrot_like && scope != StdScope::All {
+        let folds = |p: &Phase| p.ops.iter().any(|op| matches!(op, Op::AbsX | Op::AbsY));
+        if phase.iter().any(folds) {
+            return Some((StdCorrection::Budgeted, escalate));
+        }
+    }
+    // Mandelbrot / Julia / Tricorn tournés ou dans un autre plan que Mu,
+    // Multibrot entier, hybrides sans pliage : étages directs, puis GMP pur
+    // sous plafond (DcGmpContext porte K, `direct_point` la transformation).
+    if hybrid || matches!(
+        params.fractal_type,
+        FractalType::Mandelbrot
+            | FractalType::Julia
+            | FractalType::Tricorn
+            | FractalType::Multibrot
+            | FractalType::MultibrotJulia
+    )
         || fold_julia_tracked_by_default(params.fractal_type)
         || scope == StdScope::All
     {
         return Some((StdCorrection::GmpCapped, escalate));
     }
     if fold_mandelbrot_budgeted_by_default(params.fractal_type) {
-        return Some((StdCorrection::Budgeted, escalate));
+        // Vue profonde : la grille f64 ne sépare plus les pixels, renoncer
+        // rendrait une image entièrement fausse.
+        let correction = if deep_view(params) { StdCorrection::GmpCapped } else { StdCorrection::Budgeted };
+        return Some((correction, escalate));
     }
     None
+}
+
+/// Vue où l'image f64 brute ne vaut plus rien (pixel < 1e-13, ~450 ulp de 1).
+fn deep_view(params: &FractalParams) -> bool {
+    effective_pixel_size(params) < SHALLOW_DD_PIXEL
+}
+
+/// Le path f64 standard rend-il cette vue profonde JUSTE — traqueur actif,
+/// pixels signalés refaits par les étages directs à la précision voulue ? Il
+/// remplace alors le GMP de chaque pixel (×20 à ×50 plus lent).
+pub fn std_certifies_deep_view(params: &FractalParams) -> bool {
+    crate::render::escape_time::batch_phase_for(params).is_some_and(|phase| {
+        std_tracking_plan(params, &phase) == Some((StdCorrection::GmpCapped, true))
+            && direct_fixed_applies(params, &phase)
+            && direct_dd_phases(params, true).is_some()
+    })
 }
 
 /// Recalcule les pixels `flagged` (indices plein cadre) et écrit les valeurs
@@ -345,9 +415,18 @@ pub fn correct_std_pixels_cached(
             // Étages DIRECTS d'abord — double-double (~10-15 ns/itération)
             // puis quad-double, contre ~150 en GMP pur : ils ne rendent que
             // des pixels garantis, le reste seul passe au GMP sous plafond.
-            let (mut fixed, rest) = match direct_dd_phase(params, true) {
+            // Un pixel que les 476 b n'ont pas garanti ne l'est pas
+            // davantage par le GMP à 256 b — il garde sa valeur f64.
+            let mut gmp_useful = true;
+            // Vue profonde hors de portée de tout étage direct : GMP pour
+            // tous, sans budget (le f64 de repli serait faux partout).
+            let mut gmp_only = deep_view(params);
+            let (mut fixed, rest) = match direct_dd_phases(params, true) {
                 Some(phase) => {
-                    direct_stages(params, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, flagged)
+                    let fixed_point = direct_fixed_applies(params, &phase);
+                    gmp_only &= !fixed_point && !direct_stage_fits(params, 212.0);
+                    gmp_useful = !fixed_point || ctx.prec > 476;
+                    direct_stages(params, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, flagged, cancel)
                 }
                 None => (Vec::new(), flagged.to_vec()),
             };
@@ -361,11 +440,13 @@ pub fn correct_std_pixels_cached(
             // itérations y coûtait ×4 (Perp. BS accueil 720p : 1 056 pixels
             // évadés au-delà du dd, 1,25 s de GMP pour un rendu de 0,28 s).
             if rest.is_empty()
-                || rel::gmp_escalation_allowed(
-                    rest.len(),
-                    n_pixels,
-                    rel::reliability_gmp_max_fraction(),
-                )
+                || gmp_only
+                || (gmp_useful
+                    && rel::gmp_escalation_allowed(
+                        rest.len(),
+                        n_pixels,
+                        rel::reliability_gmp_max_fraction(),
+                    ))
                 || (!quiet_over_budget && rest_iters <= STD_GMP_ITER_BUDGET * frame_iters)
             {
                 fixed.extend(gmp_pixels(params, &ctx, cancel, &rest)?);
@@ -471,18 +552,19 @@ fn gmp_pixels(
 ) -> Option<Vec<(usize, u32, Complex64)>> {
     let width = params.width.max(1) as usize;
     let prec = ctx.prec;
+    let hybrid = crate::fractal::bytecode::hybrid_formula(params);
     let out: Vec<_> = flagged
         .par_iter()
         .map(|&idx| {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            let dc = ctx.dc_ctx.compute_dc(idx % width, idx / width);
-            let mut re = ctx.cx.clone();
-            re += dc.real();
-            let mut im = ctx.cy.clone();
-            im += dc.imag();
-            let (it, z) = iterate_point_mpc(&ctx.gmp_params, &complex_from_xy(prec, re, im));
+            let (re, im) = direct_point(params, &ctx.cx, &ctx.cy, &ctx.dc_ctx, idx, width);
+            let point = complex_from_xy(prec, re, im);
+            let (it, z) = match hybrid.as_ref() {
+                Some(f) => iterate_formula_mpc(&ctx.gmp_params, f, &point),
+                None => iterate_point_mpc(&ctx.gmp_params, &point),
+            };
             Some((idx, it, complex_to_complex64(&z)))
         })
         .collect();
@@ -490,439 +572,5 @@ fn gmp_pixels(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::fractal::bytecode::compile_formula;
-    use crate::fractal::perturbation::direct_dd_pixels;
-    use crate::fractal::default_params_for_type;
-
-    fn phase(ty: FractalType) -> Phase {
-        compile_formula(ty, 2.0).unwrap().phases.remove(0)
-    }
-
-    /// E2E par le dispatcher unique : seahorse 1e10, 2500 it., rendu Auto
-    /// (path f64 standard à cette taille de pixel) contre le GMP pur. Sans
-    /// suivi le path standard rend ~8 % de pixels faux ; avec, au plus un
-    /// résidu de quelques pixels.
-    #[test]
-    fn std_path_matches_gmp_on_a_chaotic_edge() {
-        use crate::fractal::AlgorithmMode;
-        let (w, h) = (96u32, 60u32);
-        let mut p = default_params_for_type(FractalType::Mandelbrot, w, h);
-        p.center_x_hp = Some("-0.743643887037158704752191506114774".into());
-        p.center_y_hp = Some("0.131825904205311970493132056385139".into());
-        p.center_x = -0.743_643_887_037_158_7;
-        p.center_y = 0.131_825_904_205_311_97;
-        p.span_x = 4e-10;
-        p.span_y = 4e-10 * h as f64 / w as f64;
-        p.span_x_hp = None;
-        p.span_y_hp = None;
-        p.iteration_max = 2500;
-        assert_eq!(
-            crate::fractal::wisdom::select_algorithm(&p, crate::fractal::wisdom::Device::Cpu),
-            crate::fractal::wisdom::Algorithm::StandardF64,
-            "la scène doit passer par le path f64 standard"
-        );
-        let prod = crate::render::render_escape_time(&p);
-        let mut g = p.clone();
-        g.engine.algorithm_mode = AlgorithmMode::ReferenceGmp;
-        let gmp = crate::render::render_escape_time(&g);
-        // Référence sans correction : le noyau par lots nu.
-        let phase = crate::fractal::bytecode::formula_for_params(&p).unwrap().phases.remove(0);
-        let pts: Vec<Complex64> = (0..(w * h) as usize)
-            .map(|k| {
-                let (i, j) = (k % w as usize, k / w as usize);
-                Complex64::new(
-                    p.center_x + ((i as f64 + 0.5) / w as f64 - 0.5) * p.span_x,
-                    p.center_y + ((j as f64 + 0.5) / h as f64 - 0.5) * p.span_y,
-                )
-            })
-            .collect();
-        let mut raw = vec![0u32; pts.len()];
-        let mut zs = vec![Complex64::new(0.0, 0.0); pts.len()];
-        crate::fractal::bytecode::interp_batch::iterate_bytecode_f64_batch(
-            &phase, &pts, p.seed, false, 2500, p.bailout, &mut raw, &mut zs,
-        );
-        let wrong = |a: &[u32]| a.iter().zip(&gmp.iterations).filter(|(x, y)| x != y).count();
-        let before = wrong(&raw);
-        let after = wrong(&prod.iterations);
-        assert!(before * 100 > pts.len() * 3, "sans suivi : {before} pixels faux attendus en masse");
-        assert!(after <= 3, "path standard corrigé : {after} pixels ≠ GMP (avant : {before})");
-    }
-
-    /// Bord PARABOLIQUE au plafond que choisit la sonde d'itérations
-    /// (vallée des éléphants 1e7, 60 000 it.) : la borne dd des pixels
-    /// corrigés ne s'emballe pas — l'orbite s'évade juste après le goulot —
-    /// mais elle est comparable à |z|. Avant le test d'évasion relatif des
-    /// vues peu profondes (`shallow_dd_escape_rel`) : 1,2 % de pixels faux
-    /// contre GMP pur à 128×80, invisibles au plafond 2500.
-    #[test]
-    fn parabolic_edge_at_auto_cap_matches_gmp() {
-        let (w, h) = (64u32, 40u32);
-        let mut p = default_params_for_type(FractalType::Mandelbrot, w, h);
-        p.center_x_hp = Some("0.27631692275258796".into());
-        p.center_y_hp = Some("0.0085".into());
-        p.center_x = 0.276_316_922_752_587_96;
-        p.center_y = 0.0085;
-        p.span_x = 4e-7;
-        p.span_y = 4e-7 * h as f64 / w as f64;
-        p.span_x_hp = None;
-        p.span_y_hp = None;
-        p.iteration_max = 60_000;
-        assert_eq!(
-            crate::fractal::wisdom::select_algorithm(&p, crate::fractal::wisdom::Device::Cpu),
-            crate::fractal::wisdom::Algorithm::StandardF64,
-        );
-        let prod = crate::render::render_escape_time(&p);
-        let mut g = p.clone();
-        g.engine.algorithm_mode = crate::fractal::AlgorithmMode::ReferenceGmp;
-        let gmp = crate::render::render_escape_time(&g);
-        let wrong = prod.iterations.iter().zip(&gmp.iterations).filter(|(x, y)| x != y).count();
-        // Anti-vacuité : la vue a bien un bord (ni tout évadé tôt, ni intérieur).
-        let late = gmp.iterations.iter().filter(|&&n| n > 5_000).count();
-        assert!(late * 20 > (w * h) as usize, "scène sans bord tardif ({late})");
-        assert!(wrong * 500 <= (w * h) as usize, "{wrong} pixels ≠ GMP pur sur {}", w * h);
-        // Même vue en perturbation FORCÉE (plein cadre) : ses pixels au-delà
-        // du dd dépassaient les plafonds qd (1 %) et GMP (0,1 %) en fraction
-        // de pixels et restaient faux (4,2 % à 256×160). Le qd direct sous
-        // budget en itérations (`SHALLOW_QD_ITER_BUDGET`) les corrige.
-        let mut f = p.clone();
-        f.engine.algorithm_mode = crate::fractal::AlgorithmMode::Perturbation;
-        let forced = crate::render::render_escape_time(&f);
-        let wrong = forced.iterations.iter().zip(&gmp.iterations).filter(|(x, y)| x != y).count();
-        assert!(wrong * 500 <= (w * h) as usize, "perturbation forcée : {wrong} pixels ≠ GMP pur");
-    }
-
-    /// Vue de l'axe `types` (zoom = 4/span_x, plafond figé).
-    fn scene(ty: FractalType, cx: f64, cy: f64, zoom: f64, w: u32, h: u32, n: u32) -> FractalParams {
-        let mut p = default_params_for_type(ty, w, h);
-        p.center_x = cx;
-        p.center_y = cy;
-        p.center_x_hp = Some(format!("{cx:?}"));
-        p.center_y_hp = Some(format!("{cy:?}"));
-        p.span_x = 4.0 / zoom;
-        p.span_y = p.span_x * h as f64 / w as f64;
-        p.span_x_hp = None;
-        p.span_y_hp = None;
-        p.iteration_max = n;
-        p
-    }
-
-    /// L'étage double-double DIRECT de la correction `GmpCapped` ne rend que
-    /// des valeurs que le GMP pur confirme : sur des vues de bord de familles
-    /// à PLIAGE (abs), Mandelbrot-like comme Julia, chaque pixel que le dd
-    /// déclare fiable a le MÊME compte que le chemin tout-GMP. Au pli, la
-    /// borne absolue reste valable (|abs(x+e) − abs(x)| ≤ |e|) : aucun test
-    /// « |Re z| ≤ E » n'est nécessaire, et l'anti-vacuité vérifie que le dd
-    /// garantit bien des pixels ET en refuse.
-    #[test]
-    fn direct_dd_stage_agrees_with_gmp_on_fold_families() {
-        let cancel = AtomicBool::new(false);
-        let cases = [
-            (FractalType::PerpendicularBurningShipJulia, 0.321075439453125, -0.36871948242187497),
-            (FractalType::BurningShipJulia, -0.476837158203125, -1.077777099609375),
-            (FractalType::BurningShip, -0.857635498046875, -0.591802978515625),
-            (FractalType::Celtic, -1.2645797729492188, -0.14105072021484374),
-            (FractalType::Buffalo, -1.524261474609375, -0.731927490234375),
-        ];
-        let (mut total_ok, mut total_refused) = (0usize, 0usize);
-        for (ty, cx, cy) in cases {
-            let p = scene(ty, cx, cy, 4096.0, 24, 16, 1500);
-            let phase = direct_dd_phase(&p, true).expect("phase dd");
-            let ctx = GmpPointContext::new(&p);
-            let all: Vec<usize> = (0..(24 * 16)).collect();
-            let (dd, refused) = direct_dd_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &all);
-            let gmp = gmp_pixels(&p, &ctx, &cancel, &all).unwrap();
-            for &(idx, it, z) in &dd {
-                let (_, git, gz) = gmp[idx];
-                assert_eq!(it, git, "{ty:?} pixel {idx} : dd {it} ≠ GMP {git}");
-                // z final : garanti à la borne d'évasion du dd seulement
-                // (E < max(E_MAX, 0,01·|z|)) — mesuré jusqu'à 1e-8 relatif
-                // d'écart au GMP sur Celtic, invisible en couleur lissée.
-                if it < p.iteration_max {
-                    assert!((z - gz).norm() <= 0.01 * gz.norm(), "{ty:?} pixel {idx} : z {z} ≠ {gz}");
-                }
-            }
-            total_ok += dd.len();
-            total_refused += refused.len();
-        }
-        assert!(total_ok > 500 && total_refused > 50, "dd fiable {total_ok}, refusé {total_refused}");
-    }
-
-    /// Étage quad-double DIRECT : sur le bord parabolique des éléphants
-    /// (1e7, 60 000 it.), les pixels que le double-double direct refuse sont
-    /// en majorité garantis par le qd, et chaque pixel qd « fiable » a le
-    /// MÊME compte que le GMP pur. Anti-vacuité : le dd refuse bien des
-    /// pixels et le qd en garantit.
-    #[test]
-    fn direct_qd_stage_agrees_with_gmp_beyond_dd() {
-        use crate::fractal::perturbation::direct_qd_pixels;
-        let cancel = AtomicBool::new(false);
-        let (w, h) = (40u32, 25u32);
-        let p = scene(FractalType::Mandelbrot, 0.27631692275258796, 0.0085, 1e7, w, h, 60_000);
-        let phase = direct_dd_phase(&p, true).expect("phase dd");
-        let ctx = GmpPointContext::new(&p);
-        let all: Vec<usize> = (0..(w * h) as usize).collect();
-        let (_, refused) = direct_dd_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &all);
-        let (qd, rest) = direct_qd_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &refused);
-        let gmp = gmp_pixels(&p, &ctx, &cancel, &qd.iter().map(|f| f.0).collect::<Vec<_>>()).unwrap();
-        for (&(idx, it, _), &(gidx, git, _)) in qd.iter().zip(&gmp) {
-            assert_eq!(idx, gidx);
-            assert_eq!(it, git, "pixel {idx} : qd {it} ≠ GMP {git}");
-        }
-        assert!(refused.len() >= 20, "dd refusés : {}", refused.len());
-        assert!(qd.len() * 2 > refused.len(), "qd garantis {} sur {} (reste {})", qd.len(), refused.len(), rest.len());
-    }
-
-    /// Étage triple-double DIRECT, même scène : chaque pixel que le td
-    /// garantit a le MÊME compte que le quad-double et que le GMP pur, et la
-    /// chaîne td → qd rend les mêmes comptes que le qd seul. Anti-vacuité :
-    /// le td garantit la majorité des pixels que le qd garantit.
-    #[test]
-    fn direct_td_stage_agrees_with_qd_and_gmp_beyond_dd() {
-        use crate::fractal::perturbation::{direct_beyond_dd_pixels, direct_qd_pixels, direct_td_pixels};
-        let cancel = AtomicBool::new(false);
-        let (w, h) = (40u32, 25u32);
-        let p = scene(FractalType::Mandelbrot, 0.27631692275258796, 0.0085, 1e7, w, h, 60_000);
-        let phase = direct_dd_phase(&p, true).expect("phase dd");
-        let ctx = GmpPointContext::new(&p);
-        let all: Vec<usize> = (0..(w * h) as usize).collect();
-        let (_, refused) = direct_dd_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &all);
-        let (td, _) = direct_td_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &refused);
-        let (qd, _) = direct_qd_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &refused);
-        let qd_of: std::collections::HashMap<usize, u32> = qd.iter().map(|f| (f.0, f.1)).collect();
-        let gmp = gmp_pixels(&p, &ctx, &cancel, &td.iter().map(|f| f.0).collect::<Vec<_>>()).unwrap();
-        let mut both = 0;
-        for (&(idx, it, _), &(gidx, git, _)) in td.iter().zip(&gmp) {
-            assert_eq!(idx, gidx);
-            assert_eq!(it, git, "pixel {idx} : td {it} ≠ GMP {git}");
-            if let Some(&q) = qd_of.get(&idx) {
-                assert_eq!(it, q, "pixel {idx} : td {it} ≠ qd {q}");
-                both += 1;
-            }
-        }
-        // Chaîne td → qd == qd seul, pixel pour pixel.
-        let (chain, chain_rest, _, _) = direct_beyond_dd_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &refused);
-        let chain_of: std::collections::HashMap<usize, u32> = chain.iter().map(|f| (f.0, f.1)).collect();
-        for (idx, q) in &qd_of {
-            assert_eq!(chain_of.get(idx), Some(q), "pixel {idx} : chaîne td→qd ≠ qd seul");
-        }
-        assert!(chain_rest.iter().all(|i| !qd_of.contains_key(i)));
-        assert!(refused.len() >= 20, "dd refusés : {}", refused.len());
-        assert!(both * 2 > qd.len(), "td garantit {both} des {} pixels du qd", qd.len());
-    }
-
-    /// La référence de la correction du path standard passe par le cache
-    /// d'orbite du dispatcher : rangée au premier rendu, RELUE (même `Arc`)
-    /// par un second rendu de la même vue à plafond ≤, sortie identique au
-    /// bit près à celle d'un rendu sans cache.
-    #[test]
-    fn std_correction_reference_goes_through_the_orbit_cache() {
-        use crate::render::{render_request, RenderRequest};
-        let (w, h) = (48u32, 30u32);
-        let mut p = default_params_for_type(FractalType::Mandelbrot, w, h);
-        p.center_x_hp = Some("-0.743643887037158704752191506114774".into());
-        p.center_y_hp = Some("0.131825904205311970493132056385139".into());
-        p.center_x = -0.743_643_887_037_158_7;
-        p.center_y = 0.131_825_904_205_311_97;
-        p.span_x = 4e-10;
-        p.span_y = 4e-10 * h as f64 / w as f64;
-        p.span_x_hp = None;
-        p.span_y_hp = None;
-        p.iteration_max = 2500;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let mut cache = None;
-        let first = render_request(RenderRequest::new(&p, &cancel), &mut cache).unwrap();
-        let stored = cache.clone().expect("référence de correction rangée dans le cache");
-        let mut q = p.clone();
-        q.iteration_max = 2000;
-        let second = render_request(RenderRequest::new(&q, &cancel), &mut cache).unwrap();
-        assert!(Arc::ptr_eq(&stored, cache.as_ref().unwrap()), "référence relue");
-        let fresh = crate::render::render_escape_time(&q);
-        assert_eq!(second.iterations, fresh.iterations);
-        assert_eq!(first.iterations, crate::render::render_escape_time(&p).iterations);
-    }
-
-    /// Perp. Burning Ship Julia, bord ×4096 de l'axe `types` : 9 pixels ≠ GMP
-    /// pur (0,35 %, juge convergé) avant le suivi par défaut des variantes
-    /// Julia à pliage ; 0 après — corrigés par le double-double direct.
-    #[test]
-    fn perp_burning_ship_julia_edge_matches_gmp() {
-        let p = scene(
-            FractalType::PerpendicularBurningShipJulia,
-            0.321075439453125,
-            -0.36871948242187497,
-            4096.0,
-            64,
-            40,
-            5000,
-        );
-        let prod = crate::render::render_escape_time(&p);
-        let mut g = p.clone();
-        g.engine.algorithm_mode = crate::fractal::AlgorithmMode::ReferenceGmp;
-        let gmp = crate::render::render_escape_time(&g);
-        let wrong = prod.iterations.iter().zip(&gmp.iterations).filter(|(x, y)| x != y).count();
-        assert_eq!(wrong, 0, "{wrong} pixels ≠ GMP pur");
-    }
-
-    #[test]
-    fn scope_parsing() {
-        assert_eq!(parse_scope(None), StdScope::MandelbrotJulia);
-        assert_eq!(parse_scope(Some("0")), StdScope::Off);
-        assert_eq!(parse_scope(Some(" ALL ")), StdScope::All);
-        assert_eq!(parse_scope(Some("1")), StdScope::MandelbrotJulia);
-    }
-
-    /// Qui est suivi, et comment il est corrigé.
-    /// Vues d'accueil des familles à pliage par le dispatcher de production :
-    /// parmi les évadés tardifs que le GMP décide (256 b == 512 b), la
-    /// correction par défaut élimine au moins les deux tiers des comptes faux.
-    #[test]
-    fn fold_home_views_match_gmp_by_default() {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (w, h) = (96u32, 60u32);
-        for ty in [FractalType::BurningShip, FractalType::Buffalo, FractalType::Celtic] {
-            let mut p = default_params_for_type(ty, w, h);
-            p.iteration_max = 2500;
-            let out = crate::render::render_request(
-                crate::render::RenderRequest::new(&p, &cancel),
-                &mut None,
-            )
-            .unwrap();
-            // Référence : même noyau sans traqueur.
-            let n = (w * h) as usize;
-            let points: Vec<Complex64> = (0..n)
-                .map(|k| {
-                    let (i, j) = (k % w as usize, k / w as usize);
-                    Complex64::new(
-                        p.center_x + ((i as f64 + 0.5) / w as f64 - 0.5) * p.span_x,
-                        p.center_y + ((j as f64 + 0.5) / h as f64 - 0.5) * p.span_y,
-                    )
-                })
-                .collect();
-            let mut raw = vec![0u32; n];
-            let mut z = vec![Complex64::new(0.0, 0.0); n];
-            crate::fractal::bytecode::interp_batch::iterate_bytecode_f64_batch(
-                &phase(ty), &points, p.seed, false, p.iteration_max, p.bailout, &mut raw, &mut z,
-            );
-            // Seuls les pixels touchés par la correction peuvent différer du
-            // f64 : le GMP les juge, avec les évadés tardifs (là où sont les faux).
-            let judged: Vec<usize> =
-                (0..n).filter(|&k| raw[k] < p.iteration_max && raw[k] > 60).collect();
-            let gmp = |bits: u32| {
-                let mut q = p.clone();
-                q.engine.precision_bits = bits;
-                gmp_pixels(&q, &GmpPointContext::new(&q), &cancel, &judged).unwrap()
-            };
-            let (a, b) = (gmp(256), gmp(512));
-            let (mut decided, mut wrong, mut wrong_raw) = (0, 0, 0);
-            for (x, y) in a.iter().zip(&b) {
-                if x.1 == y.1 && x.1 < p.iteration_max {
-                    decided += 1;
-                    wrong += usize::from(out.iterations[x.0] != x.1);
-                    wrong_raw += usize::from(raw[x.0] != x.1);
-                }
-            }
-            println!("{ty:?}: {wrong_raw} -> {wrong} wrong of {decided} decided");
-            assert!(wrong_raw >= 10, "{ty:?} : la vue n'exerce plus la correction");
-            assert!(wrong * 3 <= wrong_raw, "{ty:?} : {wrong_raw} → {wrong} pixels faux");
-        }
-    }
-
-    #[test]
-    fn budgeted_probe_gives_up_only_on_edges() {
-        for (ty, cx, cy) in [
-            (FractalType::BurningShip, -0.857635498046875, -0.591802978515625),
-            (FractalType::Buffalo, -1.524261474609375, -0.731927490234375),
-            (FractalType::Celtic, -1.2645797729492188, -0.14105072021484374),
-            (FractalType::PerpendicularBurningShip, -0.756500244140625, -0.556121826171875),
-        ] {
-            let mut p = default_params_for_type(ty, 160, 100);
-            p.iteration_max = 5000;
-            assert!(!budgeted_probe_gives_up(&p, &phase(ty)), "{ty:?} accueil");
-            let edge = scene(ty, cx, cy, 4096.0, 160, 100, 5000);
-            assert!(budgeted_probe_gives_up(&edge, &phase(ty)), "{ty:?} bord");
-        }
-    }
-
-    #[test]
-    fn tracking_plan_routes_families() {
-        let esc = ReliabilityMode::Escalate;
-        let m = default_params_for_type(FractalType::Mandelbrot, 64, 64);
-        let mp = phase(FractalType::Mandelbrot);
-        assert_eq!(
-            plan_for(&m, &mp, esc, StdScope::MandelbrotJulia),
-            Some((StdCorrection::Perturbation, true))
-        );
-        assert_eq!(plan_for(&m, &mp, esc, StdScope::Off), None);
-        assert_eq!(plan_for(&m, &mp, ReliabilityMode::Off, StdScope::All), None);
-        assert_eq!(
-            plan_for(&m, &mp, ReliabilityMode::Observe, StdScope::MandelbrotJulia),
-            Some((StdCorrection::Perturbation, false))
-        );
-        // Rotation : la perturbation par pixel ne porte pas K → GMP.
-        let mut r = m.clone();
-        r.rotation = 30.0;
-        assert_eq!(
-            plan_for(&r, &mp, esc, StdScope::MandelbrotJulia),
-            Some((StdCorrection::GmpCapped, true))
-        );
-        // Graine non nulle, plan transformé : non suivis.
-        let mut s = m.clone();
-        s.seed = Complex64::new(0.1, 0.0);
-        assert_eq!(plan_for(&s, &mp, esc, StdScope::All), None);
-        let mut pl = m.clone();
-        pl.plane_transform = PlaneTransform::Inversion;
-        assert_eq!(plan_for(&pl, &mp, esc, StdScope::All), None);
-        // Burning Ship : budgété par défaut, GMP sous plafond en `all`.
-        let bs = default_params_for_type(FractalType::BurningShip, 64, 64);
-        let bp = phase(FractalType::BurningShip);
-        assert_eq!(
-            plan_for(&bs, &bp, esc, StdScope::MandelbrotJulia),
-            Some((StdCorrection::Budgeted, true))
-        );
-        assert_eq!(
-            plan_for(&bs, &bp, esc, StdScope::All),
-            Some((StdCorrection::GmpCapped, true))
-        );
-        // Variantes Julia à pliage : par défaut (dd puis GMP sous plafond),
-        // sauf Celtic Julia (intérieur chaotique) — opt-in `all`.
-        for ty in [
-            FractalType::BurningShipJulia,
-            FractalType::TricornJulia,
-            FractalType::BuffaloJulia,
-            FractalType::PerpendicularBurningShipJulia,
-        ] {
-            let q = default_params_for_type(ty, 64, 64);
-            assert_eq!(
-                plan_for(&q, &phase(ty), esc, StdScope::MandelbrotJulia),
-                Some((StdCorrection::GmpCapped, true)),
-                "{ty:?}"
-            );
-        }
-        let cj = default_params_for_type(FractalType::CelticJulia, 64, 64);
-        let cjp = phase(FractalType::CelticJulia);
-        assert_eq!(plan_for(&cj, &cjp, esc, StdScope::MandelbrotJulia), None);
-        assert_eq!(
-            plan_for(&cj, &cjp, esc, StdScope::All),
-            Some((StdCorrection::GmpCapped, true))
-        );
-        // Perp. BS : budgété par défaut, GMP sous plafond en `all`.
-        let pb = default_params_for_type(FractalType::PerpendicularBurningShip, 64, 64);
-        let pbp = phase(FractalType::PerpendicularBurningShip);
-        assert_eq!(
-            plan_for(&pb, &pbp, esc, StdScope::MandelbrotJulia),
-            Some((StdCorrection::Budgeted, true))
-        );
-        assert_eq!(
-            plan_for(&pb, &pbp, esc, StdScope::All),
-            Some((StdCorrection::GmpCapped, true))
-        );
-        // Julia : perturbation.
-        let j = default_params_for_type(FractalType::Julia, 64, 64);
-        assert_eq!(
-            plan_for(&j, &mp, esc, StdScope::MandelbrotJulia),
-            Some((StdCorrection::Perturbation, true))
-        );
-    }
-}
+#[path = "std_reliability_tests.rs"]
+mod tests;

@@ -185,13 +185,16 @@ fn with_uncapped_perturb_limits(params: &FractalParams) -> FractalParams {
 /// n'a pu être construite (annulation). `track` : détecteur de fiabilité dd
 /// (faux = boucle dd complète « meilleur effort », celle d'avant le
 /// garde-fou, pour les pixels laissés hors budget GMP).
-/// Taille de pixel minimale de l'étage double-double DIRECT : en dessous, `c`
-/// ne tient plus dans 106 bits avec une marge utile (|c|·2⁻¹⁰⁴ ≈ 1e-31).
-pub(crate) const DIRECT_DD_MIN_PIXEL: f64 = 1e-22;
+/// Un étage direct de `bits` bits sert-il à cette profondeur ? Le pixel en
+/// absorbe `−log2(taille)` ; il en faut encore une trentaine pour
+/// l'amplification des erreurs, sans quoi l'étage refuse presque tout.
+pub(crate) fn direct_stage_fits(params: &FractalParams, bits: f64) -> bool {
+    bits >= 32.0 - effective_pixel_size(params).log2()
+}
 
 /// Phase à itérer par l'étage double-double direct de la correction, ou
 /// `None` s'il ne s'applique pas : formule mono-phase à opcodes simples, plan
-/// Mu, vue assez peu profonde, et — sauf `with_dd_tier_types` — PAS le
+/// Mu, vue à portée d'un étage, et — sauf `with_dd_tier_types` — PAS le
 /// Mandelbrot non hybride (dans la correction par perturbation son tier dd
 /// de perturbation, plus rapide, passe avant ; la correction `GmpCapped` du
 /// path standard, qui sert le Mandelbrot TOURNÉ, n'a pas ce tier). Graine
@@ -200,13 +203,23 @@ pub(crate) const DIRECT_DD_MIN_PIXEL: f64 = 1e-22;
 pub(crate) fn direct_dd_phase(
     params: &FractalParams,
     with_dd_tier_types: bool,
-) -> Option<crate::fractal::bytecode::Phase> {
+) -> Option<Vec<crate::fractal::bytecode::Phase>> {
+    // La correction par perturbation ne suit pas les hybrides.
+    if params.is_hybrid_formula() {
+        return None;
+    }
+    direct_dd_phases(params, with_dd_tier_types)
+}
+
+/// [`direct_dd_phase`], hybrides et opcodes compris (path f64 standard).
+pub(crate) fn direct_dd_phases(
+    params: &FractalParams,
+    with_dd_tier_types: bool,
+) -> Option<Vec<crate::fractal::bytecode::Phase>> {
     use crate::fractal::bytecode::{direct_dd, formula_for_params, Formula};
     if !direct_dd::direct_dd_enabled()
-        || params.is_hybrid_formula()
         || (!with_dd_tier_types && crate::fractal::wisdom::dd_tier_applicable(params))
-        || params.plane_transform != crate::fractal::PlaneTransform::Mu
-        || !(effective_pixel_size(params) >= DIRECT_DD_MIN_PIXEL)
+        || !direct_stage_fits(params, DEEPEST_DIRECT_BITS)
     {
         return None;
     }
@@ -214,11 +227,8 @@ pub(crate) fn direct_dd_phase(
     if mandelbrot_like && (params.seed.re != 0.0 || params.seed.im != 0.0) {
         return None;
     }
-    let mut formula = formula_for_params(params)?;
-    if formula.phases.len() != 1 || !direct_dd::phase_supported(&formula.phases[0]) {
-        return None;
-    }
-    Some(formula.phases.remove(0))
+    let formula = formula_for_params(params)?;
+    direct_dd::phases_supported(&formula.phases).then_some(formula.phases)
 }
 
 /// Étage double-double DIRECT d'une correction : itère les pixels `flagged`
@@ -227,7 +237,7 @@ pub(crate) fn direct_dd_phase(
 /// compris). Renvoie `(pixels garantis, pixels à recalculer en GMP)`.
 pub(crate) fn direct_dd_pixels(
     params: &FractalParams,
-    phase: &crate::fractal::bytecode::Phase,
+    phase: &[crate::fractal::bytecode::Phase],
     cx: &Float,
     cy: &Float,
     dc_ctx: &DcGmpContext,
@@ -244,7 +254,7 @@ pub(crate) fn direct_dd_pixels(
     let points: Vec<(DoubleDouble, DoubleDouble)> = flagged
         .par_iter()
         .map(|&idx| {
-            let (re, im) = direct_point(cx, cy, dc_ctx, idx, width);
+            let (re, im) = direct_point(params, cx, cy, dc_ctx, idx, width);
             (ddd::dd_from_gmp(&re), ddd::dd_from_gmp(&im))
         })
         .collect();
@@ -268,14 +278,25 @@ fn direct_chunk(n: usize) -> usize {
 }
 
 /// Point exact `centre HP + dc` d'un pixel (dc en GMP : K, jitter AA et
-/// décalage de référence compris).
-fn direct_point(cx: &Float, cy: &Float, dc_ctx: &DcGmpContext, idx: usize, width: usize) -> (Float, Float) {
+/// décalage de référence compris), transformation de plan appliquée.
+pub(crate) fn direct_point(
+    params: &FractalParams,
+    cx: &Float,
+    cy: &Float,
+    dc_ctx: &DcGmpContext,
+    idx: usize,
+    width: usize,
+) -> (Float, Float) {
     let dc_gmp = dc_ctx.compute_dc(idx % width, idx / width);
     let mut re = cx.clone();
     re += dc_gmp.real();
     let mut im = cy.clone();
     im += dc_gmp.imag();
-    (re, im)
+    if params.plane_transform == crate::fractal::PlaneTransform::Mu {
+        return (re, im);
+    }
+    let prec = re.prec();
+    params.plane_transform.transform_gmp(&rug::Complex::with_val(prec, (re, im)), prec).into_real_imag()
 }
 
 fn split_direct_results(
@@ -306,7 +327,7 @@ fn split_direct_results(
 /// 24,8 s en GMP pur à 256 b, machine chargée).
 pub(crate) fn direct_qd_pixels(
     params: &FractalParams,
-    phase: &crate::fractal::bytecode::Phase,
+    phase: &[crate::fractal::bytecode::Phase],
     cx: &Float,
     cy: &Float,
     dc_ctx: &DcGmpContext,
@@ -320,7 +341,7 @@ pub(crate) fn direct_qd_pixels(
     let points: Vec<(Qd, Qd)> = flagged
         .par_iter()
         .map(|&idx| {
-            let (re, im) = direct_point(cx, cy, dc_ctx, idx, width);
+            let (re, im) = direct_point(params, cx, cy, dc_ctx, idx, width);
             (ddd::qd_from_gmp(&re), ddd::qd_from_gmp(&im))
         })
         .collect();
@@ -339,7 +360,7 @@ pub(crate) fn direct_qd_pixels(
 /// quelques dizaines de bits de plus, au prix td plutôt qu'au prix qd.
 pub(crate) fn direct_td_pixels(
     params: &FractalParams,
-    phase: &crate::fractal::bytecode::Phase,
+    phase: &[crate::fractal::bytecode::Phase],
     cx: &Float,
     cy: &Float,
     dc_ctx: &DcGmpContext,
@@ -353,7 +374,7 @@ pub(crate) fn direct_td_pixels(
     let points: Vec<(Td, Td)> = flagged
         .par_iter()
         .map(|&idx| {
-            let (re, im) = direct_point(cx, cy, dc_ctx, idx, width);
+            let (re, im) = direct_point(params, cx, cy, dc_ctx, idx, width);
             (ddd::td_from_gmp(&re), ddd::td_from_gmp(&im))
         })
         .collect();
@@ -372,15 +393,17 @@ pub(crate) fn direct_td_pixels(
 /// pixels garantis par le td)`.
 pub(crate) fn direct_beyond_dd_pixels(
     params: &FractalParams,
-    phase: &crate::fractal::bytecode::Phase,
+    phase: &[crate::fractal::bytecode::Phase],
     cx: &Float,
     cy: &Float,
     dc_ctx: &DcGmpContext,
     flagged: &[usize],
+    cancel: &AtomicBool,
 ) -> (Vec<(usize, u32, Complex64)>, Vec<usize>, std::time::Duration, usize) {
     use crate::fractal::bytecode::direct_dd;
     let t = Instant::now();
-    let (mut fixed, rest) = if !flagged.is_empty() && direct_dd::direct_td_enabled() {
+    let td = direct_dd::direct_td_enabled() && direct_stage_fits(params, 159.0);
+    let (mut fixed, rest) = if !flagged.is_empty() && td {
         direct_td_pixels(params, phase, cx, cy, dc_ctx, flagged)
     } else {
         (Vec::new(), flagged.to_vec())
@@ -388,13 +411,120 @@ pub(crate) fn direct_beyond_dd_pixels(
     let t_td = t.elapsed();
     let n_td = fixed.len();
     let rest = if !rest.is_empty() && direct_dd::direct_qd_enabled() {
-        let (fq, rq) = direct_qd_pixels(params, phase, cx, cy, dc_ctx, &rest);
+        // 224 bits en virgule fixe : plus de bits que le quad-double, pour
+        // moitié moins cher. Le qd reste le repli des formules et des rayons
+        // d'évasion hors du domaine de la virgule fixe.
+        let (fq, rq) = if !direct_stage_fits(params, 212.0) {
+            (Vec::new(), rest)
+        } else if direct_fixed_applies(params, phase) {
+            fixed_stage::<9>(params, phase, rest, cancel)
+        } else {
+            direct_qd_pixels(params, phase, cx, cy, dc_ctx, &rest)
+        };
         fixed.extend(fq);
         rq
     } else {
         rest
     };
+    let (more, rest) = direct_fixed_pixels(params, phase, rest, cancel);
+    fixed.extend(more);
     (fixed, rest, t_td, n_td)
+}
+
+/// Bits du dernier étage direct.
+pub(crate) const DEEPEST_DIRECT_BITS: f64 = 980.0;
+
+/// Pour les corrections sans jeton d'annulation.
+static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// Part des pixels au-delà de laquelle l'étage 980 b ne tourne pas.
+const FIXED_LONG_MAX_FRACTION: f64 = 0.01;
+
+/// Étages en VIRGULE FIXE (476 puis 980 bits, `bytecode::direct_fixed`) des
+/// pixels que le quad-double ne garantit pas. Le point du pixel est recalculé
+/// à la précision de l'étage (le `dc` de la correction n'a que ~256 bits).
+/// Le 980 b coûte trois fois le 476 b : il ne tourne que s'il reste au plus
+/// [`FIXED_LONG_MAX_FRACTION`] des pixels (plancher 16) — sauf en vue
+/// profonde, où la valeur f64 de repli ne vaut rien.
+fn direct_fixed_pixels(
+    params: &FractalParams,
+    phase: &[crate::fractal::bytecode::Phase],
+    flagged: Vec<usize>,
+    cancel: &AtomicBool,
+) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
+    use crate::fractal::bytecode::reliability as rel;
+    if flagged.is_empty() || !direct_fixed_applies(params, phase) {
+        return (Vec::new(), flagged);
+    }
+    let (mut fixed, mut rest) = if direct_stage_fits(params, 476.0) {
+        fixed_stage::<18>(params, phase, flagged, cancel)
+    } else {
+        (Vec::new(), flagged)
+    };
+    let frame = params.width as usize * params.height as usize;
+    let allowed = effective_pixel_size(params) < SHALLOW_DD_PIXEL
+        || rel::gmp_escalation_allowed(rest.len(), frame, FIXED_LONG_MAX_FRACTION);
+    if !rest.is_empty() && allowed && direct_stage_fits(params, DEEPEST_DIRECT_BITS) {
+        let (more, left) = fixed_stage::<36>(params, phase, rest, cancel);
+        fixed.extend(more);
+        rest = left;
+    }
+    (fixed, rest)
+}
+
+/// Les étages en virgule fixe servent-ils ce rendu ? `FRACTALL_DIRECT_FIXED=0`
+/// les coupe (lu une fois).
+pub(crate) fn direct_fixed_applies(params: &FractalParams, phase: &[crate::fractal::bytecode::Phase]) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("FRACTALL_DIRECT_FIXED").as_deref(), Ok("0") | Ok("off")))
+        && crate::fractal::bytecode::direct_fixed::supported(phase, params.bailout)
+}
+
+fn fixed_stage<const N: usize>(
+    params: &FractalParams,
+    phase: &[crate::fractal::bytecode::Phase],
+    flagged: Vec<usize>,
+    cancel: &AtomicBool,
+) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
+    use crate::fractal::bytecode::direct_fixed as fx;
+    let t = Instant::now();
+    let prec = fx::frac_bits(N) + 64;
+    let parse = |hp: &Option<String>, f: f64| match hp.as_deref().map(Float::parse) {
+        Some(Ok(v)) => Float::with_val(prec, v),
+        _ => Float::with_val(prec, f),
+    };
+    let cx = parse(&params.center_x_hp, params.center_x);
+    let cy = parse(&params.center_y_hp, params.center_y);
+    let dc_ctx = DcGmpContext::new(params, prec);
+    let width = params.width.max(1) as usize;
+    let digits = |v: &(Float, Float)| Some((fx::digits::<N>(&v.0)?, fx::digits::<N>(&v.1)?));
+    let seed = (Float::with_val(64, params.seed.re), Float::with_val(64, params.seed.im));
+    let Some(seed) = digits(&seed) else { return (Vec::new(), flagged) };
+    // Point hors du domaine (pôle d'une transformation de plan) : compté
+    // comme refusé, sans priver les autres de l'étage.
+    let all: Vec<_> = flagged
+        .par_iter()
+        .map(|&idx| (idx, digits(&direct_point(params, &cx, &cy, &dc_ctx, idx, width))))
+        .collect();
+    let out: Vec<usize> = all.iter().filter(|p| p.1.is_none()).map(|p| p.0).collect();
+    let (flagged, points): (Vec<usize>, Vec<_>) = all.into_iter().filter_map(|(i, p)| Some((i, p?))).unzip();
+    let is_julia = crate::fractal::bytecode::Formula::is_julia_for(params.fractal_type);
+    let t_pts = t.elapsed();
+    let tried = fx::iterate(phase, &points, seed, is_julia, params.iteration_max, params.bailout, cancel);
+    let n = flagged.len();
+    let its: u64 = tried.iter().map(|r| r.iteration as u64).sum();
+    let (fixed, mut rest) = split_direct_results(&flagged, tried);
+    rest.extend(out);
+    if perf_enabled() {
+        eprintln!(
+            "[DIRECT-FIXED] iters={its} bits={} px={n} kept={} points={:.3}s time={:.3}s",
+            fx::frac_bits(N),
+            fixed.len(),
+            t_pts.as_secs_f64(),
+            t.elapsed().as_secs_f64()
+        );
+    }
+    (fixed, rest)
 }
 
 /// Étages DIRECTS d'une correction : double-double, triple-double puis
@@ -402,18 +532,23 @@ pub(crate) fn direct_beyond_dd_pixels(
 /// deux derniers). Renvoie `(pixels garantis, pixels à recalculer en GMP)`.
 pub(crate) fn direct_stages(
     params: &FractalParams,
-    phase: &crate::fractal::bytecode::Phase,
+    phase: &[crate::fractal::bytecode::Phase],
     cx: &Float,
     cy: &Float,
     dc_ctx: &DcGmpContext,
     flagged: &[usize],
+    cancel: &AtomicBool,
 ) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
     let t = Instant::now();
-    let (mut fixed, rest) = direct_dd_pixels(params, phase, cx, cy, dc_ctx, flagged);
+    let (mut fixed, rest) = if direct_stage_fits(params, 106.0) {
+        direct_dd_pixels(params, phase, cx, cy, dc_ctx, flagged)
+    } else {
+        (Vec::new(), flagged.to_vec())
+    };
     let t_dd = t.elapsed();
     let n_dd = fixed.len();
     let t = Instant::now();
-    let (more, rest, t_td, n_td) = direct_beyond_dd_pixels(params, phase, cx, cy, dc_ctx, &rest);
+    let (more, rest, t_td, n_td) = direct_beyond_dd_pixels(params, phase, cx, cy, dc_ctx, &rest, cancel);
     fixed.extend(more);
     if perf_enabled() {
         let n_qd = fixed.len() - n_dd - n_td;
@@ -596,91 +731,100 @@ fn correct_pixels_dd(
     // toute la distance du pan (sel-et-poivre silencieux parmi les pixels
     // corrigés ; invisible en CLI/QA, qui n'ont pas de cache d'orbite).
     let offset_dd = ref_offset.map(|(re, im)| (DdE::from_gmp(re), DdE::from_gmp(im)));
-    Some(
-        indices
-            .par_iter()
-            .map(|&idx| {
-                let (i, j) = (idx % width, idx / width);
-                let mut re = x_range.mul(
-                    DdE::from_f64(i as f64 + 0.5 + aa_uniform[0])
-                        .div(width_dd)
-                        .sub(half),
-                );
-                let mut im = y_range.mul(
-                    DdE::from_f64(j as f64 + 0.5 + aa_uniform[1])
-                        .div(height_dd)
-                        .sub(half),
-                );
-                if let Some((k, scale)) = aa_jitter {
-                    let (jx, jy) = crate::fractal::jitter::pixel_offset(width, i, j, k, scale);
-                    re = re.add(jit_re.mul(DdE::from_f64(jx)));
-                    im = im.add(jit_im.mul(DdE::from_f64(jy)));
-                }
-                // Décalage vers la référence AVANT la rotation, comme le
-                // plein cadre (la réutilisation hors centre est gatée sans
-                // rotation : l'ordre est sans effet, on garde le même).
-                if let Some((off_re, off_im)) = offset_dd {
-                    re = re.add(off_re);
-                    im = im.add(off_im);
-                }
-                // Rotation/transform K (coefficients f64, comme le plein
-                // cadre) appliquée au dc dd : sans elle, une scène tournée
-                // (olbaid3) partait au GMP par pixel — 11 s pour 1 pixel.
-                let (re, im) = match rot {
-                    Some((a, b, c, d)) => (
-                        re.mul_f64(a).add(im.mul_f64(b)),
-                        re.mul_f64(c).add(im.mul_f64(d)),
-                    ),
-                    None => (re, im),
-                };
-                let dc_dd = ComplexDDExp { re, im };
-                // Boucle dd appelée DIRECTEMENT (c'est la branche que prend
-                // `iterate_pixel_with_dd` pour un Mandelbrot `use_dd_tier` à
-                // orbite dd : mêmes arguments, `glitched` = `ref_exhausted`,
-                // toujours faux en dd).
-                // Détecteur de fiabilité au niveau dd : un pixel dont la borne
-                // dd s'emballe ENCORE (sensibilité > 106 b) est rendu
-                // « encore glitché » → l'appelant le recalcule en GMP.
-                let (mut r, mut bound) =
-                    crate::fractal::bytecode::pixel_loop_dd::iterate_pixel_unified_ddexp_mandelbrot_tracked(
+    let dcs: Vec<ComplexDDExp> = indices
+        .par_iter()
+        .map(|&idx| {
+            let (i, j) = (idx % width, idx / width);
+            let mut re = x_range.mul(
+                DdE::from_f64(i as f64 + 0.5 + aa_uniform[0])
+                    .div(width_dd)
+                    .sub(half),
+            );
+            let mut im = y_range.mul(
+                DdE::from_f64(j as f64 + 0.5 + aa_uniform[1])
+                    .div(height_dd)
+                    .sub(half),
+            );
+            if let Some((k, scale)) = aa_jitter {
+                let (jx, jy) = crate::fractal::jitter::pixel_offset(width, i, j, k, scale);
+                re = re.add(jit_re.mul(DdE::from_f64(jx)));
+                im = im.add(jit_im.mul(DdE::from_f64(jy)));
+            }
+            // Décalage vers la référence AVANT la rotation, comme le
+            // plein cadre (la réutilisation hors centre est gatée sans
+            // rotation : l'ordre est sans effet, on garde le même).
+            if let Some((off_re, off_im)) = offset_dd {
+                re = re.add(off_re);
+                im = im.add(off_im);
+            }
+            // Rotation/transform K (coefficients f64, comme le plein
+            // cadre) appliquée au dc dd : sans elle, une scène tournée
+            // (olbaid3) partait au GMP par pixel — 11 s pour 1 pixel.
+            let (re, im) = match rot {
+                Some((a, b, c, d)) => (
+                    re.mul_f64(a).add(im.mul_f64(b)),
+                    re.mul_f64(c).add(im.mul_f64(d)),
+                ),
+                None => (re, im),
+            };
+            ComplexDDExp { re, im }
+        })
+        .collect();
+    // Vue peu profonde : détermination RELATIVE de l'évasion (cf.
+    // `shallow_dd_escape_rel`).
+    let undetermined = |it: u32, z: Complex64, b: f32| {
+        shallow_rel.is_some_and(|rel| it < limits.iteration_max && b < runaway && (b as f64) >= rel * z.norm().max(1.0))
+    };
+    use crate::fractal::bytecode::pixel_loop_dd as pdd;
+    // Détecteur de fiabilité au niveau dd : un pixel dont la borne dd
+    // s'emballe ENCORE (sensibilité > 106 b) est rendu « encore glitché » →
+    // l'appelant le recalcule en qd / GMP.
+    let results: Vec<(u32, Complex64, f32, bool)> = if track_dd && pdd::lanes::supported(orbit, &dcs, &limits) {
+        let z_ref = pdd::lanes::plain_orbit(&orbit.z_ref_dd);
+        pdd::lanes::iterate(&z_ref, Some(&dd_table), &dcs, &limits, true, |r| undetermined(r.0, r.1, r.2))
+            .into_iter()
+            .map(|(it, z, b)| (it, z, b, false))
+            .collect()
+    } else {
+        // Boucle dd appelée DIRECTEMENT (c'est la branche que prend
+        // `iterate_pixel_with_dd` pour un Mandelbrot `use_dd_tier` à orbite
+        // dd : mêmes arguments, `glitched` = `ref_exhausted`, toujours faux
+        // en dd).
+        dcs.par_iter()
+            .map(|&dc_dd| {
+                let run = |bla| {
+                    pdd::iterate_pixel_unified_ddexp_mandelbrot_tracked(
                         orbit,
-                        Some(&dd_table),
+                        bla,
                         dc_dd,
                         ComplexDDExp::ZERO,
                         limits,
                         track_dd,
-                    );
-                // Vue peu profonde : détermination RELATIVE de l'évasion
-                // (cf. `shallow_dd_escape_rel`). Second essai sans BLA, puis
-                // « non fiable » si la borne reste comparable à |z|.
-                if let Some(rel) = shallow_rel {
-                    let undetermined = |r: &crate::fractal::bytecode::pixel_loop_exp::UnifiedPixelResultExp, b: f32| {
-                        r.iteration < limits.iteration_max
-                            && b < runaway
-                            && (b as f64) >= rel * r.z_final.norm().max(1.0)
-                    };
-                    if undetermined(&r, bound) {
-                        let (r2, b2) =
-                            crate::fractal::bytecode::pixel_loop_dd::iterate_pixel_unified_ddexp_mandelbrot_tracked(
-                                orbit,
-                                None,
-                                dc_dd,
-                                ComplexDDExp::ZERO,
-                                limits,
-                                track_dd,
-                            );
-                        bound = if undetermined(&r2, b2) { f32::INFINITY } else { b2 };
-                        r = r2;
-                    }
+                    )
+                };
+                let (mut r, mut bound) = run(Some(&dd_table));
+                if undetermined(r.iteration, r.z_final, bound) {
+                    let (r2, b2) = run(None);
+                    bound = if undetermined(r2.iteration, r2.z_final, b2) { f32::INFINITY } else { b2 };
+                    r = r2;
                 }
-                let status = if r.ref_exhausted {
+                (r.iteration, r.z_final, bound, r.ref_exhausted)
+            })
+            .collect()
+    };
+    Some(
+        indices
+            .iter()
+            .zip(&results)
+            .map(|(&idx, &(iteration, z_final, bound, ref_exhausted))| {
+                let status = if ref_exhausted {
                     DdFix::RefExhausted
                 } else if !(bound < runaway) {
                     DdFix::Unreliable
                 } else {
                     DdFix::Ok
                 };
-                (idx, r.iteration, r.z_final, status)
+                (idx, iteration, z_final, status)
             })
             .collect::<Vec<_>>(),
     )
@@ -752,6 +896,9 @@ pub fn recompute_pixels_cpu(
     // Et si la référence s'est évadée bien avant le plafond, même l'étage
     // perturbation f64 est sauté (cf. `short_reference_skips_f64`).
     let skip_f64 = shallow_direct && short_reference_skips_f64(cache.orbit.z_ref_f64.len(), params.iteration_max);
+    if !skip_f64 {
+        delta::prewarm_bla_entry(params, &cache.orbit);
+    }
     let results: Vec<(usize, u32, Complex64, bool)> = indices
         .par_iter()
         .filter(|_| !skip_f64)
@@ -873,7 +1020,7 @@ pub fn recompute_pixels_cpu(
         // itération que le GMP ; un pixel qu'ils ne garantissent pas garde le
         // chemin GMP (cf. `bytecode::direct_dd`).
         if let Some(phase) = direct_dd_phase(params, shallow_direct) {
-            let (fixed, rest) = direct_stages(params, &phase, &cx, &cy, &dc_ctx, &escalate);
+            let (fixed, rest) = direct_stages(params, &phase, &cx, &cy, &dc_ctx, &escalate, &NEVER_CANCELLED);
             out.extend(fixed);
             escalate = rest;
         }
@@ -1376,7 +1523,7 @@ pub fn render_perturbation_with_cache(
     };
 
     // Pré-construit la table BLA partagée pendant que le pool rayon est libre :
-    // son build (parallélisé) serait sinon serial sous le lock au premier pixel.
+    // son build (parallélisé) serait sinon refait par chaque worker au premier pixel.
     // `cache.orbit` est l'orbite que `iterate_pixel` utilisera (branche
     // non-hybride, même ptr → hit cache). Sur les hybrides multi-phase, le pixel
     // loop consomme d'autres orbites → on saute (le build se fera comme avant).
@@ -1394,6 +1541,17 @@ pub fn render_perturbation_with_cache(
     {
         cache.prewarm_conformal_bla();
     }
+    // Frame dd : tuiles itérées en voies vectorielles quand elles s'y prêtent.
+    let dd_lanes = if build_dc_dd
+        && cache.hybrid_refs.is_none()
+        && cache.orbit.has_dd()
+        && crate::fractal::bytecode::reliability::reliability_tracks_dd()
+        && bytecode_path_label(params).is_some()
+    {
+        delta::DdLanesFrame::new(params, &cache.orbit)
+    } else {
+        None
+    };
     let t_bla = t_bla_start.elapsed();
 
     // ── COMPRESS phase 2 (FRACTALL_COMPRESS_REF=1) : la boucle pixel lit la
@@ -1436,7 +1594,68 @@ pub fn render_perturbation_with_cache(
             let (mut it_rows, mut z_rows, mut dist_rows) = tile_bufs;
             let reuse_row = reuse.as_ref();
             let (x0, y0, tw, th) = grid.rect(tile_id);
-            for dj in 0..th {
+            // Pixel copié d'une frame ou d'une passe précédente : son index
+            // dans la source XaoS (écho/refine) ou la passe grossière.
+            let copied = |i: usize, j: usize| -> Option<(u32, Complex64)> {
+                // G10.4 : copie inter-frame XaoS (écho produit ou refine
+                // union). Les pixels copiés sont absolus (iterations + z à
+                // l'échappement) : valides quelle que soit l'orbite référence.
+                if let Some(x) = xaos {
+                    if let Some(sidx) = x.source_index(i, j) {
+                        if let Some(&it) = x.iterations.get(sidx) {
+                            return Some((it, x.zs[sidx]));
+                        }
+                    }
+                }
+                let reuse = reuse_row?;
+                let ratio = reuse.ratio as usize;
+                if j % ratio == 0 && i % ratio == 0 {
+                    let src_idx = (j / ratio) * reuse.width as usize + i / ratio;
+                    if src_idx < reuse.iterations.len() {
+                        return Some((reuse.iterations[src_idx], reuse.zs[src_idx]));
+                    }
+                }
+                None
+            };
+            // dc dd du pixel. AA par pixel en dd : ajoute jx·(span/width),
+            // jy·(span/height), gaté → dd non-AA bit-identique.
+            let dc_dd_at = |i: usize, j: usize| {
+                use crate::fractal::perturbation::dd::DoubleDoubleExp as DdE;
+                let (mut re, mut im) = (dc_re_dd[i], dc_im_dd[j]);
+                if let Some((k, scale)) = aa_jit {
+                    let (jx, jy) = crate::fractal::jitter::pixel_offset(img_w, i, j, k, scale);
+                    re = re.add(jit_re_dd.mul(DdE::from_f64(jx)));
+                    im = im.add(jit_im_dd.mul(DdE::from_f64(jy)));
+                }
+                crate::fractal::perturbation::dd::ComplexDDExp { re, im }
+            };
+            if let Some(frame) = &dd_lanes {
+                let todo: Vec<(usize, usize)> = (0..th)
+                    .flat_map(|dj| (0..tw).map(move |di| (di, dj)))
+                    .filter(|&(di, dj)| match copied(x0 + di, y0 + dj) {
+                        Some((it, z)) => {
+                            it_rows[dj][di] = it;
+                            z_rows[dj][di] = z;
+                            false
+                        }
+                        None => true,
+                    })
+                    .collect();
+                // Par bandes : l'annulation est relevée entre deux.
+                for band in todo.chunks(256) {
+                    if cancel.load(Ordering::Relaxed) {
+                        cancelled.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    let dcs: Vec<_> = band.iter().map(|&(di, dj)| dc_dd_at(x0 + di, y0 + dj)).collect();
+                    for (&(di, dj), (it, z, bound)) in band.iter().zip(frame.iterate(&cache_ref.orbit, &dcs)) {
+                        it_rows[dj][di] = it;
+                        z_rows[dj][di] = z;
+                        error_bounds[(y0 + dj) * width + x0 + di].store(bound.to_bits(), Ordering::Relaxed);
+                    }
+                }
+            }
+            for dj in 0..if dd_lanes.is_some() { 0 } else { th } {
                 // Les pixels perturbation sont lourds en deep zoom : poll
                 // d'annulation par ligne de tuile (en plus du poll par tuile
                 // de l'exécuteur).
@@ -1450,32 +1669,12 @@ pub fn render_perturbation_with_cache(
                     let iter = &mut it_rows[dj][di];
                     let z = &mut z_rows[dj][di];
                     let dist = &mut dist_rows[dj][di];
-                    // G10.4 : copie inter-frame XaoS (écho produit ou refine
-                    // union). Les pixels copiés sont absolus (iterations + z à
-                    // l'échappement) : valides quelle que soit l'orbite référence.
-                    if let Some(x) = xaos {
-                        if let Some(sidx) = x.source_index(i, j) {
-                            if let Some(&it) = x.iterations.get(sidx) {
-                                *iter = it;
-                                *z = x.zs[sidx];
-                                continue;
-                            }
-                        }
+                    if let Some((it, zc)) = copied(i, j) {
+                        *iter = it;
+                        *z = zc;
+                        continue;
                     }
                     let dc_im = dc_im_fexp[j];
-                    if let Some(reuse) = reuse_row {
-                        let ratio = reuse.ratio as usize;
-                        if j % ratio == 0 && i % ratio == 0 {
-                            let src_x = i / ratio;
-                            let src_y = j / ratio;
-                            let src_idx = (src_y * reuse.width as usize + src_x) as usize;
-                            if src_idx < reuse.iterations.len() {
-                                *iter = reuse.iterations[src_idx];
-                                *z = reuse.zs[src_idx];
-                                continue;
-                            }
-                        }
-                    }
 
                     // AA par pixel (Cranley-Patterson F3) : offset décorrélé du
                     // pixel, en unités de pixel. `(0,0)` hors AA per-pixel.
@@ -1527,19 +1726,7 @@ pub fn render_perturbation_with_cache(
                     // You need one BLA table per reference.
                     // Tier dd : `dc` du pixel en ~106 b (Mandelbrot, précompute plus
                     // haut). `None` → le dispatch retombe sur le dc ComplexExp 53 b.
-                    let dc_dd = if build_dc_dd {
-                        use crate::fractal::perturbation::dd::DoubleDoubleExp as DdE;
-                        let (mut re, mut im) = (dc_re_dd[i], dc_im_dd[j]);
-                        // AA par pixel en dd : ajoute jx·(span/width), jy·(span/height).
-                        // Gaté sur l'AA per-pixel → dd non-AA bit-identique.
-                        if aa_jit.is_some() {
-                            re = re.add(jit_re_dd.mul(DdE::from_f64(jx)));
-                            im = im.add(jit_im_dd.mul(DdE::from_f64(jy)));
-                        }
-                        Some(crate::fractal::perturbation::dd::ComplexDDExp { re, im })
-                    } else {
-                        None
-                    };
+                    let dc_dd = build_dc_dd.then(|| dc_dd_at(i, j));
                     let result = if let Some(ref hybrid) = cache_ref.hybrid_refs {
                         iterate_pixel_hybrid_bla(
                             params,
@@ -1911,6 +2098,8 @@ pub fn render_perturbation_with_cache(
         let mut dd_unreliable: Vec<usize> = Vec::new();
         // Pixels envoyés DROIT au GMP pur (`iterate_point_mpc`), cf. plus bas.
         let mut pure_first: Vec<usize> = Vec::new();
+        // Familles sans tier dd : ce que les étages directs n'ont pas garanti.
+        let family_rest: Vec<usize>;
         // Frame dd : les pixels non fiables sont ceux du traqueur DD.
         let frame_dd = bytecode_path
             && params.engine.use_dd_tier
@@ -1947,6 +2136,31 @@ pub fn render_perturbation_with_cache(
                 );
             if family_pure {
                 use crate::fractal::bytecode::reliability as rel;
+                // Étages DIRECTS d'abord (dd → td → virgule fixe) : ~10× moins
+                // chers que le GMP et vérifiés par leur borne. Le budget
+                // ci-dessous ne vaut que pour ce qu'ils refusent.
+                if let Some(phase) = direct_dd_phase(params, false) {
+                    let prec = compute_perturbation_precision_bits(params);
+                    let parse = |hp: &Option<String>, f: f64| match hp.as_deref().map(Float::parse) {
+                        Some(Ok(v)) => Float::with_val(prec, v),
+                        _ => Float::with_val(prec, f),
+                    };
+                    let cx = parse(&params.center_x_hp, params.center_x);
+                    let cy = parse(&params.center_y_hp, params.center_y);
+                    let dc_ctx = DcGmpContext::new(params, prec);
+                    let (fixed, rest) =
+                        direct_stages(params, &phase, &cx, &cy, &dc_ctx, &unreliable_indices, cancel);
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    for (idx, it, z) in fixed {
+                        iterations[idx] = it;
+                        zs[idx] = z;
+                    }
+                    family_rest = rest;
+                } else {
+                    family_rest = unreliable_indices.clone();
+                }
                 // Plafond : celui de l'escalade dd → GMP (0,1 % des pixels),
                 // OU un budget en ITÉRATIONS — le GMP est ici le PREMIER
                 // recours (pas de dd), et ces pixels coûtent leur compte f64 :
@@ -1958,24 +2172,26 @@ pub fn render_perturbation_with_cache(
                 // (73) corrigés. Déterministe (aucune mesure de temps).
                 let prec_weight =
                     (compute_perturbation_precision_bits(params) as f64 / 256.0).max(1.0);
-                let flagged_iters: f64 = unreliable_indices
+                let flagged_iters: f64 = family_rest
                     .iter()
                     .map(|&idx| iterations[idx] as f64)
                     .sum::<f64>()
                     * prec_weight;
                 let frame_iters: f64 = iterations.iter().map(|&n| n as f64).sum();
-                if rel::gmp_escalation_allowed(
-                    unreliable_indices.len(),
+                if family_rest.is_empty() {
+                    // Tout est garanti.
+                } else if rel::gmp_escalation_allowed(
+                    family_rest.len(),
                     width * height,
                     rel::reliability_gmp_max_fraction(),
                 ) || flagged_iters <= FAMILY_GMP_ITER_BUDGET * frame_iters
                 {
-                    pure_first.extend_from_slice(&unreliable_indices);
+                    pure_first.extend_from_slice(&family_rest);
                 } else {
                     eprintln!(
                         "[RELIABILITY] {} unreliable pixels ({:.2} %) left at their f64 value (type {:?}, no dd tier) — estimated GMP recomputation over budget; set FRACTALL_RELIABILITY_GMP_MAX_FRACTION=1 to correct them all",
-                        unreliable_indices.len(),
-                        100.0 * unreliable_ratio,
+                        family_rest.len(),
+                        100.0 * family_rest.len() as f64 / (width * height).max(1) as f64,
                         params.fractal_type
                     );
                 }
@@ -2096,7 +2312,7 @@ pub fn render_perturbation_with_cache(
                     // Triple-double puis quad-double (mêmes interrupteurs que
                     // `direct_stages`).
                     let (fixed, rest, _, _) =
-                        direct_beyond_dd_pixels(params, &phase, &cx, &cy, &dc_ctx, &dd_unreliable);
+                        direct_beyond_dd_pixels(params, &phase, &cx, &cy, &dc_ctx, &dd_unreliable, cancel);
                     if cancel.load(Ordering::Relaxed) {
                         return None;
                     }
