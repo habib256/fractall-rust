@@ -17,6 +17,11 @@ pub fn compile_formula(ft: FractalType, multibrot_power: f64) -> Option<Formula>
     phase_ops_for_type(ft, multibrot_power).map(|ops| Formula::single(Phase::new(ops)))
 }
 
+/// Formule d'un rendu hybride ou à opcodes, `None` pour les formules des types.
+pub fn hybrid_formula(params: &crate::fractal::FractalParams) -> Option<Formula> {
+    params.is_hybrid_formula().then(|| formula_for_params(params)).flatten()
+}
+
 /// Formule bytecode EFFECTIVE d'un rendu (G4 jalon 2) : si
 /// `params.hybrid_phases` est `Some` (non vide) → hybride multi-phase
 /// ([`compile_hybrid_formula`]) ; sinon la mono-formule du type

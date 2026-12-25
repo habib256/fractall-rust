@@ -200,10 +200,21 @@ pub(crate) const DIRECT_DD_MIN_PIXEL: f64 = 1e-22;
 pub(crate) fn direct_dd_phase(
     params: &FractalParams,
     with_dd_tier_types: bool,
-) -> Option<crate::fractal::bytecode::Phase> {
+) -> Option<Vec<crate::fractal::bytecode::Phase>> {
+    // La correction par perturbation ne suit pas les hybrides.
+    if params.is_hybrid_formula() {
+        return None;
+    }
+    direct_dd_phases(params, with_dd_tier_types)
+}
+
+/// [`direct_dd_phase`], hybrides et opcodes compris (path f64 standard).
+pub(crate) fn direct_dd_phases(
+    params: &FractalParams,
+    with_dd_tier_types: bool,
+) -> Option<Vec<crate::fractal::bytecode::Phase>> {
     use crate::fractal::bytecode::{direct_dd, formula_for_params, Formula};
     if !direct_dd::direct_dd_enabled()
-        || params.is_hybrid_formula()
         || (!with_dd_tier_types && crate::fractal::wisdom::dd_tier_applicable(params))
         || !(effective_pixel_size(params) >= DIRECT_DD_MIN_PIXEL)
     {
@@ -213,11 +224,8 @@ pub(crate) fn direct_dd_phase(
     if mandelbrot_like && (params.seed.re != 0.0 || params.seed.im != 0.0) {
         return None;
     }
-    let mut formula = formula_for_params(params)?;
-    if formula.phases.len() != 1 || !direct_dd::phase_supported(&formula.phases[0]) {
-        return None;
-    }
-    Some(formula.phases.remove(0))
+    let formula = formula_for_params(params)?;
+    direct_dd::phases_supported(&formula.phases).then_some(formula.phases)
 }
 
 /// Étage double-double DIRECT d'une correction : itère les pixels `flagged`
@@ -226,7 +234,7 @@ pub(crate) fn direct_dd_phase(
 /// compris). Renvoie `(pixels garantis, pixels à recalculer en GMP)`.
 pub(crate) fn direct_dd_pixels(
     params: &FractalParams,
-    phase: &crate::fractal::bytecode::Phase,
+    phase: &[crate::fractal::bytecode::Phase],
     cx: &Float,
     cy: &Float,
     dc_ctx: &DcGmpContext,
@@ -316,7 +324,7 @@ fn split_direct_results(
 /// 24,8 s en GMP pur à 256 b, machine chargée).
 pub(crate) fn direct_qd_pixels(
     params: &FractalParams,
-    phase: &crate::fractal::bytecode::Phase,
+    phase: &[crate::fractal::bytecode::Phase],
     cx: &Float,
     cy: &Float,
     dc_ctx: &DcGmpContext,
@@ -349,7 +357,7 @@ pub(crate) fn direct_qd_pixels(
 /// quelques dizaines de bits de plus, au prix td plutôt qu'au prix qd.
 pub(crate) fn direct_td_pixels(
     params: &FractalParams,
-    phase: &crate::fractal::bytecode::Phase,
+    phase: &[crate::fractal::bytecode::Phase],
     cx: &Float,
     cy: &Float,
     dc_ctx: &DcGmpContext,
@@ -382,7 +390,7 @@ pub(crate) fn direct_td_pixels(
 /// pixels garantis par le td)`.
 pub(crate) fn direct_beyond_dd_pixels(
     params: &FractalParams,
-    phase: &crate::fractal::bytecode::Phase,
+    phase: &[crate::fractal::bytecode::Phase],
     cx: &Float,
     cy: &Float,
     dc_ctx: &DcGmpContext,
@@ -426,7 +434,7 @@ const FIXED_LONG_MAX_FRACTION: f64 = 0.01;
 /// [`FIXED_LONG_MAX_FRACTION`] des pixels (plancher 16).
 fn direct_fixed_pixels(
     params: &FractalParams,
-    phase: &crate::fractal::bytecode::Phase,
+    phase: &[crate::fractal::bytecode::Phase],
     flagged: Vec<usize>,
 ) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
     use crate::fractal::bytecode::reliability as rel;
@@ -445,7 +453,7 @@ fn direct_fixed_pixels(
 
 /// Les étages en virgule fixe servent-ils ce rendu ? `FRACTALL_DIRECT_FIXED=0`
 /// les coupe (lu une fois).
-pub(crate) fn direct_fixed_applies(params: &FractalParams, phase: &crate::fractal::bytecode::Phase) -> bool {
+pub(crate) fn direct_fixed_applies(params: &FractalParams, phase: &[crate::fractal::bytecode::Phase]) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !matches!(std::env::var("FRACTALL_DIRECT_FIXED").as_deref(), Ok("0") | Ok("off")))
         && crate::fractal::bytecode::direct_fixed::supported(phase, params.bailout)
@@ -453,7 +461,7 @@ pub(crate) fn direct_fixed_applies(params: &FractalParams, phase: &crate::fracta
 
 fn fixed_stage<const N: usize>(
     params: &FractalParams,
-    phase: &crate::fractal::bytecode::Phase,
+    phase: &[crate::fractal::bytecode::Phase],
     flagged: Vec<usize>,
 ) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
     use crate::fractal::bytecode::direct_fixed as fx;
@@ -502,7 +510,7 @@ fn fixed_stage<const N: usize>(
 /// deux derniers). Renvoie `(pixels garantis, pixels à recalculer en GMP)`.
 pub(crate) fn direct_stages(
     params: &FractalParams,
-    phase: &crate::fractal::bytecode::Phase,
+    phase: &[crate::fractal::bytecode::Phase],
     cx: &Float,
     cy: &Float,
     dc_ctx: &DcGmpContext,

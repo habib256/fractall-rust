@@ -566,8 +566,9 @@ Si `params.use_bytecode_engine` ET `compile_formula(type, power)` réussit :
   fait la suite d'opérations exacte du scalaire → **bit-identique** (verrou
   `batch_matches_scalar_interpreter_bit_for_bit`), ×4,5 à ×7 sur la phase
   pixel (la boucle scalaire était bornée par la LATENCE de la chaîne z→z²+c,
-  pas par le débit). Conditions : formule mono-phase, sans canal annexe.
-  Sinon scalaire `iterations.rs::iterate_via_bytecode` (hybrides ; distance,
+  pas par le débit). Condition : pas de canal annexe (hybrides compris
+  depuis le 2026-12-25).
+  Sinon scalaire `iterations.rs::iterate_via_bytecode` (distance,
   intérieur, orbit traps via suivi de `dz`), formule compilée UNE fois par
   rendu (`standard_formula` + `iterate_point_with_formula` — `iterate_point`
   la recompilait deux fois par pixel). `FRACTALL_STD_BATCH=0` = scalaire.
@@ -679,10 +680,9 @@ Chaîner des formules par phase, itérées cycliquement (`phases[n % len]`). CLI
 **`--phases mandelbrot,burning_ship`** → `params.hybrid_phases:
 Option<Vec<FractalType>>`. `formula_for_params(params)` = source UNIQUE de la
 formule (hybride via `compile_hybrid_formula` si `hybrid_phases`, sinon
-`compile_formula`). **Rendu par le path f64 standard** (`iterate_bytecode_f64`
-cycle déjà les phases) : `select_algorithm` **force `StandardF64`** pour un
-hybride, le GMP par-pixel `iterate_point_mpc` étant z²+c hardcodé (ne cycle
-pas). `render_dispatch` renvoie `None` (GPU ne cycle pas → fallback CPU).
+`compile_formula`). **Rendu par le path f64 standard** (noyau par lots, qui
+cycle les phases) ; GMP par pixel seulement s'il est demandé, par
+`iterate_formula_mpc` (`iterate_point_mpc` est z²+c hardcodé, ne cycle pas). `render_dispatch` renvoie `None` (GPU ne cycle pas → fallback CPU).
 **Deep (jalons 3-4)** : dès que la perturbation est viable (`should_use_
 perturbation`) `select_algorithm` route l'hybride vers **Perturbation** ;
 `delta.rs::try_bytecode_unified_path` route le multi-phase (pas directs SANS BLA
@@ -1018,17 +1018,29 @@ itérations). Mesuré (axe `truth`, volet `std:*`, 18 scènes 256×160) :
 perturbation. ⚠️ Un pixel corrigé est mal conditionné : son z final (pas son
 compte) dépend de la référence — deux vues dont les centres diffèrent au
 17e chiffre (chaîne HP vs f64) ne sont plus égales au bit près sur `zs`.
-Non suivis : formules à `Rot`, hybrides et canaux annexes (chemin scalaire),
-graine non nulle, types sans bytecode.
+Non suivis : canaux annexes (chemin scalaire), graine non nulle, types sans
+bytecode.
 **Plans ≠ Mu et Multibrot entier suivis (2026-12-25)** — 3 à 14 % de pixels
 faux sans avertissement sur leurs bords ×1e5, 0 après (juge GMP 1024 b).
 Plans : `std_reliability::plane_error` (arrondi du pixel porté par la dérivée,
 plus celui de la transformation) entre dans la borne, le point des étages
 directs et du GMP passe par `transform_gmp` (`direct_point`). Multibrot : la
-borne d'une phase de degré d (`interp_batch::phase_degree`) est
+borne d'une phase de degré d (`interp_batch::phase_shape`) est
 `E·d·(|z| + E)^(d−1)` ; `Store`/`Mul` dans les étages dd / td / qd / virgule
 fixe (d ≤ 5 pour cette dernière). Coût 720p : accueils +5 à +60 ms, bords ×3 à
-×7 (0,8 à 1,4 s). Verrou `plane_and_multibrot_edges_match_gmp`.
+×7 (0,8 à 1,4 s). Verrou `plane_multibrot_and_hybrid_edges_match_gmp`.
+**Hybrides et opcodes suivis (2026-12-25)** — le noyau par lots et tous les
+étages directs prennent une LISTE de phases (`&[Phase]`, `Rot` compris) ; les
+voies avancent ensemble, une voie finie au milieu d'un cycle de phases n'est
+rechargée qu'au début du suivant. Forme d'une phase :
+`interp_batch::phase_shape` (degré, facteur κ, nombre de produits). Bords ×1e5
+faux avant : [M,BS] 82 %, [Celtic,PerpBS] 60 %, `sqr rot{30} add` 10 %. Sans
+pliage : corrigés, et 720p souvent PLUS rapide (noyau par lots : [M,Tricorn]
+bord 1,78 → 0,89 s). Avec pliage (`AbsX`/`AbsY`) : mode `Budgeted` (accueils
+justes, bords laissés en f64 avec avertissement ; `all` rend 0 pixel faux mais
+6 à 18 s en 720p). `--algorithm gmp` rend désormais un hybride en GMP pur qui
+cycle les phases (`gmp::iterate_formula_mpc`) : c'est son juge — avant, il
+retombait en silence sur le f64.
 **Tricorn suivi par défaut + étage double-double DIRECT (2026-11-19)** —
 l'axe `types` du harness a montré 2,5 % de pixels faux sur un bord Tricorn
 ×4096 (juge convergé). Tricorn est désormais traité comme Mandelbrot/Julia :

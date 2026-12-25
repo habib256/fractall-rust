@@ -43,7 +43,7 @@
 
 use num_complex::Complex64;
 
-use super::direct_dd::{phase_supported, DirectDdResult, DD_UNIT, E_MAX, NORM_REL};
+use super::direct_dd::{phases_supported, DirectDdResult, DD_UNIT, E_MAX, NORM_REL};
 use super::{Op, Phase};
 use crate::fractal::eft;
 use crate::fractal::perturbation::dd::DoubleDouble as Dd;
@@ -224,6 +224,7 @@ pub trait LaneNum<const L: usize>: Copy {
     /// Unité d'arrondi relative aux opérandes (bits de garde compris).
     const UNIT: f64;
     fn splat(s: Self::Scalar) -> Self;
+    fn from_f64(v: f64) -> Self;
     fn set_lane(&mut self, l: usize, s: Self::Scalar);
     fn hi(&self) -> V<L>;
     fn add(self, o: Self) -> Self;
@@ -257,6 +258,10 @@ impl<const L: usize, const M: u8> DdV<L, M> {
 impl<const L: usize, const M: u8> LaneNum<L> for DdV<L, M> {
     type Scalar = Dd;
     const UNIT: f64 = DD_UNIT;
+    #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        DdV { hi: V::splat(v), lo: V::splat(0.0) }
+    }
     #[inline(always)]
     fn splat(s: Dd) -> Self {
         DdV { hi: V::splat(s.hi), lo: V::splat(s.lo) }
@@ -361,6 +366,11 @@ impl<const L: usize, const M: u8> LaneNum<L> for QdV<L, M> {
     type Scalar = Qd;
     /// 2⁻²⁰⁶ (même unité que la boucle qd de perturbation).
     const UNIT: f64 = super::pixel_loop_qd::U_QD;
+    #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        let z = V::splat(0.0);
+        QdV([V::splat(v), z, z, z])
+    }
     #[inline(always)]
     fn splat(s: Qd) -> Self {
         QdV(s.0.map(V::splat))
@@ -509,6 +519,11 @@ impl<const L: usize, const M: u8> LaneNum<L> for TdV<L, M> {
     type Scalar = Td;
     const UNIT: f64 = U_TD;
     #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        let z = V::splat(0.0);
+        TdV([V::splat(v), z, z])
+    }
+    #[inline(always)]
     fn splat(s: Td) -> Self {
         TdV(s.0.map(V::splat))
     }
@@ -588,7 +603,7 @@ impl<const L: usize, const M: u8> LaneNum<L> for TdV<L, M> {
 /// `c` ; sinon `z` part de `other` et le point est `c`.
 #[inline(always)]
 pub fn iterate_lanes<N: LaneNum<L>, const L: usize>(
-    phase: &Phase,
+    phase: &[Phase],
     points: &[(N::Scalar, N::Scalar)],
     other: (N::Scalar, N::Scalar),
     julia: bool,
@@ -603,7 +618,7 @@ pub fn iterate_lanes<N: LaneNum<L>, const L: usize>(
         reliable,
     };
     let hi1 = |s: N::Scalar| N::splat(s).hi().0[0];
-    if !phase_supported(phase) {
+    if !phases_supported(phase) {
         return points
             .iter()
             .map(|&p| {
@@ -627,6 +642,9 @@ pub fn iterate_lanes<N: LaneNum<L>, const L: usize>(
     // Facteur du dernier `Store` : valeur et borne d'erreur.
     let (mut sx, mut sy, mut se) = (x, y, e);
     let mut it = [0u32; L];
+    // Phase courante : les voies avancent ensemble, une voie libérée au milieu
+    // d'un cycle de phases est rechargée au début du suivant.
+    let mut ph = 0usize;
     loop {
         // Sorties par la condition de boucle, puis recharge des voies libres.
         for l in 0..L {
@@ -638,7 +656,7 @@ pub fn iterate_lanes<N: LaneNum<L>, const L: usize>(
                     out[idx[l]] = res(it[l], x.hi().0[l], y.hi().0[l], true);
                     idx[l] = FREE;
                 }
-                if next == points.len() {
+                if ph != 0 || next == points.len() {
                     break;
                 }
                 let (z0, c) = start(points[next]);
@@ -664,12 +682,28 @@ pub fn iterate_lanes<N: LaneNum<L>, const L: usize>(
             }
         }
         if idx.iter().all(|&k| k == FREE) {
-            break;
+            if next == points.len() {
+                break;
+            }
+            ph = 0;
+            continue;
         }
+        let ops = &phase[ph].ops;
+        ph = if ph + 1 == phase.len() { 0 } else { ph + 1 };
         // Une itération sur toutes les voies (une voie libre calcule pour
         // rien : sa sortie n'est jamais lue).
-        for op in &phase.ops {
+        for op in ops {
             match op {
+                Op::Rot { cos_theta, sin_theta } => {
+                    let (u, v) = (N::from_f64(*cos_theta), N::from_f64(*sin_theta));
+                    let (xh, yh) = (x.hi(), y.hi());
+                    let n = (xh * xh + yh * yh).sqrt();
+                    let k = V::splat(cos_theta.hypot(*sin_theta) * (1.0 + 1e-15));
+                    e = e * k + V::splat(2.0 * N::UNIT) * (n * k);
+                    let re = x.mul(u).sub(y.mul(v));
+                    y = x.mul(v).add(y.mul(u));
+                    x = re;
+                }
                 Op::Store => (sx, sy, se) = (x, y, e),
                 Op::Mul => {
                     let (xh, yh, sxh, syh) = (x.hi(), y.hi(), sx.hi(), sy.hi());
@@ -701,8 +735,6 @@ pub fn iterate_lanes<N: LaneNum<L>, const L: usize>(
                         *k += 1;
                     }
                 }
-                // Exclu par `phase_supported`.
-                _ => unreachable!("opcode hors phase_supported"),
             }
         }
         let (xh, yh) = (x.hi(), y.hi());
@@ -738,7 +770,7 @@ pub const QD_LANES: usize = 8;
 /// Étage double-double direct sur `points`, en voies : résultats identiques
 /// au bit près à [`super::direct_dd::iterate_direct_dd`] pixel par pixel.
 pub fn direct_dd_lanes(
-    phase: &Phase,
+    phase: &[Phase],
     points: &[(Dd, Dd)],
     other: (Dd, Dd),
     julia: bool,
@@ -761,7 +793,7 @@ pub fn direct_dd_lanes(
 #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
 #[target_feature(enable = "avx2,fma")]
 fn direct_dd_lanes_avx2(
-    phase: &Phase,
+    phase: &[Phase],
     points: &[(Dd, Dd)],
     other: (Dd, Dd),
     julia: bool,
@@ -774,7 +806,7 @@ fn direct_dd_lanes_avx2(
 /// Étage quad-double direct sur `points`, en voies : résultats identiques au
 /// bit près à [`super::direct_dd::iterate_direct_qd`] pixel par pixel.
 pub fn direct_qd_lanes(
-    phase: &Phase,
+    phase: &[Phase],
     points: &[(Qd, Qd)],
     other: (Qd, Qd),
     julia: bool,
@@ -793,7 +825,7 @@ pub fn direct_qd_lanes(
 #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
 #[target_feature(enable = "avx2,fma")]
 fn direct_qd_lanes_avx2(
-    phase: &Phase,
+    phase: &[Phase],
     points: &[(Qd, Qd)],
     other: (Qd, Qd),
     julia: bool,
@@ -809,7 +841,7 @@ pub const TD_LANES: usize = 8;
 /// Étage triple-double direct sur `points`, en voies (~159 bits, entre le dd
 /// et le qd).
 pub fn direct_td_lanes(
-    phase: &Phase,
+    phase: &[Phase],
     points: &[(Td, Td)],
     other: (Td, Td),
     julia: bool,
@@ -828,7 +860,7 @@ pub fn direct_td_lanes(
 #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
 #[target_feature(enable = "avx2,fma")]
 fn direct_td_lanes_avx2(
-    phase: &Phase,
+    phase: &[Phase],
     points: &[(Td, Td)],
     other: (Td, Td),
     julia: bool,
@@ -886,7 +918,7 @@ mod tests {
         use crate::fractal::bytecode::direct_dd::{dd_from_gmp, qd_from_gmp};
         let r = 25.0;
         let f = compile_formula(FractalType::Mandelbrot, 2.0).unwrap();
-        let phase = &f.phases[0];
+        let phase = &f.phases;
         for below in [true, false] {
             let (cr, ci) = straddling_point(r, below);
             // Vérité (|c| exact) : pas d'évasion au pas 1 si below, sinon au pas 1.
@@ -959,7 +991,7 @@ mod tests {
     }
 
     fn lanes_at<N: LaneNum<L>, const L: usize>(
-        phase: &Phase,
+        phase: &[Phase],
         pts: &[(N::Scalar, N::Scalar)],
         other: (N::Scalar, N::Scalar),
         julia: bool,
@@ -977,7 +1009,7 @@ mod tests {
         let mut refused = 0;
         for ft in FAMILIES {
             let f = compile_formula(ft, 2.0).unwrap();
-            let phase = &f.phases[0];
+            let phase = &f.phases;
             let julia = ft == FractalType::Julia;
             let n = if ft == FractalType::Mandelbrot { 20_000 } else { 2000 };
             let p: Vec<(Dd, Dd)> = pts.iter().map(|c| (dd(c.re), dd(c.im))).collect();
@@ -1013,7 +1045,7 @@ mod tests {
         let mut checked = 0;
         for ft in FAMILIES {
             let f = compile_formula(ft, 2.0).unwrap();
-            let phase = &f.phases[0];
+            let phase = &f.phases;
             let julia = ft == FractalType::Julia;
             let n = if ft == FractalType::Mandelbrot { 20_000 } else { 2000 };
             let p: Vec<(Dd, Dd)> = pts.iter().map(|c| (dd(c.re), dd(c.im))).collect();
@@ -1081,7 +1113,7 @@ mod tests {
         let mut checked = 0;
         for ft in FAMILIES {
             let f = compile_formula(ft, 2.0).unwrap();
-            let phase = &f.phases[0];
+            let phase = &f.phases;
             let julia = ft == FractalType::Julia;
             let n = if ft == FractalType::Mandelbrot { 20_000 } else { 2000 };
             let p: Vec<(Qd, Qd)> = pts.iter().map(|c| (qd(c.re), qd(c.im))).collect();
@@ -1296,7 +1328,7 @@ mod tests {
         use rayon::prelude::*;
         use std::time::Instant;
         let f = compile_formula(FractalType::Mandelbrot, 2.0).unwrap();
-        let phase = &f.phases[0];
+        let phase = &f.phases;
         let n = 60_000;
         let pts = elephant_points(128, 80);
         let ddp: Vec<(Dd, Dd)> = pts.iter().map(|c| (dd(c.re), dd(c.im))).collect();
@@ -1340,6 +1372,9 @@ mod tests {
         impl<const L: usize> LaneNum<L> for TdUnit<L> {
             type Scalar = Qd;
             const UNIT: f64 = 1.0 / (1u128 << 102) as f64 / (1u64 << 51) as f64;
+            fn from_f64(v: f64) -> Self {
+                TdUnit(QdV::from_f64(v))
+            }
             fn splat(s: Qd) -> Self {
                 TdUnit(QdV::splat(s))
             }

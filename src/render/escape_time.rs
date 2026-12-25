@@ -4,7 +4,7 @@ use std::sync::Arc;
 use num_complex::Complex64;
 use rug::Float;
 
-use crate::fractal::gmp::{complex_from_xy, complex_to_complex64, iterate_point_mpc, MpcParams};
+use crate::fractal::gmp::{complex_from_xy, complex_to_complex64, iterate_formula_mpc, iterate_point_mpc, MpcParams};
 use crate::fractal::iterations::{iterate_point_with_formula, standard_formula};
 use crate::fractal::lyapunov::{render_lyapunov_cancellable, render_lyapunov_mpc_cancellable};
 use crate::fractal::orbit_traps::OrbitData;
@@ -333,12 +333,12 @@ fn render_escape_time_f64_cancellable(
     render_escape_time_f64_cancellable_with_reuse(params, cancel, None, None, None, false, None)
 }
 
-/// Phase unique à itérer par lots sur le path f64 standard, ou `None` quand le
+/// Phases à itérer par lots sur le path f64 standard, ou `None` quand le
 /// chemin scalaire (`iterate_point`) doit rester : moteur bytecode coupé,
-/// formule non compilable ou multi-phase (hybride), ou canal annexe demandé
+/// formule non compilable, ou canal annexe demandé
 /// (orbit traps / distance / intérieur — ils suivent `dz` point par point).
 /// `FRACTALL_STD_BATCH=0` force le scalaire (A/B).
-fn batch_phase_for(params: &FractalParams) -> Option<crate::fractal::bytecode::Phase> {
+fn batch_phase_for(params: &FractalParams) -> Option<Vec<crate::fractal::bytecode::Phase>> {
     if !std_batch_enabled() {
         return None;
     }
@@ -349,8 +349,7 @@ fn batch_phase_for(params: &FractalParams) -> Option<crate::fractal::bytecode::P
     {
         return None;
     }
-    let mut formula = crate::fractal::bytecode::formula_for_params(params)?;
-    (formula.phases.len() == 1).then(|| formula.phases.remove(0))
+    crate::fractal::bytecode::formula_for_params(params).map(|f| f.phases)
 }
 
 /// Noyaux par voies (bytecode et types hors bytecode) actifs ? Lu une fois.
@@ -739,6 +738,7 @@ fn render_escape_time_gmp_cancellable_with_reuse(
     }
 
     let gmp = MpcParams::from_params(params);
+    let hybrid = crate::fractal::bytecode::hybrid_formula(params);
     let prec = gmp.prec;
     let t_render = std::time::Instant::now();
 
@@ -915,7 +915,10 @@ fn render_escape_time_gmp_cancellable_with_reuse(
                     let z_gmp = complex_from_xy(prec, xg, yg);
                     let z_transformed = params.plane_transform.transform_gmp(&z_gmp, prec);
                     let z_pixel = z_transformed;
-                    let (iter_val, z_final) = iterate_point_mpc(&gmp, &z_pixel);
+                    let (iter_val, z_final) = match hybrid.as_ref() {
+                        Some(f) => iterate_formula_mpc(&gmp, f, &z_pixel),
+                        None => iterate_point_mpc(&gmp, &z_pixel),
+                    };
                     *iter = iter_val;
                     *z = complex_to_complex64(&z_final);
                 }

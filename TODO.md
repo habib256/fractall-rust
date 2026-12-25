@@ -24,6 +24,11 @@
   2,44 → 3,50, dragon 0,68 → 1,16 ; variante à pas unifié 0,78 → 0,83 / 2,50 →
   3,22 / 0,69 → 1,28). Le coût est la recherche BLA par pixel (accès dispersés)
   et la boucle mono-pixel sature déjà le cœur. Ne vaut que pour le tier dd.
+- ✅ Plans ≠ Mu, Multibrot entier, hybrides et opcodes suivis et corrigés sur le
+  path f64 standard : jusqu'à 14 % (plans, Multibrot) et 82 % (hybrides à
+  pliage) de pixels faux sur leurs bords, sans avertissement. Restent budgétés
+  les bords d'hybrides à pliage (justes avec `FRACTALL_RELIABILITY_STD=all`,
+  6 à 18 s en 720p).
 - Ouvert : les rayons BLA sont stockés au carré en f64 (r² sous-déborde pour
   r < ~1e-162, zooms > ~1e154) — effet non mesuré.
 

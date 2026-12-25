@@ -945,6 +945,26 @@ fn alpha_mandelbrot_julia(g: &GmpParams, z_pixel: &ComplexF) -> (u32, ComplexF) 
     (i, z)
 }
 
+/// Itère un point avec une formule bytecode quelconque (hybride, opcodes) en
+/// GMP pur, phases cyclées : même sémantique de compte que
+/// `interp::iterate_bytecode_f64`. [`iterate_point_mpc`] ne connaît que les
+/// formules des types.
+pub fn iterate_formula_mpc(
+    g: &MpcParams,
+    formula: &crate::fractal::bytecode::Formula,
+    point: &Complex,
+) -> (u32, Complex) {
+    let seed = Complex::with_val(g.prec, &g.seed);
+    let (z0, c) = if crate::fractal::bytecode::Formula::is_julia_for(g.fractal_type) { (point.clone(), seed) } else { (seed, point.clone()) };
+    let mut state = crate::fractal::bytecode::interp_gmp::GmpInterpState::new(g.prec, z0);
+    let mut it = 0;
+    while it < g.iteration_max && mpc_below_bailout(&state.z, g) {
+        state.step(formula, &c);
+        it += 1;
+    }
+    (it, state.z)
+}
+
 /// Test de boucle `|z|² < bailout²`, décision IDENTIQUE à
 /// `complex_norm_sqr(z) < g.bailout_sqr` mais sans payer, à chaque
 /// itération, deux multiplications pleine précision et deux allocations :

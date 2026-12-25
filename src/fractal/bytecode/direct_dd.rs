@@ -55,8 +55,8 @@ pub struct DirectDdResult {
 
 /// La phase est-elle itérable ici ? Mêmes opcodes que le traqueur du noyau
 /// par lots (`interp_batch::phase_trackable`).
-pub fn phase_supported(phase: &Phase) -> bool {
-    super::interp_batch::phase_trackable(phase)
+pub fn phases_supported(phases: &[Phase]) -> bool {
+    super::interp_batch::phases_trackable(phases)
 }
 
 /// Arithmétique d'une itération directe tracée : double-double ou
@@ -65,6 +65,7 @@ pub fn phase_supported(phase: &Phase) -> bool {
 pub trait DirectNum: Copy {
     /// Unité d'arrondi relative aux opérandes (bits de garde compris).
     const UNIT: f64;
+    fn from_f64(v: f64) -> Self;
     fn hi(self) -> f64;
     fn add(self, o: Self) -> Self;
     fn sub(self, o: Self) -> Self;
@@ -78,6 +79,10 @@ pub trait DirectNum: Copy {
 
 impl DirectNum for Dd {
     const UNIT: f64 = DD_UNIT;
+    #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        Dd::from_f64(v)
+    }
     #[inline(always)]
     fn hi(self) -> f64 {
         self.hi
@@ -117,6 +122,10 @@ impl DirectNum for Qd {
     /// 2⁻²⁰⁶ : erreur « sloppy » mesurée ≤ 2⁻²¹⁰ relative aux opérandes,
     /// marge ×16 (même unité que la boucle qd de perturbation).
     const UNIT: f64 = super::pixel_loop_qd::U_QD;
+    #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        Qd([v, 0.0, 0.0, 0.0])
+    }
     #[inline(always)]
     fn hi(self) -> f64 {
         self.0[0]
@@ -160,7 +169,7 @@ impl DirectNum for Qd {
 /// sémantique de compte que `interp::iterate_bytecode_f64` (test de sortie
 /// initial, puis après chaque phase).
 pub fn iterate_direct_dd(
-    phase: &Phase,
+    phase: &[Phase],
     z0: (Dd, Dd),
     c: (Dd, Dd),
     iteration_max: u32,
@@ -178,7 +187,7 @@ pub fn iterate_direct_dd(
 /// sans branchement) : la référence pixel par pixel des voies vectorielles
 /// de production ([`super::direct_simd::direct_qd_lanes`]).
 pub fn iterate_direct_qd(
-    phase: &Phase,
+    phase: &[Phase],
     z0: (Qd, Qd),
     c: (Qd, Qd),
     iteration_max: u32,
@@ -192,7 +201,7 @@ pub fn iterate_direct_qd(
 /// branches) : témoin des tests (mêmes comptes que la boucle de production).
 #[cfg(test)]
 pub(crate) fn iterate_direct_qd_branchy(
-    phase: &Phase,
+    phase: &[Phase],
     z0: (Qd, Qd),
     c: (Qd, Qd),
     iteration_max: u32,
@@ -204,7 +213,7 @@ pub(crate) fn iterate_direct_qd_branchy(
 /// Corps commun de [`iterate_direct_dd`] / [`iterate_direct_qd`].
 #[inline(always)]
 fn iterate_direct<N: DirectNum>(
-    phase: &Phase,
+    phase: &[Phase],
     z0: (N, N),
     c: (N, N),
     iteration_max: u32,
@@ -224,7 +233,7 @@ fn iterate_direct<N: DirectNum>(
         z: Complex64::new(x.hi(), y.hi()),
         reliable,
     };
-    if !phase_supported(phase) {
+    if !phases_supported(phase) {
         return out(0, x, y, false);
     }
     // Test initial, même marge que les tests de sortie (cf. `NORM_REL`).
@@ -235,8 +244,18 @@ fn iterate_direct<N: DirectNum>(
     // Facteur du dernier `Store` : valeur et borne d'erreur.
     let (mut sx, mut sy, mut se) = (x, y, 0.0f64);
     while iter < iteration_max {
-        for op in &phase.ops {
+        // Un `Add` par phase : `iter` donne la phase courante.
+        for op in &phase[iter as usize % phase.len()].ops {
             match op {
+                Op::Rot { cos_theta, sin_theta } => {
+                    let (u, v) = (N::from_f64(*cos_theta), N::from_f64(*sin_theta));
+                    let n = (x.hi() * x.hi() + y.hi() * y.hi()).sqrt();
+                    let k = cos_theta.hypot(*sin_theta) * (1.0 + 1e-15);
+                    e = e * k + 2.0 * N::UNIT * (n * k);
+                    let re = x.mul(u).sub(y.mul(v));
+                    y = x.mul(v).add(y.mul(u));
+                    x = re;
+                }
                 Op::Store => (sx, sy, se) = (x, y, e),
                 Op::Mul => {
                     let n = (x.hi() * x.hi() + y.hi() * y.hi()).sqrt();
@@ -264,7 +283,6 @@ fn iterate_direct<N: DirectNum>(
                     e += N::UNIT * (x.hi().abs() + y.hi().abs() + c_abs);
                     iter += 1;
                 }
-                _ => return out(iter, x, y, false),
             }
         }
         let n = x.hi() * x.hi() + y.hi() * y.hi();
@@ -371,8 +389,8 @@ mod tests {
             FractalType::PerpendicularBurningShip,
         ] {
             let f = compile_formula(ft, 2.0).expect("formule");
-            let phase = &f.phases[0];
-            assert!(phase_supported(phase), "{ft:?}");
+            let phase = &f.phases;
+            assert!(phases_supported(phase), "{ft:?}");
             let mut checked = 0;
             for j in 0..24 {
                 for i in 0..24 {
@@ -394,7 +412,7 @@ mod tests {
     #[test]
     fn direct_dd_reports_lost_determination() {
         let f = compile_formula(FractalType::Mandelbrot, 2.0).unwrap();
-        let phase = &f.phases[0];
+        let phase = &f.phases;
         // c = −1 : cycle superattractif de période 2.
         let r = iterate_direct_dd(phase, (dd(0.0), dd(0.0)), (dd(-1.0), dd(0.0)), 5000, 25.0);
         assert!(r.reliable && r.iteration == 5000);
@@ -410,7 +428,7 @@ mod tests {
     #[test]
     fn direct_qd_matches_dd_and_lasts_twice_as_long() {
         let f = compile_formula(FractalType::Mandelbrot, 2.0).unwrap();
-        let phase = &f.phases[0];
+        let phase = &f.phases;
         let q = |v: f64| Qd::from_f64(v);
         let mut checked = 0;
         for j in 0..20 {
@@ -439,7 +457,7 @@ mod tests {
     #[test]
     fn direct_dd_consumes_the_low_word() {
         let f = compile_formula(FractalType::Mandelbrot, 2.0).unwrap();
-        let phase = &f.phases[0];
+        let phase = &f.phases;
         let a = iterate_direct_dd(phase, (dd(0.0), dd(0.0)), (Dd::new(-0.75, 0.0), Dd::new(0.1, 0.0)), 30, 25.0);
         let b = iterate_direct_dd(phase, (dd(0.0), dd(0.0)), (Dd::new(-0.75, 1e-20), Dd::new(0.1, 0.0)), 30, 25.0);
         assert_eq!(a.iteration, b.iteration);
@@ -462,6 +480,7 @@ mod tests {
     struct F(f64);
     impl DirectNum for F {
         const UNIT: f64 = 4.0 / (1u64 << 53) as f64;
+        fn from_f64(v: f64) -> Self { F(v) }
         fn hi(self) -> f64 { self.0 }
         fn add(self, o: Self) -> Self { F(self.0 + o.0) }
         fn sub(self, o: Self) -> Self { F(self.0 - o.0) }

@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use num_complex::Complex64;
 use rayon::prelude::*;
 
-use super::direct_dd::{phase_supported, DirectDdResult, E_MAX, NORM_REL};
-use super::interp_batch::phase_degree;
+use super::direct_dd::{phases_supported, DirectDdResult, E_MAX, NORM_REL};
+use super::interp_batch::phase_shape;
 use super::{Op, Phase};
 #[cfg(target_arch = "x86_64")]
 use crate::fractal::eft;
@@ -354,14 +354,15 @@ fn set_lane<const N: usize, V: Lanes>(a: &mut [V; N], l: usize, v: &[i64; N]) {
 }
 
 /// La phase et le rayon d'évasion tiennent-ils dans la virgule fixe ? Pour
-/// une puissance `d`, `(|x| + |y|)·(|u| + |v|) ≤ 2·R^d` doit rester sous 2²⁶
-/// (R = 25 : d ≤ 5).
-pub fn supported(phase: &Phase, bailout: f64) -> bool {
-    let Some(d) = phase_degree(phase) else { return false };
-    phase_supported(phase)
+/// une puissance `d`, `(|x| + |y|)·(|u| + |v|) ≤ 2·κ·R^d` doit rester sous
+/// 2²⁶ (R = 25 : d ≤ 5).
+pub fn supported(phase: &[Phase], bailout: f64) -> bool {
+    phases_supported(phase)
         && bailout > 0.0
         && bailout <= MAX_ABS
-        && 2.0 * bailout.powi(d as i32) < (1u32 << 26) as f64
+        && phase.iter().filter_map(phase_shape).all(|s| {
+            2.0 * s.scale.max(1.0) * bailout.powi(s.degree as i32) < (1u32 << 26) as f64
+        })
 }
 
 /// Itère `phase` sur `points` (chiffres de [`digits`]) : même sémantique de
@@ -369,7 +370,7 @@ pub fn supported(phase: &Phase, bailout: f64) -> bool {
 /// point est le `z` de départ et `other` la constante ; sinon l'inverse.
 #[inline(always)]
 fn drive<const N: usize, V: Lanes>(
-    phase: &Phase,
+    phase: &[Phase],
     points: &[([i64; N], [i64; N])],
     queue: &AtomicUsize,
     other: ([i64; N], [i64; N]),
@@ -401,7 +402,23 @@ fn drive<const N: usize, V: Lanes>(
     let mut it = [0u32; L];
     let mut idx = [FREE; L];
     let mut drained = false;
-    let degree = phase_degree(phase).unwrap_or(2);
+    // Phase courante (cf. `direct_simd::iterate_lanes`).
+    let mut ph = 0usize;
+    // Facteurs `Rot` de chaque phase, en chiffres (tronqués à l'unité).
+    let rots: Vec<Vec<([V; N], [V; N])>> = phase
+        .iter()
+        .map(|p| {
+            let digit = |v: f64| {
+                let d = digits::<N>(&rug::Float::with_val(64, v)).unwrap_or([0; N]);
+                std::array::from_fn(|i| V::load(&[d[i]; L]))
+            };
+            let one = |op: &Op| match op {
+                Op::Rot { cos_theta, sin_theta } => (digit(*cos_theta), digit(*sin_theta)),
+                _ => (zero, zero),
+            };
+            p.ops.iter().map(one).collect()
+        })
+        .collect();
     // Facteur du dernier `Store` : valeur, |·|² et borne d'erreur.
     let (mut sx, mut sy, mut sn, mut se) = (zero, zero, n2, e);
     loop {
@@ -414,7 +431,7 @@ fn drive<const N: usize, V: Lanes>(
                 }
                 // File vide : ne plus toucher au compteur partagé (une voie
                 // libre le retaperait à chaque tour, sur tous les fils).
-                if drained {
+                if drained || ph != 0 {
                     break;
                 }
                 let next = queue.fetch_add(1, Ordering::Relaxed);
@@ -439,10 +456,19 @@ fn drive<const N: usize, V: Lanes>(
             }
         }
         if idx.iter().all(|&k| k == FREE) {
-            return out;
+            if drained {
+                return out;
+            }
+            ph = 0;
+            continue;
         }
-        for (k, op) in phase.ops.iter().enumerate() {
-            if degree > 2 && k > 0 && matches!(op, Op::Sqr | Op::Mul) {
+        let (ops, rots) = (&phase[ph].ops, &rots[ph]);
+        ph = if ph + 1 == phase.len() { 0 } else { ph + 1 };
+        // Module à jour (`n2`) ? Il l'est en entrée, abs et neg le gardent.
+        let mut fresh = true;
+        for (k, op) in ops.iter().enumerate() {
+            if !fresh && matches!(op, Op::Sqr | Op::Mul | Op::Rot { .. } | Op::Store) {
+                fresh = true;
                 (xh, yh) = (head(&x), head(&y));
                 for l in 0..L {
                     n2[l] = xh[l] * xh[l] + yh[l] * yh[l];
@@ -456,18 +482,22 @@ fn drive<const N: usize, V: Lanes>(
                         e[l] = e[l] * (s + se[l]) + n * se[l] + local;
                     }
                     mul_step(&mut x, &mut y, &sx, &sy);
+                    fresh = false;
                 }
-                Op::Sqr if degree > 2 => {
+                Op::Rot { cos_theta, sin_theta } => {
+                    let k_abs = cos_theta.hypot(*sin_theta) * (1.0 + 1e-15);
+                    for l in 0..L {
+                        e[l] = e[l] * k_abs + 2.0 * ulp(N) * (n2[l].sqrt() + TAIL) + local;
+                    }
+                    mul_step(&mut x, &mut y, &rots[k].0, &rots[k].1);
+                    fresh = false;
+                }
+                Op::Sqr => {
                     for l in 0..L {
                         e[l] = e[l] * (2.0 * (n2[l].sqrt() + TAIL) + e[l]) + local;
                     }
                     sqr_step(&mut x, &mut y);
-                }
-                Op::Sqr => {
-                    for l in 0..L {
-                        e[l] *= 2.0 * (n2[l].sqrt() + TAIL) + e[l];
-                    }
-                    sqr_step(&mut x, &mut y);
+                    fresh = false;
                 }
                 Op::AbsX => abs_step(&mut x),
                 Op::AbsY => abs_step(&mut y),
@@ -481,7 +511,6 @@ fn drive<const N: usize, V: Lanes>(
                         it[l] += 1;
                     }
                 }
-                _ => unreachable!("opcode hors phase_supported"),
             }
         }
         (xh, yh) = (head(&x), head(&y));
@@ -522,7 +551,7 @@ fn drive<const N: usize, V: Lanes>(
 /// fils et le jeu d'instructions. Hors domaine ([`supported`]) : rien de
 /// garanti.
 pub fn iterate<const N: usize>(
-    phase: &Phase,
+    phase: &[Phase],
     points: &[([i64; N], [i64; N])],
     other: ([i64; N], [i64; N]),
     julia: bool,
@@ -547,7 +576,7 @@ pub fn iterate<const N: usize>(
 }
 
 fn worker<const N: usize>(
-    phase: &Phase,
+    phase: &[Phase],
     points: &[([i64; N], [i64; N])],
     queue: &AtomicUsize,
     other: ([i64; N], [i64; N]),
@@ -567,7 +596,7 @@ fn worker<const N: usize>(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 fn drive_avx2<const N: usize>(
-    phase: &Phase,
+    phase: &[Phase],
     points: &[([i64; N], [i64; N])],
     queue: &AtomicUsize,
     other: ([i64; N], [i64; N]),

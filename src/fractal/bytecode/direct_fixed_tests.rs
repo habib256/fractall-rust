@@ -91,21 +91,32 @@ fn dig<const N: usize>(p: &(Float, Float)) -> ([i64; N], [i64; N]) {
 /// étage plus précis n'en perd aucun ; l'étage court en refuse.
 #[test]
 fn reliable_fixed_pixels_match_high_precision_gmp() {
-    use crate::fractal::gmp::{complex_from_xy, iterate_point_mpc, MpcParams};
+    use crate::fractal::gmp::{complex_from_xy, iterate_formula_mpc, MpcParams};
     use FractalType::*;
     let n = 1500;
-    for (ft, power) in [
+    let mut cases: Vec<(FractalType, f64, Option<&str>)> = [
         (Mandelbrot, 2.0), (Tricorn, 2.0), (BurningShip, 2.0), (Buffalo, 2.0), (Celtic, 2.0),
         (PerpendicularBurningShip, 2.0), (Julia, 2.0), (BuffaloJulia, 2.0), (BurningShipJulia, 2.0),
         (Multibrot, 3.0), (Multibrot, 4.0), (Multibrot, 5.0),
-    ] {
+    ]
+    .map(|(ft, power)| (ft, power, None))
+    .to_vec();
+    // Plusieurs phases et rotations.
+    for text in ["sqr add absx absy sqr add", "sqr rot{30} add", "sqr add sqr rot{20} add store sqr mul add"] {
+        cases.push((Mandelbrot, 2.0, Some(text)));
+    }
+    for (ft, power, opcodes) in cases {
         let julia = crate::fractal::bytecode::Formula::is_julia_for(ft);
         let mut p = crate::fractal::default_params_for_type(ft, 8, 8);
         p.engine.precision_bits = 2048;
         p.iteration_max = n;
         p.formula.multibrot_power = power;
         let g = MpcParams::from_params(&p);
-        let phase = compile_formula(ft, power).unwrap().phases.remove(0);
+        let formula = match opcodes {
+            Some(text) => crate::fractal::bytecode::parse_opcodes_formula(text).unwrap(),
+            None => compile_formula(ft, power).unwrap(),
+        };
+        let phase = &formula.phases;
         // Points non dyadiques (÷3), sans quoi l'orbite serait exacte.
         let third = |v: f64| Float::with_val(2048, Float::with_val(2048, v) / 3u32) * 3u32;
         let pts: Vec<(Float, Float)> = (0..600u32)
@@ -116,7 +127,7 @@ fn reliable_fixed_pixels_match_high_precision_gmp() {
             .collect();
         let seed = (Float::with_val(64, p.seed.re), Float::with_val(64, p.seed.im));
         fn go<const N: usize>(
-            phase: &Phase,
+            phase: &[Phase],
             pts: &[(Float, Float)],
             seed: &(Float, Float),
             julia: bool,
@@ -126,14 +137,14 @@ fn reliable_fixed_pixels_match_high_precision_gmp() {
             iterate(phase, &d, dig(seed), julia, n, 25.0)
         }
         let runs = [
-            go::<5>(&phase, &pts, &seed, julia, n),
-            go::<9>(&phase, &pts, &seed, julia, n),
-            go::<18>(&phase, &pts, &seed, julia, n),
-            go::<36>(&phase, &pts, &seed, julia, n),
+            go::<5>(phase, &pts, &seed, julia, n),
+            go::<9>(phase, &pts, &seed, julia, n),
+            go::<18>(phase, &pts, &seed, julia, n),
+            go::<36>(phase, &pts, &seed, julia, n),
         ];
         let mut ok = [0; 4];
         for (k, (cx, cy)) in pts.into_iter().enumerate() {
-            let (it, z) = iterate_point_mpc(&g, &complex_from_xy(2048, cx, cy));
+            let (it, z) = iterate_formula_mpc(&g, &formula, &complex_from_xy(2048, cx, cy));
             for (s, run) in runs.iter().enumerate() {
                 let r = run[k];
                 if r.reliable {
@@ -147,7 +158,7 @@ fn reliable_fixed_pixels_match_high_precision_gmp() {
                 }
             }
         }
-        println!("{ft:?} {power} : garantis {ok:?} / 600");
+        println!("{ft:?} {power} {opcodes:?} : garantis {ok:?} / 600");
         assert!(ok[0] > 250 && ok[1] >= ok[0] && ok[3] > 520, "{ft:?} {ok:?}");
     }
 }
@@ -161,7 +172,7 @@ fn avx2_fixed_lanes_match_portable_lanes() {
         return;
     }
     fn check<const N: usize>(ft: FractalType) {
-        let phase = compile_formula(ft, 2.0).unwrap().phases.remove(0);
+        let phase = compile_formula(ft, 2.0).unwrap().phases;
         let pts: Vec<_> = (0..200u32)
             .map(|k| {
                 let u = (k as f64 * 0.754_877_666_246_692_7).fract();
@@ -189,9 +200,9 @@ fn avx2_fixed_lanes_match_portable_lanes() {
 #[test]
 #[ignore]
 fn bench_fixed() {
-    let phase = compile_formula(FractalType::Mandelbrot, 2.0).unwrap().phases.remove(0);
-    let fold = compile_formula(FractalType::Buffalo, 2.0).unwrap().phases.remove(0);
-    fn run<const N: usize>(phase: &Phase) {
+    let phase = compile_formula(FractalType::Mandelbrot, 2.0).unwrap().phases;
+    let fold = compile_formula(FractalType::Buffalo, 2.0).unwrap().phases;
+    fn run<const N: usize>(phase: &[Phase]) {
         let c = (Float::with_val(1100, -0.12) / 3u32 * 3u32, Float::with_val(1100, 0.1));
         let pts = vec![dig::<N>(&c); 8];
         let zero = ([0; N], [0; N]);
