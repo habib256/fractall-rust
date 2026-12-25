@@ -1282,6 +1282,12 @@ un Multibrot plafonné en f64 y est essayé aussi, seul le GMP l'épargne. Celti
 Julia y est suivie (50 % de pixels faux dès 1e18 avant). Virgule fixe : quand la
 norme f64 ne tranche pas l'évasion, `direct_fixed::side` la forme en entiers
 (vue Buffalo 1e24 traversée par le cercle : 50 % de pixels faux → 0).
+**Barnsley : précision du GMP final relevée (même jour)** — la carte est affine
+par morceaux, l'erreur croît d'exactement |c| par pas : un pixel sorti au pas n
+exige `n·log2|c| + 80` bits. Le GMP 256 b, non vérifié, rendait 5 à 7 % de pixels
+faux à 3000 it. (1e14, 1e20) ; `scalar_reliability::raise_barnsley_precision` les
+refait par paliers ×2 jusqu'à 4096 b → 0. Verrou
+`deep_barnsley_escalates_gmp_precision`.
 **Multibrot DEMI-entier suivi (2026-12-04)** — types 23 et 29, `d = k + ½`
 avec k ≥ 2 SEULEMENT (défaut 2,5 ; d = 1,5 et puissances non demi-entières :
 non suivies, `tracked_half_power`). Boucle f64 tracée bit-identique à

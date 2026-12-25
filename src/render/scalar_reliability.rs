@@ -1412,6 +1412,7 @@ pub fn correct(
         } else {
             params
         };
+        let runs = crate::render::std_reliability::deep_view(params) || gmp_would_run(&rest, iterations);
         crate::render::std_reliability::correct_std_pixels(
             gmp_params,
             crate::render::std_reliability::StdCorrection::GmpCapped,
@@ -1420,13 +1421,94 @@ pub fn correct(
             iterations,
             zs,
         )?;
+        if runs {
+            raise_barnsley_precision(gmp_params, cancel, rest, iterations, zs)?;
+        }
     }
     Some(())
+}
+
+/// Précision la plus haute de [`raise_barnsley_precision`] : ~9 000 pas à
+/// |c| = 1,36. Au-delà, valeur GMP de meilleur effort, comme avant.
+const BARNSLEY_MAX_BITS: u32 = 4096;
+
+/// Barnsley : refait les pixels rendus par le GMP avec trop peu de bits.
+///
+/// La carte `z' = (z ∓ 1)·c` est affine par morceaux : une erreur y croît
+/// d'exactement |c| par pas. Un pixel sorti au pas `n` exige donc
+/// `n·log2|c|` bits, plus 80 de marge (arrondis cumulés, et tests
+/// `Re z ≥ 0` et d'évasion à moins de ~2⁻⁶⁰ du seuil) ; sinon il est refait
+/// au palier qui couvre `n`, jusqu'à ce que son PROPRE compte soit couvert.
+fn raise_barnsley_precision(
+    params: &FractalParams,
+    cancel: &AtomicBool,
+    mut pixels: Vec<usize>,
+    iterations: &mut [u32],
+    zs: &mut [Complex64],
+) -> Option<()> {
+    let julia = match params.fractal_type {
+        FractalType::BarnsleyJulia => true,
+        FractalType::BarnsleyMandelbrot => false,
+        _ => return Some(()),
+    };
+    // |c| : la graine, ou le pixel — constant à 1e-13 près en vue profonde,
+    // majoré par la vue entière sinon.
+    let c = if julia {
+        params.seed.norm()
+    } else {
+        Complex64::new(params.center_x, params.center_y).norm() + 0.5 * params.span_x.hypot(params.span_y)
+    };
+    let growth = c.max(1.0).log2() * (1.0 + 1e-12);
+    let need = |n: u32| 80.0 + n as f64 * growth;
+    let mut bits = compute_perturbation_precision_bits(params).max(GMP_FLOOR_BITS);
+    loop {
+        pixels.retain(|&i| need(iterations[i]) > bits as f64);
+        if pixels.is_empty() || bits >= BARNSLEY_MAX_BITS {
+            return Some(());
+        }
+        // Palier suivant : chaque pixel y trouve son compte ou remonte encore.
+        bits = (bits * 2).min(BARNSLEY_MAX_BITS);
+        let mut gp = params.clone();
+        gp.engine.precision_bits = bits;
+        crate::render::std_reliability::correct_std_pixels(
+            &gp,
+            crate::render::std_reliability::StdCorrection::GmpCapped,
+            cancel,
+            &pixels,
+            iterations,
+            zs,
+        )?;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Vue profonde à fort plafond : 5 à 7 % des pixels exigent plus de bits
+    /// que le GMP 256 b, qui rendait un compte faux présenté comme corrigé.
+    #[test]
+    fn deep_barnsley_escalates_gmp_precision() {
+        let mut p = default_params_for_type(FractalType::BarnsleyMandelbrot, 32, 20);
+        crate::fractal::ViewHp::from_center_and_zoom("0.6633428421339442565917456282", "-1.146879718010033321548770984", "1e14", 32, 20, 256)
+            .unwrap()
+            .write_to_params(&mut p);
+        p.iteration_max = 3000;
+        let got = crate::render::render_escape_time(&p).iterations;
+        let judge = |bits: u32| {
+            let mut q = p.clone();
+            q.engine.algorithm_mode = AlgorithmMode::ReferenceGmp;
+            q.engine.use_gmp = true;
+            q.engine.precision_bits = bits;
+            crate::render::render_escape_time(&q).iterations
+        };
+        let (low, a, b) = (judge(256), judge(1536), judge(2048));
+        let differ = |u: &[u32], v: &[u32]| u.iter().zip(v).filter(|(x, y)| x != y).count();
+        assert_eq!(differ(&a, &b), 0, "juge non convergé");
+        assert!(differ(&low, &a) > 10, "scène où 256 b suffisent : rien de prouvé");
+        assert_eq!(differ(&got, &a), 0);
+    }
+
     use crate::fractal::iterations::iterate_point;
     use crate::fractal::{default_params_for_type, AlgorithmMode};
 

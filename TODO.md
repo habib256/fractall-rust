@@ -52,7 +52,8 @@
   27 types escape-time jugés à 1e14, 1e18 et 1e24 sur un bord (600 it., GMP 384 =
   768 b) : 0 pixel faux, Burning Ship excepté (correction en option).
 - Ouvert : Barnsley Mandelbrot 1e14 à 1e20 : 8 à 11 s en 720p, 20 % des pixels
-  dépassent le qd et finissent en GMP 256 b. Étages en virgule fixe à écrire.
+  dépassent le qd et finissent en GMP (256 b, puis la précision que leur compte
+  exige). Étages en virgule fixe à écrire.
 - Ouvert : les rayons BLA sont stockés au carré en f64 (r² sous-déborde pour
   r < ~1e-162, zooms > ~1e154) — effet non mesuré.
 
