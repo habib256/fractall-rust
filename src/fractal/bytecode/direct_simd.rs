@@ -610,6 +610,26 @@ pub fn iterate_lanes<N: LaneNum<L>, const L: usize>(
     iteration_max: u32,
     bailout: f64,
 ) -> Vec<DirectDdResult> {
+    let generic = |op: &Op| matches!(op, Op::Rot { .. } | Op::Store | Op::Mul);
+    if phase.len() == 1 && !phase[0].ops.iter().any(generic) {
+        lanes_run::<N, L, false>(phase, points, other, julia, iteration_max, bailout)
+    } else {
+        lanes_run::<N, L, true>(phase, points, other, julia, iteration_max, bailout)
+    }
+}
+
+/// Corps de [`iterate_lanes`]. `GENERIC` : plusieurs phases, `Rot`, `Store` ou
+/// `Mul`. Leur seule présence dans la boucle coûtait 25 % aux formules `z² + c`
+/// (binaire x86-64 baseline, étages dd et td).
+#[inline(always)]
+fn lanes_run<N: LaneNum<L>, const L: usize, const GENERIC: bool>(
+    phase: &[Phase],
+    points: &[(N::Scalar, N::Scalar)],
+    other: (N::Scalar, N::Scalar),
+    julia: bool,
+    iteration_max: u32,
+    bailout: f64,
+) -> Vec<DirectDdResult> {
     const FREE: usize = usize::MAX;
     let start = |p: (N::Scalar, N::Scalar)| if julia { (p, other) } else { (other, p) };
     let res = |iter: u32, x: f64, y: f64, reliable: bool| DirectDdResult {
@@ -656,7 +676,7 @@ pub fn iterate_lanes<N: LaneNum<L>, const L: usize>(
                     out[idx[l]] = res(it[l], x.hi().0[l], y.hi().0[l], true);
                     idx[l] = FREE;
                 }
-                if ph != 0 || next == points.len() {
+                if (GENERIC && ph != 0) || next == points.len() {
                     break;
                 }
                 let (z0, c) = start(points[next]);
@@ -688,12 +708,15 @@ pub fn iterate_lanes<N: LaneNum<L>, const L: usize>(
             ph = 0;
             continue;
         }
-        let ops = &phase[ph].ops;
-        ph = if ph + 1 == phase.len() { 0 } else { ph + 1 };
+        let ops = &phase[if GENERIC { ph } else { 0 }].ops;
+        if GENERIC {
+            ph = if ph + 1 == phase.len() { 0 } else { ph + 1 };
+        }
         // Une itération sur toutes les voies (une voie libre calcule pour
         // rien : sa sortie n'est jamais lue).
         for op in ops {
             match op {
+                Op::Rot { .. } | Op::Store | Op::Mul if !GENERIC => unreachable!("cas simple"),
                 Op::Rot { cos_theta, sin_theta } => {
                     let (u, v) = (N::from_f64(*cos_theta), N::from_f64(*sin_theta));
                     let (xh, yh) = (x.hi(), y.hi());
