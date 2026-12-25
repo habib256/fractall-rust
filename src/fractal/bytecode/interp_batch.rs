@@ -174,6 +174,11 @@ pub struct PhaseShape {
     pub products: u32,
 }
 
+impl PhaseShape {
+    /// `z² + c`, pliages compris.
+    const SQUARE: PhaseShape = PhaseShape { degree: 2, scale: 1.0, products: 1 };
+}
+
 /// Forme d'une phase dont le module avant `Add` vaut `κ·|z|^d` : `Sqr` double
 /// le degré, `Mul` ajoute celui du dernier `Store`, `Rot` multiplie κ par le
 /// module de son facteur (cos/sin en f32 : 1 à ~1e-7 près), abs et neg gardent
@@ -385,6 +390,45 @@ fn iterate_batch_body<const TRACK: bool>(
     margin: bool,
     point_err: &[f64],
 ) {
+    // Cas courant : une phase, et sous traqueur un carré simple (borne en 2|z|).
+    let square = |p: &Phase| phase_shape(p) == Some(PhaseShape::SQUARE);
+    if phases.len() == 1 && (!TRACK || square(&phases[0])) {
+        iterate_batch_run::<TRACK, false>(
+            phases, points, seed, is_julia, iteration_max, bailout, out_iter, out_z, cycle_shortcut,
+            out_unreliable, runaway, margin, point_err,
+        )
+    } else {
+        iterate_batch_run::<TRACK, true>(
+            phases, points, seed, is_julia, iteration_max, bailout, out_iter, out_z, cycle_shortcut,
+            out_unreliable, runaway, margin, point_err,
+        )
+    }
+}
+
+/// Corps de [`iterate_batch_body`]. `GENERIC` : phases à cycler, ou borne de
+/// degré quelconque. ⚠️ Rien de cela ne doit rester dans la boucle chaude du
+/// cas courant : un simple test de forme y cassait la vectorisation (phase
+/// pixels ×2, mesuré).
+/// ⚠️ `inline(never)` en natif : fondu dans la fermeture des tuiles, le noyau
+/// tracé est 50 % plus lent (mesuré à un fil, comptes identiques).
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(all(target_feature = "avx2", target_feature = "fma")), inline(always))]
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline(never))]
+fn iterate_batch_run<const TRACK: bool, const GENERIC: bool>(
+    phases: &[Phase],
+    points: &[Complex64],
+    seed: Complex64,
+    is_julia: bool,
+    iteration_max: u32,
+    bailout: f64,
+    out_iter: &mut [u32],
+    out_z: &mut [Complex64],
+    cycle_shortcut: bool,
+    out_unreliable: &mut [bool],
+    runaway: f64,
+    margin: bool,
+    point_err: &[f64],
+) {
     let n = points.len();
     assert_eq!(out_iter.len(), n);
     assert_eq!(out_z.len(), n);
@@ -400,7 +444,7 @@ fn iterate_batch_body<const TRACK: bool>(
         .collect();
 
     // Forme des phases (lue seulement si TRACK).
-    let plain = PhaseShape { degree: 2, scale: 1.0, products: 1 };
+    let plain = PhaseShape::SQUARE;
     let shapes: Vec<PhaseShape> =
         if TRACK { phases.iter().map(|p| phase_shape(p).unwrap_or(plain)).collect() } else { Vec::new() };
     // Seuil du test « évadé un pas plus tôt », par phase.
@@ -409,6 +453,7 @@ fn iterate_batch_body<const TRACK: bool>(
     // Phase courante. Les voies avancent ensemble : une voie qui finit au
     // milieu d'un cycle de phases attend le cycle suivant pour repartir.
     let mut ph = 0usize;
+    let (first_ops, first_add) = (&phases[0].ops[..], adds[0]);
 
     let mut re = [0.0f64; LANES];
     let mut im = [0.0f64; LANES];
@@ -504,13 +549,16 @@ fn iterate_batch_body<const TRACK: bool>(
         load!(l);
     }
 
-    while live > 0 || next < n {
+    while live > 0 || (GENERIC && next < n) {
         // Passes de phase jusqu'à ce qu'au moins une voie termine, ou qu'un
         // cycle de phases finisse avec une voie à recharger.
         loop {
-            let (passe, k) = (&phases[ph], ph);
-            ph = if ph + 1 == phases.len() { 0 } else { ph + 1 };
-            for op in &passe.ops {
+            let k = if GENERIC { ph } else { 0 };
+            if GENERIC {
+                ph = if ph + 1 == phases.len() { 0 } else { ph + 1 };
+            }
+            let (ops, add) = if GENERIC { (&phases[k].ops[..], adds[k]) } else { (first_ops, first_add) };
+            for op in ops {
                 match *op {
                     Op::Sqr => {
                         for l in 0..LANES {
@@ -574,8 +622,7 @@ fn iterate_batch_body<const TRACK: bool>(
             // deux premiers (une composante non finie donne une norme
             // infinie ou NaN), avec le même z et le même compteur.
             let mut any = false;
-            let quadratic = TRACK && shapes[k] == plain;
-            if TRACK && !quadratic {
+            if TRACK && GENERIC {
                 // |(z + e)^d − z^d| ≤ E·d·(|z| + E)^(d−1), au facteur κ près.
                 let PhaseShape { degree, scale, products } = shapes[k];
                 let gamma = TRACK_GAMMA * products as f64;
@@ -595,9 +642,9 @@ fn iterate_batch_body<const TRACK: bool>(
                 }
             }
             for l in 0..LANES {
-                iter[l] += adds[k];
+                iter[l] += add;
                 let norm_sqr = re[l] * re[l] + im[l] * im[l];
-                if TRACK && quadratic {
+                if TRACK && !GENERIC {
                     let s = nprev[l].sqrt();
                     let f = 2.0 * s + err[l];
                     err[l] = err[l] * f + (TRACK_GAMMA * nprev[l] + cabs[l]);
@@ -607,11 +654,11 @@ fn iterate_batch_body<const TRACK: bool>(
                 done[l] = d;
                 any |= d;
             }
-            if any || (ph == 0 && live < LANES && next < n) {
+            if any || (GENERIC && ph == 0 && live < LANES && next < n) {
                 break;
             }
             // Cycles exacts : état relevé en début de cycle de phases.
-            if ph != 0 {
+            if GENERIC && ph != 0 {
                 continue;
             }
             passes = passes.wrapping_add(1);
@@ -669,8 +716,15 @@ fn iterate_batch_body<const TRACK: bool>(
                     }
                     live -= 1;
                 }
-                park!(l);
+                if GENERIC {
+                    park!(l);
+                } else {
+                    load!(l);
+                }
             }
+        }
+        if !GENERIC {
+            continue;
         }
         if live == 0 {
             ph = 0;
