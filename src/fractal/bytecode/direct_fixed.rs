@@ -330,6 +330,25 @@ fn abs_step<const N: usize, V: Lanes>(a: &mut [V; N]) {
     }
 }
 
+/// `|x + iy| > r` pour le vrai point (à `e` près) ? `None` : indéterminé.
+#[cold]
+#[inline(never)]
+fn side<const N: usize>(x: &[i64; N], y: &[i64; N], e: f64, r: f64) -> Option<bool> {
+    let prec = B * N as u32 + 64;
+    let square = |a: &[i64; N]| {
+        let mut v = rug::Float::with_val(prec, 0);
+        for d in a.iter().rev() {
+            v <<= B;
+            v += d;
+        }
+        v >>= frac_bits(N);
+        v.square()
+    };
+    let mut gap = (square(x) + square(y)).sqrt();
+    gap -= r;
+    (gap.clone().abs() > e * (1.0 + 1e-9) + ulp(N)).then_some(gap > 0)
+}
+
 /// Valeur f64 des trois chiffres de tête (erreur ≤ [`TAIL`] + 2⁻⁵² relatif).
 #[inline(always)]
 fn head<const N: usize, V: Lanes>(a: &[V; N]) -> [f64; LANES] {
@@ -619,10 +638,19 @@ fn drive<const N: usize, V: Lanes>(job: &Job, queue: &Queue, lo: usize) -> (Vec<
         }
         for l in 0..L {
             let n = n2[l].sqrt();
-            let verdict = if n2[l] >= b2 {
-                Some(e[l] < E_MAX.max(0.01 * n) && escaped(n, e[l]))
-            } else if !(e[l] < E_MAX) || near(n, e[l]) {
+            let at = |a: &[V; N]| std::array::from_fn::<i64, N, _>(|i| a[i].store()[l]);
+            let verdict = if n2[l] >= b2 && escaped(n, e[l]) {
+                Some(e[l] < E_MAX.max(0.01 * n))
+            } else if !(e[l] < E_MAX) {
                 Some(false)
+            } else if near(n, e[l]) && idx[l] != FREE {
+                // La norme f64 ne tranche pas : norme exacte des chiffres
+                // (le cercle d'évasion traverse une vue profonde entière).
+                match side(&at(&x), &at(&y), e[l], bailout) {
+                    Some(true) => Some(true),
+                    Some(false) => None,
+                    None => Some(false),
+                }
             } else {
                 None
             };

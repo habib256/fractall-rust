@@ -300,11 +300,16 @@ fn plan_for(
         let correction = if deep_view(params) { StdCorrection::GmpCapped } else { StdCorrection::Budgeted };
         return Some((correction, escalate));
     }
+    // Celtic Julia : 52 % du bord signalé sans compte faux en vue peu profonde
+    // (option `all`) ; en vue profonde le f64 brut est faux partout.
+    if params.fractal_type == FractalType::CelticJulia && deep_view(params) {
+        return Some((StdCorrection::GmpCapped, escalate));
+    }
     None
 }
 
 /// Vue où l'image f64 brute ne vaut plus rien (pixel < 1e-13, ~450 ulp de 1).
-fn deep_view(params: &FractalParams) -> bool {
+pub(crate) fn deep_view(params: &FractalParams) -> bool {
     effective_pixel_size(params) < SHALLOW_DD_PIXEL
 }
 

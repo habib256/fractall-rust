@@ -235,6 +235,7 @@ src/
 │   ├── scalar_batch*.rs  # phase f64 de ces boucles PAR LOTS (8 pixels de front, bit-identique, tracée)
 │   ├── scalar_phoenix*.rs # Phoenix : borne ellipsoïdale, étage dd scalaire puis en voies
 │   ├── scalar_lanes*.rs  # étages dd/td/qd en voies vectorielles (nombres, pas, pilote)
+│   ├── scalar_newton.rs  # Newton et Nova f64 tracés (borne, sorties pôle / convergence)
 │   ├── scalar_qd.rs      # étage quad-double scalaire et arrondi du point en GMP
 │   ├── dd_trig.rs        # sin/cos/exp en double-double (étage dd du sinus)
 │   └── tiles.rs          # G10.5 file de tuiles priorité-centre + sink streaming
@@ -1261,6 +1262,26 @@ par pas dans les copies AVX2 (`drive_avx2`) : tout inliner dans une seule
 triplait la compilation baseline. (3) Barnsley Mandelbrot : la borne en voies
 compte l'arrondi de `z ∓ 1` que l'étage scalaire oubliait (5 pixels
 « fiables » faux d'une itération sur 23 désormais refusés).
+**Newton, Nova et Alpha Mandelbrot Julia suivis (2026-12-25,
+`render/scalar_newton.rs`)** — aucun suivi avant : Alpha Julia 100 % de pixels
+faux à 1e18, Nova 50 % (une itération d'écart), Newton 3 % à 1e14 puis GMP de
+chaque pixel (720p > 25 s). Newton / Nova : même carte, la dérivée exacte se lit
+sur le pas déjà calculé (`F' = (d−1)·s/z`), et les trois sorties (évasion, pôle,
+convergence `|z'−z| < 1e-7`) sont jugées À CHAQUE pas contre leur erreur. Étages
+dd / td / qd en voies (`scalar_lanes_steps::newton_step`, degré dans `k`), GMP
+ensuite. Newton : degrés 2 à 64, pixel > 1e-45 (GMP au-delà). ⚠️ Le test de
+convergence de Nova se forme en pleine précision dans les voies : sur les normes
+f64 une vue profonde traversée par le seuil partait ENTIÈRE au GMP. Coût 720p :
+accueils +20 à +30 ms, Newton 1e14 > 25 → 0,8 s, Nova 1e14 0,2 → 4,4 s.
+Verrous `tracked_newton_and_nova_are_bit_identical_to_production_loops`,
+`deep_newton_nova_and_alpha_julia_match_gmp`.
+**Vues profondes des boucles scalaires (même jour)** — sous un pixel de 1e-13 les
+étages td / qd tournent TOUJOURS (le GMP qui suit y est sans budget : les sauter
+coûtait ×2 à ×6 — Multibrot 2,5 1e20 > 25 → 3,7 s, Mandelbrot Sin > 25 → 6 s) ;
+un Multibrot plafonné en f64 y est essayé aussi, seul le GMP l'épargne. Celtic
+Julia y est suivie (50 % de pixels faux dès 1e18 avant). Virgule fixe : quand la
+norme f64 ne tranche pas l'évasion, `direct_fixed::side` la forme en entiers
+(vue Buffalo 1e24 traversée par le cercle : 50 % de pixels faux → 0).
 **Multibrot DEMI-entier suivi (2026-12-04)** — types 23 et 29, `d = k + ½`
 avec k ≥ 2 SEULEMENT (défaut 2,5 ; d = 1,5 et puissances non demi-entières :
 non suivies, `tracked_half_power`). Boucle f64 tracée bit-identique à
@@ -1512,7 +1533,7 @@ Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
 | `FRACTALL_SCALAR_TD=0` | boucles Sin / Magnet / Alpha / Mandelbulb : pas d'étage triple-double, les pixels que le dd refuse vont droit au qd (coupé aussi par `FRACTALL_SCALAR_QD=0` et `FRACTALL_SIN_LANES=0`) |
 | `FRACTALL_SIN_LANES=0` | étages dd/qd de Sin, Magnet, Alpha, Mandelbulb, Barnsley, Multibrot 2,5 et Phoenix (dd) en boucle scalaire au lieu des voies vectorielles |
 | `FRACTALL_STD_BATCH=0` | path f64 standard : interpréteur scalaire au lieu du noyau par lots (bytecode ET boucles hors bytecode) |
-| `FRACTALL_RELIABILITY_STD=0\|all` | path f64 standard : `0` coupe le traqueur et la correction ; défaut Mandelbrot + Julia + Tricorn (correction par perturbation), variantes Julia à pliage, plans ≠ Mu, Multibrot entier, hybrides et opcodes (étages directs), et BS / Celtic / Buffalo / PerpBS / hybrides à pliage budgétés (≤ 12 % de signalés, pixels évadés seulement ; budget levé sous un pixel de 1e-13 pour Celtic / Buffalo / PerpBS) ; `all` lève ces budgets et ajoute Celtic Julia |
+| `FRACTALL_RELIABILITY_STD=0\|all` | path f64 standard : `0` coupe le traqueur et la correction ; défaut Mandelbrot + Julia + Tricorn (correction par perturbation), variantes Julia à pliage, plans ≠ Mu, Multibrot entier, hybrides et opcodes (étages directs), et BS / Celtic / Buffalo / PerpBS / hybrides à pliage budgétés (≤ 12 % de signalés, pixels évadés seulement ; budget levé sous un pixel de 1e-13 pour Celtic / Buffalo / PerpBS) ; `all` lève ces budgets et ajoute Celtic Julia en vue peu profonde (suivie d'office sous un pixel de 1e-13) |
 | `FRACTALL_STD_MARGIN=0` | path f64 standard : pas de test de détermination à l'évasion (emballement seul — moitié moins de pixels signalés, ~15× plus de pixels faux résiduels sur le volet `std:*`) |
 | `FRACTALL_STD_CYCLE=0` | path f64 standard (lots ET boucles scalaires) : pas de raccourci des cycles exacts — chaque point intérieur itère jusqu'au plafond |
 | `FRACTALL_ORBIT_PAR=0` | orbite de référence : itération GMP sur un seul cœur |

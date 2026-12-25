@@ -297,7 +297,7 @@ pub(crate) fn direct_point(
 /// jitter ni transformation de plan, `x` ne dépend que de la colonne et `y` que
 /// de la ligne : une conversion GMP par colonne et par ligne au lieu de deux
 /// par pixel (la moitié de l'étage td en 720p), mêmes valeurs.
-fn direct_points<T: Copy + Send + Sync>(
+pub(crate) fn direct_points<T: Copy + Send + Sync>(
     params: &FractalParams,
     cx: &Float,
     cy: &Float,

@@ -47,9 +47,12 @@
   l'après-midi du 25 ; corriger par défaut ?
 - Ouvert : Julia en perturbation, 0 à 3 pixels faux sur 5 760 de 1e18 à 1e120
   (préimages d'un point fixe, juges 640 = 1280 b) — défaut ancien.
-- Ouvert : types hors bytecode en vue très profonde. Leur dernier étage est le qd
-  (212 b), puis le GMP sous budget : Multibrot 2,5 1e16 5 % de pixels faux,
-  Barnsley Julia 1e14 à 1e20 5 à 14 %. Non mesuré au-delà de 1e20.
+- ✅ (après-midi du 25) Types hors bytecode en vue profonde : Newton, Nova et
+  Alpha Julia suivis, étages td / qd toujours tentés sous un pixel de 1e-13. Les
+  27 types escape-time jugés à 1e14, 1e18 et 1e24 sur un bord (600 it., GMP 384 =
+  768 b) : 0 pixel faux, Burning Ship excepté (correction en option).
+- Ouvert : Barnsley Mandelbrot 1e14 à 1e20 : 8 à 11 s en 720p, 20 % des pixels
+  dépassent le qd et finissent en GMP 256 b. Étages en virgule fixe à écrire.
 - Ouvert : les rayons BLA sont stockés au carré en f64 (r² sous-déborde pour
   r < ~1e-162, zooms > ~1e154) — effet non mesuré.
 

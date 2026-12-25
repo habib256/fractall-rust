@@ -3,7 +3,8 @@ use crate::fractal::cycle::FORCE_OFF;
 use crate::fractal::default_params_for_type;
 use crate::fractal::iterations::iterate_point;
 
-const TYPES: [FractalType; 11] = [
+const TYPES: [FractalType; 12] = [
+    FractalType::AlphaMandelbrotJulia,
     FractalType::MagnetMandelbrot,
     FractalType::MagnetJulia,
     FractalType::AlphaMandelbrot,
@@ -23,6 +24,7 @@ fn views(ft: FractalType) -> Vec<(FractalParams, Vec<Complex64>)> {
         FractalType::MagnetMandelbrot => (0.6216079711914062, -1.4390701293945312, 1.2e-3),
         FractalType::MagnetJulia => (0.233306884765625, -1.676715087890625, 1e-3),
         FractalType::AlphaMandelbrot => (-1.260833740234375, -0.350164794921875, 1e-3),
+        FractalType::AlphaMandelbrotJulia => (0.35272039630272883, 0.673289080731736, 1e-13),
         FractalType::Mandelbulb => (-0.7341842651367188, -0.23336334228515626, 7e-4),
         FractalType::BarnsleyJulia => (-0.50238037109375, -1.9626342773437502, 2e-3),
         FractalType::BarnsleyMandelbrot => (-0.1156768798828125, -1.3585296630859376, 1.5e-3),
@@ -56,7 +58,7 @@ fn views(ft: FractalType) -> Vec<(FractalParams, Vec<Complex64>)> {
 
 /// Référence scalaire d'un point (type suivi ou non).
 fn reference(p: &FractalParams, c: Complex64) -> (u32, Complex64, bool) {
-    if matches!(p.fractal_type, FractalType::Nova | FractalType::PickoverStalks) {
+    if p.fractal_type == FractalType::PickoverStalks {
         let r = iterate_point(p, c);
         (r.iteration, r.z, false)
     } else {
@@ -99,7 +101,7 @@ fn batch_matches_scalar_loops_bit_for_bit() {
         }
         // Anti-vacuité.
         assert!(distinct.len() > 8, "{ft:?} : {} comptes distincts", distinct.len());
-        if !matches!(ft, FractalType::Nova | FractalType::PickoverStalks | FractalType::MultibrotJulia) {
+        if !matches!(ft, FractalType::PickoverStalks | FractalType::MultibrotJulia) {
             assert!(flagged > 0, "{ft:?} : aucun pixel signalé");
         }
     }

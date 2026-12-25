@@ -632,6 +632,9 @@ pub fn qd_stage(params: &FractalParams, points: &[Cqd]) -> Option<Vec<(u32, Comp
             go!(true, seed, |z: Cqd, e: f64, c: Cqd| barnsley_qd_step(z, e, c, UQ * c.abs_hi()))
         }
         FractalType::AlphaMandelbrot => go!(false, seed, alpha_qd_step),
+        FractalType::AlphaMandelbrotJulia => {
+            go!(true, seed, move |z: Cqd, e: f64, _: Cqd| alpha_qd_step(z, e, seed))
+        }
         FractalType::Mandelbulb => go!(false, seed, mandelbulb_qd_step),
         FractalType::MagnetJulia => {
             let s1 = Cqd { re: seed.re.sub(Qd::from_f64(1.0)), im: seed.im };

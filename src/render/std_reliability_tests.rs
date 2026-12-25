@@ -347,14 +347,16 @@ fn deep_views_without_perturbation_match_gmp() {
     use FractalType::*;
     let cancel = Arc::new(AtomicBool::new(false));
     let (w, h) = (96u32, 60u32);
-    for (ty, plane, x, y) in [
-        (Celtic, PlaneTransform::Mu, "-1.411822551461201868580208332", "-0.001409857768102767851874999998"),
-        (Buffalo, PlaneTransform::Mu, "-1.328821474242731148404791666", "-0.9180134680134680134681249997"),
-        (PerpendicularBurningShip, PlaneTransform::Mu, "-0.6695062114130551154456250001", "-0.7160136915637293055131249999"),
-        (Mandelbrot, PlaneTransform::InversionLambda, "1.172875843535932835201458332", "-0.2311318505260947392602083332"),
+    for (ty, plane, x, y, zoom) in [
+        (Celtic, PlaneTransform::Mu, "-1.411822551461201868580208332", "-0.001409857768102767851874999998", "1e20"),
+        (Buffalo, PlaneTransform::Mu, "-1.328821474242731148404791666", "-0.9180134680134680134681249997", "1e20"),
+        (Buffalo, PlaneTransform::Mu, "-0.1328276387926764257046900968", "0.4063452029172981749797999907", "1e24"),
+        (CelticJulia, PlaneTransform::Mu, "0.2806674750678577210909277032", "-0.4487608581177095813425031343", "1e18"),
+        (PerpendicularBurningShip, PlaneTransform::Mu, "-0.6695062114130551154456250001", "-0.7160136915637293055131249999", "1e20"),
+        (Mandelbrot, PlaneTransform::InversionLambda, "1.172875843535932835201458332", "-0.2311318505260947392602083332", "1e20"),
     ] {
         let mut p = default_params_for_type(ty, w, h);
-        let view = crate::fractal::ViewHp::from_center_and_zoom(x, y, "1e20", w, h, 256).unwrap();
+        let view = crate::fractal::ViewHp::from_center_and_zoom(x, y, zoom, w, h, 256).unwrap();
         view.write_to_params(&mut p);
         p.plane_transform = plane;
         p.iteration_max = 1000;
@@ -381,7 +383,13 @@ fn deep_views_without_perturbation_match_gmp() {
         }
         let distinct = a.iter().map(|g| g.1).collect::<std::collections::HashSet<_>>().len();
         println!("{ty:?} {plane:?} : {wrong} faux / {n}, {distinct} comptes");
-        assert!(distinct > 100 && n > 4500 && wrong == 0, "{ty:?} {plane:?} : {wrong} faux");
+        // (Vue traversée par le cercle d'évasion : deux comptes seulement.)
+        let floor = match (ty, plane) {
+            (CelticJulia, _) => 10,
+            (Buffalo, _) if zoom == "1e24" => 1,
+            _ => 100,
+        };
+        assert!(distinct > floor && n > 4500 && wrong == 0, "{ty:?} {plane:?} : {wrong} faux");
     }
 }
 

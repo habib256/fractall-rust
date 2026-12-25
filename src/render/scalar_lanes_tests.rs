@@ -132,7 +132,9 @@ fn sin_lanes_trig_matches_mpfr_within_bounds() {
     assert!(s < 0.125 && h < 0.125, "qd : {s} {h}");
 }
 
-const ALL: [LaneKind; 7] = [
+const ALL: [LaneKind; 9] = [
+    LaneKind::Newton,
+    LaneKind::Nova,
     LaneKind::Sin,
     LaneKind::Magnet,
     LaneKind::Alpha,
@@ -151,6 +153,8 @@ fn edge_scene(kind: LaneKind, n: usize) -> (f64, Vec<(f64, f64)>) {
         LaneKind::Mandelbulb => (0.0, -0.7341842651367188, -0.23336334228515626),
         LaneKind::Barnsley => (0.6, -0.50238037109375, -1.9626342773437502),
         LaneKind::BarnsleyM => (0.0, -0.1156768798828125, -1.3585296630859376),
+        LaneKind::Newton => (8.0, 0.8724154049002685, 0.4727265746632915),
+        LaneKind::Nova => (1.0, -0.3334581113270145, -0.148941798617368),
         LaneKind::Multibrot => (0.0, -0.484954833984375, -0.594500732421875),
     };
     let pts = (0..n)
@@ -172,7 +176,7 @@ fn same(a: &[(u32, Complex64, bool)], b: &[(u32, Complex64, bool)]) -> bool {
 #[test]
 fn lanes_par_is_independent_of_threads_and_neighbours() {
     let run = |threads: usize, kind: LaneKind, seed: f64, pts: &[(Td, Td)]| {
-        let julia = kind == LaneKind::Barnsley;
+        let julia = matches!(kind, LaneKind::Barnsley | LaneKind::Newton);
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
         pool.install(|| lanes_par::<TdV<8>, TdV<8, TP_FMA>, 8>(kind, pts, (Td::from_f64(seed), Td::ZERO), julia, 1500, 4.0))
     };
@@ -204,11 +208,21 @@ fn avx2_scalar_lanes_match_baseline_lanes() {
             for kind in ALL {
                 let (seed, pts) = edge_scene(kind, 200);
                 for julia in [false, true] {
-                    // Alpha et Mandelbulb : pas de variante Julia suivie.
-                    if julia && matches!(kind, LaneKind::Alpha | LaneKind::Mandelbulb | LaneKind::BarnsleyM) {
+                    // Mandelbulb : pas de variante Julia suivie.
+                    if julia && matches!(kind, LaneKind::Mandelbulb | LaneKind::BarnsleyM) {
                         continue;
                     }
-                    let p: Vec<_> = pts.iter().map(|p| ($of(p.0), $of(p.1))).collect();
+                    if julia == (kind == LaneKind::Nova) && matches!(kind, LaneKind::Newton | LaneKind::Nova) {
+                        continue;
+                    }
+                    // Alpha Julia, c = 0 : z² + z⁴ a son point fixe répulsif
+                    // (le bord) en 0,6823 ; la scène Mandelbrot s'évade en 2 pas.
+                    let (dx, dy) = if julia && kind == LaneKind::Alpha {
+                        (0.6823278 + 1.260833740234375, 0.350164794921875)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let p: Vec<_> = pts.iter().map(|p| ($of(p.0 + dx), $of(p.1 + dy))).collect();
                     let k = ($of(seed), $of(0.1 * seed));
                     let q = AtomicUsize::new(0);
                     let a = sorted(kind_lanes::<$n, $l>(kind, &p, &q, k, julia, 800, 50.0));
@@ -216,7 +230,7 @@ fn avx2_scalar_lanes_match_baseline_lanes() {
                     // SAFETY : `avx2` et `fma` détectés ci-dessus.
                     let b = sorted(unsafe { kind_lanes_avx2::<$nf, $l>(kind, &p, &q, k, julia, 800, 50.0) });
                     assert!(same(&a, &b), "{kind:?} julia={julia} {}", stringify!($n));
-                    assert!(a.iter().any(|r| r.0 > 3), "scène vide");
+                    assert!(a.iter().any(|r| r.0 > 3), "{kind:?} julia={julia} : scène vide");
                 }
             }
         };

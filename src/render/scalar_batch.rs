@@ -279,6 +279,7 @@ pub(crate) fn supported(params: &FractalParams) -> bool {
         FractalType::BarnsleyJulia
         | FractalType::BarnsleyMandelbrot
         | FractalType::AlphaMandelbrot
+        | FractalType::AlphaMandelbrotJulia
         | FractalType::Mandelbulb
         | FractalType::MagnetJulia
         | FractalType::MagnetMandelbrot
@@ -293,7 +294,7 @@ pub(crate) fn supported(params: &FractalParams) -> bool {
 
 /// Itère `points` ([`supported`] doit être vrai) : `(itérations, z, non
 /// fiable)` par point, identiques à `scalar_reliability::iterate_tracked`
-/// (types suivis) ou `iterations::iterate_point` (Nova, Pickover).
+/// (types suivis) ou `iterations::iterate_point` (Pickover).
 pub(crate) fn iterate(params: &FractalParams, points: &[Complex64]) -> Vec<(u32, Complex64, bool)> {
     let mut out = vec![(0u32, Complex64::new(0.0, 0.0), false); points.len()];
     kernels::dispatch(params, points, &mut out);
