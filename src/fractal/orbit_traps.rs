@@ -42,6 +42,38 @@ impl OrbitTrapType {
     }
 }
 
+/// Disque des points retenus par la moyenne Wings, |z|² ≤ 4. Au-delà l'orbite
+/// file vers l'infini : `sinh` du seul point d'évasion (|z| jusqu'à R², 625)
+/// écrasait la moyenne, et l'image se réduisait au compte d'itérations.
+pub(crate) const WINGS_RADIUS_SQR: f64 = 4.0;
+
+/// `sinh²(x) = t·P(t)`, `t = x²` (série `2^(2k−1)·t^k/(2k)!`, degré décroissant) :
+/// erreur absolue < 1e-12 sur le disque Wings, sans appel de bibliothèque.
+pub(crate) const WINGS_SINH2: [f64; 14] = [
+    4.40219281491167e-22,
+    8.320144420183056e-20,
+    1.3520234682797467e-17,
+    1.8657923862260506e-15,
+    2.1549902060910883e-13,
+    2.0472406957865337e-11,
+    1.5661391322766984e-09,
+    9.39683479366019e-08,
+    4.275559831115387e-06,
+    0.00014109347442680775,
+    0.0031746031746031746,
+    0.044444444444444446,
+    0.3333333333333333,
+    1.0,
+];
+
+fn wings_term(z: Complex64) -> Option<f64> {
+    if z.norm_sqr() > WINGS_RADIUS_SQR || !z.is_finite() {
+        return None;
+    }
+    let sinh2 = |x: f64| WINGS_SINH2.iter().fold(0.0, |p, c| p * (x * x) + c) * (x * x);
+    Some((sinh2(z.re) + sinh2(z.im)).sqrt())
+}
+
 /// Données d'orbite pour orbit traps
 #[derive(Clone, Debug)]
 pub struct OrbitData {
@@ -50,11 +82,9 @@ pub struct OrbitData {
     // Prefix of the orbit already reduced for RGB rendering. Raw requests
     // retain every point and leave this prefix empty.
     wings_sum: f64,
-    reduced_points: usize,
+    wings_points: usize,
     /// Distance minimale à l'orbit trap détectée
     pub min_distance: f64,
-    /// Itération à laquelle la distance minimale a été atteinte
-    pub min_distance_iter: u32,
     /// Type d'orbit trap utilisé
     pub trap_type: OrbitTrapType,
 }
@@ -64,25 +94,19 @@ impl OrbitData {
         Self {
             points: Vec::new(),
             wings_sum: 0.0,
-            reduced_points: 0,
+            wings_points: 0,
             min_distance: f64::INFINITY,
-            min_distance_iter: 0,
             trap_type,
         }
     }
     
     pub fn is_empty(&self) -> bool {
-        self.reduced_points == 0 && self.points.is_empty()
+        self.points.is_empty() && self.min_distance.is_infinite()
     }
 
     fn wings_stats(&self) -> (f64, usize) {
-        let mut sum = self.wings_sum;
-        for z in &self.points {
-            let re = z.re.sinh();
-            let im = z.im.sinh();
-            sum += (re * re + im * im).sqrt();
-        }
-        (sum, self.reduced_points + self.points.len())
+        let terms = self.points.iter().filter_map(|&z| wings_term(z));
+        terms.fold((self.wings_sum, self.wings_points), |(sum, n), t| (sum + t, n + 1))
     }
 
     pub(crate) fn wings_average(&self) -> Option<f64> {
@@ -91,21 +115,33 @@ impl OrbitData {
     }
 
     pub(crate) fn reduce_for_color(mut self) -> Self {
-        (self.wings_sum, self.reduced_points) = self.wings_stats();
+        (self.wings_sum, self.wings_points) = self.wings_stats();
         self.points = Vec::new();
         self
     }
 
-    /// Ajoute un point à l'orbite et calcule la distance à l'orbit trap
-    pub fn add_point(&mut self, z: Complex64, iteration: u32) {
-        self.points.push(z);
-        let distance = self.compute_distance(z);
-        if distance < self.min_distance {
-            self.min_distance = distance;
-            self.min_distance_iter = iteration;
+    /// Statistiques déjà réduites (rejeu en voies, `render::channels`).
+    pub(crate) fn reduced(trap_type: OrbitTrapType, min_distance: f64, wings_sum: f64, wings_points: usize) -> Self {
+        Self { points: Vec::new(), wings_sum, wings_points, min_distance, trap_type }
+    }
+
+    /// Départ d'une orbite. Un départ FIXE (graine Mandelbrot-like) ne compte
+    /// pas pour le piège : z₀ = 0 donnait une distance nulle à tout pixel dès
+    /// que le piège passe par l'origine.
+    pub fn start(&mut self, z: Complex64, is_pixel: bool) {
+        if is_pixel {
+            self.add_point(z);
+        } else {
+            self.points.push(z);
         }
     }
-    
+
+    /// Ajoute un point à l'orbite et calcule la distance à l'orbit trap
+    pub fn add_point(&mut self, z: Complex64) {
+        self.points.push(z);
+        self.min_distance = self.min_distance.min(self.compute_distance(z));
+    }
+
     /// Calcule la distance de z à l'orbit trap
     fn compute_distance(&self, z: Complex64) -> f64 {
         match self.trap_type {

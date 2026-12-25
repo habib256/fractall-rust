@@ -238,6 +238,7 @@ src/
 │   ├── scalar_newton.rs  # Newton et Nova f64 tracés (borne, sorties pôle / convergence)
 │   ├── scalar_qd.rs      # étage quad-double scalaire et arrondi du point en GMP
 │   ├── dd_trig.rs        # sin/cos/exp en double-double (étage dd du sinus)
+│   ├── channels.rs / channel_replay.rs # canaux distance et pièges d'orbite, par rejeu après le rendu
 │   └── tiles.rs          # G10.5 file de tuiles priorité-centre + sink streaming
 ├── gpu/                  # wgpu Vulkan/Metal/DX12
 │   ├── mod.rs              # GpuRenderer + pipeline bytecode
@@ -284,6 +285,16 @@ Invariants du régime MH, tous payés par un bug mesuré :
   proximité de plein poids attire les orbites qui FRÔLENT la fenêtre) ;
 - accumulation en **virgule fixe** (`AtomicU64`) : déterminisme indépendant des
   threads.
+
+**Cycles exacts comptés, pas itérés (2026-12-25)** — l'Anti-Buddhabrot dépose
+des orbites prisonnières, presque toutes attirées par un cycle exact : le tirage
+uniforme n'itère que jusqu'à la première répétition et dépose chaque point du
+cycle avec son nombre de tours (`Trace::missing`, `splat_trace`). Avec un lot
+dont la taille suit la durée (`pace`, 50 à 200 ms : chaque lot fusionne une
+image entière) et les 192 cases de diagnostic cumulées par orbite : accueil
+720p 5,9 → 0,6 s, Buddhabrot 0,38 → 0,23, Nebulabrot 0,85 → 0,47, vue
+Metropolis ×6 10,3 → 5,3, sorties identiques à l'octet (verrou
+`repeated_cycles_deposit_like_full_orbits`).
 
 Verrous : `metropolis_estimates_the_same_field_as_uniform_sampling`
 (corrélation > 0,85 contre un tirage uniforme à gros budget),
@@ -1032,8 +1043,27 @@ itérations). Mesuré (axe `truth`, volet `std:*`, 18 scènes 256×160) :
 perturbation. ⚠️ Un pixel corrigé est mal conditionné : son z final (pas son
 compte) dépend de la référence — deux vues dont les centres diffèrent au
 17e chiffre (chaîne HP vs f64) ne sont plus égales au bit près sur `zs`.
-Non suivis : canaux annexes (chemin scalaire), graine non nulle, types sans
-bytecode.
+Non suivis : détection d'intérieur (chemin scalaire), graine non nulle, types
+sans bytecode.
+**Canaux distance / pièges d'orbite : passe de REJEU (`render/channels.rs`,
+2026-12-25)** — demander un canal coupait le noyau par lots, le suivi ET la
+correction : jusqu'à 11 % de comptes faux, et un refus en vue profonde ou en
+`--algorithm gmp`. Le rendu est désormais celui de production, sans canal ;
+puis `channels::fill` rejoue les pixels ÉVADÉS, dont le compte est connu, avec
+la dérivée et le piège (`channel_replay.rs`, 8 voies). Échelle : f64 →
+perturbation (BLA pour la distance conforme, pas à pas sinon) → dd → qd → GMP.
+Preuve qu'un rejeu a suivi la bonne orbite : le z final du rendu (`SameZ`), ou
+l'évasion au pas exact (`SameCount`, étages plus précis que le rendu : le z
+d'un pixel corrigé n'est garanti qu'à ~1 %). 0 compte changé sur 12 types ;
+bord Mandelbrot 720p distance 3,3 → 1,8 s, pièges 9,7 → 2,3 s. Reste sur
+l'ancien chemin scalaire : intérieur, orbites brutes, `--no-bytecode`.
+⚠️ (1) z₀ = 0 n'est PAS un point de piège (il l'était : distance 0 partout) ;
+(2) formules à pliage : la distance lit les DEUX colonnes du jacobien ;
+(3) les couleurs Distance* lisent la distance en fraction de VUE
+(`palette_color`), sinon elles saturent dès ×10⁴. Verrous
+`channels_never_change_the_render`, `replayed_channels_match_the_scalar_loop`,
+`distance_matches_the_gradient_of_the_smooth_count`,
+`deep_channels_match_direct_iteration`, `distance_modes_look_the_same_at_every_zoom`.
 **Plans ≠ Mu et Multibrot entier suivis (2026-12-25)** — 3 à 14 % de pixels
 faux sans avertissement sur leurs bords ×1e5, 0 après (juge GMP 1024 b).
 Plans : `std_reliability::plane_error` (arrondi du pixel porté par la dérivée,

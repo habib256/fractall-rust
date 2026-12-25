@@ -92,8 +92,8 @@ impl ChannelRequirements {
         if self.orbits && orbits.len() < n {
             return Err(
                 "the OrbitTraps/Wings colouring modes require the `orbits` channel, which this \
-                 render did not produce (the image would silently fall back to Smooth) — these \
-                 modes are only produced by the standard f64 path (enable_orbit_traps)"
+                 render did not produce (the image would silently fall back to Smooth) — \
+                 enable it (channels.enable_orbit_traps)"
                     .to_string(),
             );
         }

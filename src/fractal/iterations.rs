@@ -74,7 +74,7 @@ fn iterate_via_bytecode(
         let n_phases = formula.phases.len();
         let mut orbit_data = if needs_orbit {
             let mut od = OrbitData::new(params.channels.orbit_trap_type);
-            od.add_point(z, 0);
+            od.start(z, is_julia);
             Some(od)
         } else {
             None
@@ -143,7 +143,7 @@ fn iterate_via_bytecode(
                 break;
             }
             if let Some(ref mut od) = orbit_data {
-                od.add_point(z, iter);
+                od.add_point(z);
             }
         }
 
@@ -288,7 +288,7 @@ fn mandelbrot(p: &FractalParams, z_pixel: Complex64) -> FractalResult {
 
     // Stocker le point initial si orbit traps activés
     if let Some(ref mut orbit) = orbit_data {
-        orbit.add_point(z, 0);
+        orbit.start(z, false);
     }
 
     while i < p.iteration_max && z.norm_sqr() < bailout_sqr {
@@ -320,7 +320,7 @@ fn mandelbrot(p: &FractalParams, z_pixel: Complex64) -> FractalResult {
 
         // Stocker le point dans l'orbite si orbit traps activés
         if let Some(ref mut orbit) = orbit_data {
-            orbit.add_point(z, i);
+            orbit.add_point(z);
         }
     }
     // S'assurer que z est valide avant de retourner
@@ -362,7 +362,7 @@ fn julia(p: &FractalParams, z_pixel: Complex64) -> FractalResult {
     };
 
     if let Some(ref mut orbit) = orbit_data {
-        orbit.add_point(z, 0);
+        orbit.start(z, true);
     }
 
     while i < p.iteration_max && z.norm_sqr() < bailout_sqr {
@@ -388,7 +388,7 @@ fn julia(p: &FractalParams, z_pixel: Complex64) -> FractalResult {
             }
         }
         if let Some(ref mut orbit) = orbit_data {
-            orbit.add_point(z, i);
+            orbit.add_point(z);
         }
     }
     if !z.re.is_finite() || !z.im.is_finite() {
@@ -757,7 +757,7 @@ fn burning_ship(p: &FractalParams, z_pixel: Complex64) -> FractalResult {
     };
 
     if let Some(ref mut orbit) = orbit_data {
-        orbit.add_point(z, 0);
+        orbit.start(z, false);
     }
 
     while i < p.iteration_max && z.norm_sqr() < bailout_sqr {
@@ -774,7 +774,7 @@ fn burning_ship(p: &FractalParams, z_pixel: Complex64) -> FractalResult {
         }
         i += 1;
         if let Some(ref mut orbit) = orbit_data {
-            orbit.add_point(z, i);
+            orbit.add_point(z);
         }
     }
     if !z.re.is_finite() || !z.im.is_finite() {

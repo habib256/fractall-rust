@@ -28,6 +28,13 @@ fn palette_color(
     orbit: Option<&OrbitData>,
     distance: Option<f64>,
 ) -> (u8, u8, u8) {
+    // Distance au bord en quarts de VUE, pas en unités du plan : les courbes de
+    // couleur couvrent quatre décades et saturaient dès ×10⁴ (les trois modes
+    // Distance ne montraient plus que les itérations). Inchangé au span 4.
+    let distance = distance.map(|d| {
+        let scale = 4.0 / params.span_x;
+        if scale.is_finite() && scale > 0.0 { d * scale } else { d }
+    });
     color_for_pixel_with_lut(
         iter,
         z,
@@ -664,7 +671,7 @@ mod tests {
         ];
         let distances = [0.02, 0.2, f64::NAN, 0.04];
         let mut orbit = OrbitData::new(OrbitTrapType::Point);
-        orbit.add_point(Complex64::new(0.3, 0.8), 1);
+        orbit.add_point(Complex64::new(0.3, 0.8));
         let orbits = [Some(orbit)];
         for kind in [FractalType::VonKoch, FractalType::Dragon] {
             let mut params = default_params_for_type(kind, 48, 32);
@@ -797,6 +804,27 @@ mod tests {
     /// lui la colorisation retombe SILENCIEUSEMENT sur Smooth — c'est ce que
     /// faisait le CLI (et `--from-map`, et le pipeline vidéo) alors que le
     /// dispatcher produisait bien les distances.
+    #[test]
+    fn distance_modes_look_the_same_at_every_zoom() {
+        use crate::fractal::OutColoringMode::*;
+        let (iterations, zs) = (vec![10u32; 6], vec![Complex64::new(3.0, 4.0); 6]);
+        let shape = [3.0, 0.8, 0.1, 1e-2, 1e-3, 1e-4];
+        for mode in [Distance, DistanceAO, Distance3D] {
+            let image = |zoom: f64| {
+                let mut p = crate::fractal::default_params_for_type(FractalType::Mandelbrot, 6, 1);
+                p.color.out_coloring_mode = mode;
+                (p.span_x, p.span_y) = (4.0 / zoom, 4.0 / zoom / 6.0);
+                let distances = shape.map(|d| d / zoom);
+                colorize_buffers(&p, &iterations, &zs, &distances, &[], 6, 1)
+            };
+            let home = image(1.0);
+            assert!(home.chunks(3).any(|c| c != &home[..3]), "{mode:?} : image unie");
+            for k in [20, 60, 200] {
+                assert_eq!(image(2f64.powi(k)), home, "{mode:?} 2^{k}");
+            }
+        }
+    }
+
     #[test]
     fn distance_channel_changes_distance_mode_output() {
         let (w, h) = (16u32, 8u32);

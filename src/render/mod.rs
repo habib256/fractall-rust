@@ -2,6 +2,8 @@ pub(crate) mod dd_trig;
 pub(crate) mod scalar_batch;
 pub(crate) mod scalar_qd;
 pub(crate) mod scalar_lanes;
+mod channel_replay;
+pub(crate) mod channels;
 pub mod escape_time;
 pub mod output;
 pub mod planned;
