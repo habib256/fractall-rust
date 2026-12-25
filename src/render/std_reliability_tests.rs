@@ -276,10 +276,8 @@ fn perp_burning_ship_julia_edge_matches_gmp() {
 
 #[test]
 fn scope_parsing() {
-    assert_eq!(parse_scope(None), StdScope::MandelbrotJulia);
-    assert_eq!(parse_scope(Some("0")), StdScope::Off);
-    assert_eq!(parse_scope(Some(" ALL ")), StdScope::All);
-    assert_eq!(parse_scope(Some("1")), StdScope::MandelbrotJulia);
+    assert!(!parse_off(None) && !parse_off(Some("1")) && !parse_off(Some("all")));
+    assert!(parse_off(Some("0")) && parse_off(Some(" OFF ")));
 }
 
 /// Bords ×1e5 des Multibrot entiers, des plans ≠ Mu et des formules à
@@ -431,8 +429,7 @@ fn folding_hybrid_home_view_matches_gmp() {
     p.iteration_max = 2000;
     let phases = crate::fractal::bytecode::hybrid_formula(&p).unwrap().phases;
     let plan = |scope| plan_for(&p, &phases, ReliabilityMode::Escalate, scope);
-    assert_eq!(plan(StdScope::MandelbrotJulia), Some((StdCorrection::GmpCapped, true)));
-    assert_eq!(plan(StdScope::All), Some((StdCorrection::GmpCapped, true)));
+    assert_eq!(plan(false), Some((StdCorrection::GmpCapped, true)));
     let cancel = Arc::new(AtomicBool::new(false));
     let render = |p: &FractalParams| {
         crate::render::render_request(crate::render::RenderRequest::new(p, &cancel), &mut None).unwrap()
@@ -543,79 +540,51 @@ fn tracking_plan_routes_families() {
     let m = default_params_for_type(FractalType::Mandelbrot, 64, 64);
     let mp = phase(FractalType::Mandelbrot);
     assert_eq!(
-        plan_for(&m, &mp, esc, StdScope::MandelbrotJulia),
+        plan_for(&m, &mp, esc, false),
         Some((StdCorrection::Perturbation, true))
     );
-    assert_eq!(plan_for(&m, &mp, esc, StdScope::Off), None);
-    assert_eq!(plan_for(&m, &mp, ReliabilityMode::Off, StdScope::All), None);
+    assert_eq!(plan_for(&m, &mp, esc, true), None);
+    assert_eq!(plan_for(&m, &mp, ReliabilityMode::Off, false), None);
     assert_eq!(
-        plan_for(&m, &mp, ReliabilityMode::Observe, StdScope::MandelbrotJulia),
+        plan_for(&m, &mp, ReliabilityMode::Observe, false),
         Some((StdCorrection::Perturbation, false))
     );
     // Rotation : la perturbation par pixel ne porte pas K → GMP.
     let mut r = m.clone();
     r.rotation = 30.0;
     assert_eq!(
-        plan_for(&r, &mp, esc, StdScope::MandelbrotJulia),
+        plan_for(&r, &mp, esc, false),
         Some((StdCorrection::GmpCapped, true))
     );
     // Graine non nulle : non suivie. Autre plan que Mu : étages directs.
     let mut s = m.clone();
     s.seed = Complex64::new(0.1, 0.0);
-    assert_eq!(plan_for(&s, &mp, esc, StdScope::All), None);
+    assert_eq!(plan_for(&s, &mp, esc, false), None);
     let mut pl = m.clone();
     pl.plane_transform = PlaneTransform::Inversion;
     assert_eq!(
-        plan_for(&pl, &mp, esc, StdScope::MandelbrotJulia),
+        plan_for(&pl, &mp, esc, false),
         Some((StdCorrection::GmpCapped, true))
     );
-    // Familles à pliage : étages directs, par défaut comme en `all`.
-    let bs = default_params_for_type(FractalType::BurningShip, 64, 64);
-    let bp = phase(FractalType::BurningShip);
-    assert_eq!(
-        plan_for(&bs, &bp, esc, StdScope::MandelbrotJulia),
-        Some((StdCorrection::GmpCapped, true))
-    );
-    assert_eq!(
-        plan_for(&bs, &bp, esc, StdScope::All),
-        Some((StdCorrection::GmpCapped, true))
-    );
-    // Variantes Julia à pliage : par défaut (dd puis GMP sous plafond),
-    // sauf Celtic Julia (intérieur chaotique) — opt-in `all`.
+    // Familles à pliage et leurs variantes Julia.
     for ty in [
+        FractalType::BurningShip,
+        FractalType::PerpendicularBurningShip,
+        FractalType::Celtic,
+        FractalType::Buffalo,
         FractalType::BurningShipJulia,
         FractalType::TricornJulia,
         FractalType::BuffaloJulia,
         FractalType::PerpendicularBurningShipJulia,
+        FractalType::CelticJulia,
     ] {
         let q = default_params_for_type(ty, 64, 64);
-        assert_eq!(
-            plan_for(&q, &phase(ty), esc, StdScope::MandelbrotJulia),
-            Some((StdCorrection::GmpCapped, true)),
-            "{ty:?}"
-        );
+        assert_eq!(plan_for(&q, &phase(ty), esc, false), Some((StdCorrection::GmpCapped, true)), "{ty:?}");
     }
-    let cj = default_params_for_type(FractalType::CelticJulia, 64, 64);
-    let cjp = phase(FractalType::CelticJulia);
-    assert_eq!(plan_for(&cj, &cjp, esc, StdScope::MandelbrotJulia), None);
-    assert_eq!(
-        plan_for(&cj, &cjp, esc, StdScope::All),
-        Some((StdCorrection::GmpCapped, true))
-    );
-    let pb = default_params_for_type(FractalType::PerpendicularBurningShip, 64, 64);
-    let pbp = phase(FractalType::PerpendicularBurningShip);
-    assert_eq!(
-        plan_for(&pb, &pbp, esc, StdScope::MandelbrotJulia),
-        Some((StdCorrection::GmpCapped, true))
-    );
-    assert_eq!(
-        plan_for(&pb, &pbp, esc, StdScope::All),
-        Some((StdCorrection::GmpCapped, true))
-    );
     // Julia : perturbation.
     let j = default_params_for_type(FractalType::Julia, 64, 64);
     assert_eq!(
-        plan_for(&j, &mp, esc, StdScope::MandelbrotJulia),
+        plan_for(&j, &mp, esc, false),
         Some((StdCorrection::Perturbation, true))
     );
 }
@@ -690,6 +659,45 @@ fn hybrid_nucleus_view_matches_gmp() {
         let distinct = b.iter().map(|g| g.1).collect::<std::collections::HashSet<_>>().len();
         println!("{wrong} faux, {distinct} comptes");
         assert!(distinct > 300 && wrong == 0, "{x} : {wrong} pixels faux, {distinct} comptes");
+    }
+}
+
+/// Vues de bord trouvées par une chasse au hasard (2026-12-26), toutes rendues
+/// avec des pixels faux et le plus souvent sans avertissement : évasion au
+/// moment où la borne décolle (Burning Ship, Mandelbrot au dd), types non
+/// suivis (Pickover, Celtic Julia), pixels abandonnés au budget (Nova,
+/// Mandelbulb).
+#[test]
+fn hunted_edge_views_match_gmp() {
+    use FractalType::*;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (w, h) = (40u32, 24u32);
+    let all: Vec<usize> = (0..(w * h) as usize).collect();
+    for (ft, x, y, zoom, iters) in [
+        (BurningShip, "-0.7192778612017032020126139358", "-0.7921352316863572694723612719", "4.61168601842738790e18", 1000),
+        (BurningShip, "-0.10854059398388927", "-1.0684722379313218", "137438953472", 1000),
+        (Mandelbrot, "-0.4304655961839501", "-0.5748986439285488", "8796093022208", 2500),
+        (Nova, "-0.20985746383666992", "0.33553441365559894", "174762.66666666666", 2500),
+        (Mandelbulb, "-0.687623729914776", "-0.26589543401496485", "5726623061.333333", 2500),
+        (PickoverStalks, "-1.22802734375", "0.099609375", "170.66666666666666", 2500),
+        (CelticJulia, "0.3235802836657058", "0.6552937199066946", "366503875925.3333", 300),
+    ] {
+        let mut p = default_params_for_type(ft, w, h);
+        crate::fractal::ViewHp::from_center_and_zoom(x, y, zoom, w, h, 256).unwrap().write_to_params(&mut p);
+        p.iteration_max = iters;
+        let mut cache = None;
+        let out = crate::render::render_request(crate::render::RenderRequest::new(&p, &cancel), &mut cache).unwrap();
+        let judge = |bits: u32| {
+            let mut q = p.clone();
+            q.engine.precision_bits = bits;
+            gmp_pixels(&q, &GmpPointContext::new(&q), &cancel, &all).unwrap()
+        };
+        let (a, b) = (judge(2048), judge(3072));
+        assert!(a.iter().zip(&b).all(|(a, b)| a.1 == b.1), "{ft:?} : juge non convergé");
+        let wrong = b.iter().filter(|g| out.iterations[g.0] != g.1).count();
+        let distinct = b.iter().map(|g| g.1).collect::<std::collections::HashSet<_>>().len();
+        println!("{ft:?} {zoom} : {wrong} faux, {distinct} comptes");
+        assert!(distinct > 12 && wrong == 0, "{ft:?} {zoom} : {wrong} pixels faux, {distinct} comptes");
     }
 }
 

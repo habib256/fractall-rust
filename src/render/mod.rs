@@ -5,11 +5,13 @@ pub(crate) mod scalar_lanes;
 mod channel_replay;
 pub(crate) mod channels;
 pub mod escape_time;
+pub(crate) mod gmp_converge;
 pub mod output;
 pub mod planned;
 pub mod request;
 mod scalar_newton;
 pub mod scalar_phoenix;
+pub(crate) mod scalar_pickover;
 pub mod scalar_reliability;
 pub mod std_reliability;
 #[cfg(test)]

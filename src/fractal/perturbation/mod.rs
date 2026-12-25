@@ -90,7 +90,7 @@ use rayon::prelude::*;
 
 use crate::fractal::bytecode::compile_formula;
 use crate::fractal::bytecode::pixel_loop_gmp::iterate_pixel_gmp;
-use crate::fractal::gmp::{complex_from_xy, complex_to_complex64, iterate_formula_mpc, iterate_point_mpc, MpcParams};
+use crate::fractal::gmp::{complex_from_xy, complex_to_complex64, iterate_point_mpc, MpcParams};
 use crate::fractal::perturbation::compress::strip_orbit_arrays_for_compress;
 use crate::fractal::perturbation::delta::{bytecode_path_label, iterate_pixel_with_dd};
 use crate::fractal::perturbation::orbit::{
@@ -118,11 +118,6 @@ pub mod orbit_qd;
 mod correct_qd;
 pub(crate) mod long_stages;
 use correct_qd::qd_stage;
-
-/// Budget de la correction GMP pure des familles sans tier dd (Julia,
-/// Burning Ship, Tricorn) : Σ itérations des pixels non fiables (pondérée par
-/// la précision) ≤ cette fraction des itérations de la frame.
-const FAMILY_GMP_ITER_BUDGET: f64 = 0.05;
 
 /// Rapport du détecteur de fiabilité (G9.6) : ligne `[RELIABILITY]` (quand
 /// le suivi est actif et que les stats perturbation — `FRACTALL_PERTURB_STATS`,
@@ -639,54 +634,6 @@ fn reference_distance_px(params: &FractalParams, cache: &ReferenceOrbitCache) ->
 /// (pixel > ~1e-12), avec une décade de marge.
 pub(crate) const SHALLOW_DD_PIXEL: f64 = 1e-13;
 
-/// Seuil relatif de la borne dd à l'évasion sur une vue peu profonde.
-pub(crate) const SHALLOW_DD_ESCAPE_REL: f64 = 0.01;
-
-/// Détermination relative de l'évasion au tier dd, **active sur les vues peu
-/// profondes** : `Some(seuil)` si `pixel_size ≥ SHALLOW_DD_PIXEL`
-/// (`FRACTALL_DD_ESCAPE_SHALLOW=0` la coupe, une valeur la remplace).
-///
-/// Pourquoi : l'emballement (`E ≥ 1e30`) suppose une longue amplification
-/// chaotique après la perte de détermination. Près d'un point PARABOLIQUE
-/// l'erreur déplace le temps de transit du goulot et l'orbite s'évade
-/// quelques pas plus tard — la borne dd est alors comparable à |z| mais loin
-/// de 1e30. Trouvé par l'axe `wisdom` du harness (2026-11-19) : vallée des
-/// éléphants 1e7 à 60 000 itérations (le plafond que choisit la sonde
-/// automatique), 128×80 — 120 pixels faux (1,17 %) contre GMP pur (juge
-/// convergé 256 b ≡ 640 b) → 5 avec ce test, pour +3 % de temps.
-///
-/// Pourquoi seulement en vue peu profonde : sur le corpus profond le même
-/// test ne change AUCUN pixel et coûte jusqu'à ×2 (e227, mesuré le même
-/// jour à 128², seuil 0,01) — cf. `pixel_loop_dd::dd_escape_bound`, qui reste
-/// l'opt-in global. Ici l'orbite fait 256 b et le second essai sans BLA,
-/// puis le GMP par pixel, sont bon marché.
-pub(crate) fn shallow_dd_escape_rel(pixel_size: f64) -> Option<f64> {
-    static OVERRIDE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
-    let rel = *OVERRIDE.get_or_init(|| {
-        match std::env::var("FRACTALL_DD_ESCAPE_SHALLOW").ok().as_deref().map(str::trim) {
-            Some("0") | Some("off") | Some("false") => None,
-            Some(v) => Some(v.parse::<f64>().ok().filter(|x| *x > 0.0).unwrap_or(SHALLOW_DD_ESCAPE_REL)),
-            None => Some(SHALLOW_DD_ESCAPE_REL),
-        }
-    });
-    shallow_dd_escape_rel_for(pixel_size, rel)
-}
-
-/// Budget du qd DIRECT de la correction plein cadre d'une vue peu profonde :
-/// Σ itérations (comptes f64/dd, une estimation par défaut) des pixels
-/// au-delà du dd ≤ cette fraction des itérations de la frame. Le qd direct
-/// coûte un ordre de grandeur de plus qu'une itération de perturbation f64 :
-/// le budget borne la correction à quelques fois le rendu, pour des pixels
-/// qui sinon restaient FAUX (plafond qd 1 %, GMP 0,1 % des pixels). Éléphants
-/// 1e7, 60 000 it., `--algorithm perturbation`, 256×160 : 4,2 % de pixels
-/// faux → 0,015 %, 13,9 → 10,8 s (avec le dd direct).
-pub(crate) const SHALLOW_QD_ITER_BUDGET: f64 = 0.5;
-
-/// Décision déterministe (jamais en temps) du budget [`SHALLOW_QD_ITER_BUDGET`].
-pub(crate) fn shallow_direct_qd_allowed(pixel_iters: f64, frame_iters: f64) -> bool {
-    pixel_iters <= SHALLOW_QD_ITER_BUDGET * frame_iters
-}
-
 /// Correction d'une vue peu profonde par les étages directs : l'étage
 /// perturbation f64 tracée est-il sauté (pixels envoyés droit au dd direct) ?
 /// Oui quand la référence s'est ÉVADÉE avant le quart du plafond : passé son
@@ -721,14 +668,6 @@ fn shallow_direct_enabled() -> bool {
             Some("0") | Some("off") | Some("false")
         )
     })
-}
-
-fn shallow_dd_escape_rel_for(pixel_size: f64, rel: Option<f64>) -> Option<f64> {
-    if pixel_size.is_finite() && pixel_size >= SHALLOW_DD_PIXEL {
-        rel
-    } else {
-        None
-    }
 }
 
 fn correct_pixels_dd(
@@ -781,7 +720,6 @@ fn correct_pixels_dd(
     let limits = crate::fractal::bytecode::pixel_loop::PixelLoopLimits::from(&dd_params);
     let track_dd = track && crate::fractal::bytecode::reliability::reliability_tracks_dd();
     let runaway = crate::fractal::bytecode::reliability::reliability_runaway() as f32;
-    let shallow_rel = if track_dd { shallow_dd_escape_rel(effective_pixel_size(params)) } else { None };
     let t_bla = t1.elapsed();
     let t2 = Instant::now();
     let width = params.width.max(1) as usize;
@@ -834,18 +772,13 @@ fn correct_pixels_dd(
             ComplexDDExp { re, im }
         })
         .collect();
-    // Vue peu profonde : détermination RELATIVE de l'évasion (cf.
-    // `shallow_dd_escape_rel`).
-    let undetermined = |it: u32, z: Complex64, b: f32| {
-        shallow_rel.is_some_and(|rel| it < limits.iteration_max && b < runaway && (b as f64) >= rel * z.norm().max(1.0))
-    };
     use crate::fractal::bytecode::pixel_loop_dd as pdd;
     // Détecteur de fiabilité au niveau dd : un pixel dont la borne dd
     // s'emballe ENCORE (sensibilité > 106 b) est rendu « encore glitché » →
     // l'appelant le recalcule en qd / GMP.
     let results: Vec<(u32, Complex64, f32, bool)> = if track_dd && pdd::lanes::supported(orbit, &dcs, &limits) {
         let z_ref = pdd::lanes::plain_orbit(&orbit.z_ref_dd);
-        pdd::lanes::iterate(&z_ref, Some(&dd_table), &dcs, &limits, true, |r| undetermined(r.0, r.1, r.2))
+        pdd::lanes::iterate(&z_ref, Some(&dd_table), &dcs, &limits, true)
             .into_iter()
             .map(|(it, z, b)| (it, z, b, false))
             .collect()
@@ -856,22 +789,14 @@ fn correct_pixels_dd(
         // en dd).
         dcs.par_iter()
             .map(|&dc_dd| {
-                let run = |bla| {
-                    pdd::iterate_pixel_unified_ddexp_mandelbrot_tracked(
-                        orbit,
-                        bla,
-                        dc_dd,
-                        ComplexDDExp::ZERO,
-                        limits,
-                        track_dd,
-                    )
-                };
-                let (mut r, mut bound) = run(Some(&dd_table));
-                if undetermined(r.iteration, r.z_final, bound) {
-                    let (r2, b2) = run(None);
-                    bound = if undetermined(r2.iteration, r2.z_final, b2) { f32::INFINITY } else { b2 };
-                    r = r2;
-                }
+                let (r, bound) = pdd::iterate_pixel_unified_ddexp_mandelbrot_tracked(
+                    orbit,
+                    Some(&dd_table),
+                    dc_dd,
+                    ComplexDDExp::ZERO,
+                    limits,
+                    track_dd,
+                );
                 (r.iteration, r.z_final, bound, r.ref_exhausted)
             })
             .collect()
@@ -1068,9 +993,6 @@ pub fn recompute_pixels_cpu(
     }
     if !escalate.is_empty() {
         let prec = compute_perturbation_precision_bits(params);
-        let mut orbit_params = params.clone();
-        orbit_params.engine.precision_bits = prec;
-        let gmp_params = MpcParams::from_params(&orbit_params);
         let parse = |hp: &Option<String>, f: f64| match hp.as_deref().map(Float::parse) {
             Some(Ok(v)) => Float::with_val(prec, v),
             _ => Float::with_val(prec, f),
@@ -1088,19 +1010,17 @@ pub fn recompute_pixels_cpu(
             out.extend(fixed);
             escalate = rest;
         }
-        let t_gmp = Instant::now();
-        let n_gmp = escalate.len();
-        out.par_extend(escalate.par_iter().map(|&idx| {
-            let dc_gmp = dc_ctx.compute_dc(idx % width, idx / width);
-            let mut re = cx.clone();
-            re += dc_gmp.real();
-            let mut im = cy.clone();
-            im += dc_gmp.imag();
-            let (it, z) = iterate_point_mpc(&gmp_params, &complex_from_xy(prec, re, im));
-            (idx, it, complex_to_complex64(&z))
-        }));
-        if perf {
-            eprintln!("[RECOMPUTE] gmp px={} time={:.3}s", n_gmp, t_gmp.elapsed().as_secs_f64());
+        if !escalate.is_empty() {
+            let mut estimate = vec![1u32; width * params.height.max(1) as usize];
+            for r in &results {
+                estimate[r.0] = r.1;
+            }
+            let budget = crate::render::gmp_converge::budget();
+            if let Some(c) =
+                crate::render::gmp_converge::converge(params, &NEVER_CANCELLED, &escalate, &estimate, budget, true)
+            {
+                out.extend(c.values);
+            }
         }
     }
     out
@@ -2214,7 +2134,6 @@ pub fn render_perturbation_with_cache(
                             | crate::fractal::FractalType::Tricorn
                     ));
             if family_pure {
-                use crate::fractal::bytecode::reliability as rel;
                 // Étages DIRECTS d'abord (dd → td → virgule fixe) : ~10× moins
                 // chers que le GMP et vérifiés par leur borne. Le budget
                 // ci-dessous ne vaut que pour ce qu'ils refusent.
@@ -2240,31 +2159,9 @@ pub fn render_perturbation_with_cache(
                 } else {
                     family_rest = unreliable_indices.clone();
                 }
-                // Plafond : celui de l'escalade dd → GMP (0,1 % des pixels),
-                // OU un budget en ITÉRATIONS — le GMP est ici le PREMIER
-                // recours (pas de dd), et ces pixels coûtent leur compte f64 :
-                // Σ itérations des pixels non fiables, pondérée par la
-                // précision (coût GMP/itération ∝ bits au-delà de 256), ≤ 5 %
-                // des itérations de la frame. Mesuré Julia 96² 1e13 : 1,8 %
-                // de pixels flaggés, 2,3 % des itérations, correction 0,03 s
-                // pour une phase pixels de 0,03 s — tous les pixels faux
-                // (73) corrigés. Déterministe (aucune mesure de temps).
-                let prec_weight =
-                    (compute_perturbation_precision_bits(params) as f64 / 256.0).max(1.0);
-                let flagged_iters: f64 = family_rest
-                    .iter()
-                    .map(|&idx| iterations[idx] as f64)
-                    .sum::<f64>()
-                    * prec_weight;
-                let frame_iters: f64 = iterations.iter().map(|&n| n as f64).sum();
-                if family_rest.is_empty() {
-                    // Tout est garanti.
-                } else if rel::gmp_escalation_allowed(
-                    family_rest.len(),
-                    width * height,
-                    rel::reliability_gmp_max_fraction(),
-                ) || flagged_iters <= FAMILY_GMP_ITER_BUDGET * frame_iters
-                {
+                // Ce qu'ils refusent : GMP à précision croissante, s'il est
+                // abordable (`gmp_converge`).
+                if crate::render::gmp_converge::affordable(params, &family_rest, &iterations) {
                     pure_first.extend_from_slice(&family_rest);
                 } else {
                     eprintln!(
@@ -2361,12 +2258,8 @@ pub fn render_perturbation_with_cache(
         // Tier qd (~212 b, G14.1 h) AVANT le GMP : sous son propre plafond
         // déterministe ; ce qu'il rend fiable est réglé, le reste (borne qd
         // emballée, hors domaine) suit la politique GMP ci-dessous.
-        // Vue PEU PROFONDE : quad-double DIRECT d'abord, sous un budget en
-        // COÛT (itérations), pas en fraction de pixels — le plafond qd de 1 %
-        // des pixels est calibré pour le profond (orbites de millions
-        // d'itérations à 200+ bits) ; ici `c` tient dans 106 bits et le qd
-        // direct coûte ~4× moins que le GMP par itération (cf.
-        // `shallow_direct_qd_allowed`).
+        // Vue PEU PROFONDE : étages directs d'abord (`c` y tient dans 106 bits),
+        // bornés par le budget de travail commun.
         if !dd_unreliable.is_empty()
             && !params.engine.find_nucleus
             && effective_pixel_size(params) >= SHALLOW_DD_PIXEL
@@ -2375,9 +2268,7 @@ pub fn render_perturbation_with_cache(
             && shallow_direct_enabled()
         {
             if let Some(phase) = direct_dd_phase(params, true) {
-                let est: f64 = dd_unreliable.iter().map(|&i| iterations[i] as f64).sum();
-                let frame: f64 = iterations.iter().map(|&n| n as f64).sum();
-                if shallow_direct_qd_allowed(est, frame) {
+                {
                     let prec = compute_perturbation_precision_bits(params);
                     let parse = |hp: &Option<String>, f: f64| match hp.as_deref().map(Float::parse) {
                         Some(Ok(v)) => Float::with_val(prec, v),
@@ -2415,13 +2306,8 @@ pub fn render_perturbation_with_cache(
             dd_unreliable = qd_stage(params, &cache, cancel.as_ref(), dd_unreliable, width * height, &mut iterations, &mut zs)?;
         }
         if !dd_unreliable.is_empty() {
-            use crate::fractal::bytecode::reliability as rel;
             let frame_pixels = width * height;
-            if rel::gmp_escalation_allowed(
-                dd_unreliable.len(),
-                frame_pixels,
-                rel::reliability_gmp_max_fraction(),
-            ) {
+            if crate::render::gmp_converge::affordable(params, &dd_unreliable, &iterations) {
                 pure_first.extend_from_slice(&dd_unreliable);
             } else {
                 let best = correct_pixels_dd(
@@ -2567,51 +2453,17 @@ pub fn render_perturbation_with_cache(
                 }
             }
             if !escalate.is_empty() {
-                let gmp_params = MpcParams::from_params(&orbit_params);
-                let center_x_gmp = if let Some(ref cx_hp) = params.center_x_hp {
-                    match Float::parse(cx_hp) {
-                        Ok(parse_result) => Float::with_val(prec, parse_result),
-                        Err(_) => Float::with_val(prec, params.center_x),
-                    }
-                } else {
-                    Float::with_val(prec, params.center_x)
-                };
-                let center_y_gmp = if let Some(ref cy_hp) = params.center_y_hp {
-                    match Float::parse(cy_hp) {
-                        Ok(parse_result) => Float::with_val(prec, parse_result),
-                        Err(_) => Float::with_val(prec, params.center_y),
-                    }
-                } else {
-                    Float::with_val(prec, params.center_y)
-                };
-                let hybrid = crate::fractal::bytecode::hybrid_formula(params);
-                let pure_corrections: Vec<_> = escalate
-                    .par_iter()
-                    .map(|&idx| {
-                        if cancel.load(Ordering::Relaxed) {
-                            return (idx, 0, Complex64::new(0.0, 0.0));
-                        }
-                        let i = (idx as u32 % width_u32) as usize;
-                        let j = (idx as u32 / width_u32) as usize;
-                        let dc_gmp = dc_ctx.compute_dc(i, j);
-                        let mut z_pixel_re = center_x_gmp.clone();
-                        z_pixel_re += dc_gmp.real();
-                        let mut z_pixel_im = center_y_gmp.clone();
-                        z_pixel_im += dc_gmp.imag();
-                        let z_pixel = complex_from_xy(prec, z_pixel_re, z_pixel_im);
-                        let (iter_val, z_final) = match hybrid.as_ref() {
-                            Some(f) => iterate_formula_mpc(&gmp_params, f, &z_pixel),
-                            None => iterate_point_mpc(&gmp_params, &z_pixel),
-                        };
-                        (idx, iter_val, complex_to_complex64(&z_final))
-                    })
-                    .collect();
-                if cancel.load(Ordering::Relaxed) {
-                    return None;
-                }
-                for (idx, iter_val, z_final) in pure_corrections {
+                let budget = crate::render::gmp_converge::budget();
+                let done = crate::render::gmp_converge::converge(params, cancel, &escalate, &iterations, budget, true)?;
+                for (idx, iter_val, z_final) in done.values {
                     iterations[idx] = iter_val;
                     zs[idx] = z_final;
+                }
+                if done.left > 0 {
+                    eprintln!(
+                        "[RELIABILITY] {} pixels not guaranteed (type {:?}) — over the work budget; lower --iterations, or set FRACTALL_DIRECT_WORK_BUDGET=inf",
+                        done.left, params.fractal_type
+                    );
                 }
             }
                     if perf_enabled() {
@@ -3249,22 +3101,6 @@ mod tests {
             "zoom continu (cache réutilisé) diverge du rendu frais : {ndiff}/{} px",
             it_reuse.len()
         );
-    }
-
-    /// Le test d'évasion relatif du tier dd n'est actif qu'en vue peu
-    /// profonde : le corpus profond (e227 : 0 pixel changé, ×2 en temps)
-    /// garde le critère d'emballement seul.
-    #[test]
-    fn shallow_dd_escape_test_is_scoped_by_pixel_size() {
-        use super::{shallow_dd_escape_rel_for, SHALLOW_DD_ESCAPE_REL, SHALLOW_DD_PIXEL};
-        let on = Some(SHALLOW_DD_ESCAPE_REL);
-        assert_eq!(shallow_dd_escape_rel_for(4e-7 / 128.0, on), on);
-        assert_eq!(shallow_dd_escape_rel_for(SHALLOW_DD_PIXEL, on), on);
-        assert_eq!(shallow_dd_escape_rel_for(1e-20, on), None);
-        assert_eq!(shallow_dd_escape_rel_for(1e-230, on), None);
-        assert_eq!(shallow_dd_escape_rel_for(0.0, on), None);
-        assert_eq!(shallow_dd_escape_rel_for(f64::NAN, on), None);
-        assert_eq!(shallow_dd_escape_rel_for(1e-9, None), None, "interrupteur coupé");
     }
 
     /// Verrou du décalage centre − référence dans la CORRECTION dd (G10.2 ×

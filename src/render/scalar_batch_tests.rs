@@ -1,7 +1,6 @@
 use super::*;
 use crate::fractal::cycle::FORCE_OFF;
 use crate::fractal::default_params_for_type;
-use crate::fractal::iterations::iterate_point;
 
 const TYPES: [FractalType; 14] = [
     FractalType::MandelbrotSin,
@@ -60,19 +59,9 @@ fn views(ft: FractalType) -> Vec<(FractalParams, Vec<Complex64>)> {
         .collect()
 }
 
-/// Référence scalaire d'un point (type suivi ou non).
-fn reference(p: &FractalParams, c: Complex64) -> (u32, Complex64, bool) {
-    if p.fractal_type == FractalType::PickoverStalks {
-        let r = iterate_point(p, c);
-        (r.iteration, r.z, false)
-    } else {
-        sr::iterate_tracked(p, c)
-    }
-}
-
 fn assert_same(p: &FractalParams, pts: &[Complex64], got: &[(u32, Complex64, bool)], what: &str) {
     for (n, (&c, g)) in pts.iter().zip(got).enumerate() {
-        let r = reference(p, c);
+        let r = sr::iterate_tracked(p, c);
         let ctx = format!("{:?} {what} point {n} {c}", p.fractal_type);
         assert_eq!((g.0, g.2), (r.0, r.2), "{ctx}");
         assert_eq!(g.1.re.to_bits(), r.1.re.to_bits(), "{ctx} : {} ≠ {}", g.1, r.1);
@@ -105,7 +94,7 @@ fn batch_matches_scalar_loops_bit_for_bit() {
         }
         // Anti-vacuité.
         assert!(distinct.len() > 8, "{ft:?} : {} comptes distincts", distinct.len());
-        if !matches!(ft, FractalType::PickoverStalks | FractalType::MultibrotJulia) {
+        if ft != FractalType::MultibrotJulia {
             assert!(flagged > 0, "{ft:?} : aucun pixel signalé");
         }
     }
@@ -132,7 +121,7 @@ fn batch_matches_scalar_loops_on_degenerate_points() {
             p.seed = seed;
             let got = iterate(&p, &pts);
             for (&c, g) in pts.iter().zip(&got) {
-                let r = reference(&p, c);
+                let r = sr::iterate_tracked(&p, c);
                 // NaN : la charge utile (signe compris) n'est pas spécifiée.
                 let same = |a: f64, b: f64| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
                 assert!(

@@ -1264,7 +1264,7 @@ fn default_interior_threshold() -> f64 { 0.001 }
 impl FractalParams {
     /// Formule GÉNÉRIQUE active : hybride multi-phase (`hybrid_phases`) OU
     /// formule opcodes F3 (`hybrid_opcodes`). Prédicat UNIQUE pour tous les
-    /// gates « pas z²+c hardcodé » (fast-path dd, atom-domain z²+c, Brent,
+    /// gates « pas z²+c hardcodé » (atom-domain z²+c, Brent,
     /// harmonic, GMP per-pixel `iterate_point_mpc`, GPU, série Taylor…) :
     /// une formule opcodes MÊME mono-phase peut contenir rot/abs/neg — aucun
     /// chemin spécialisé Mandelbrot ne doit s'y appliquer.

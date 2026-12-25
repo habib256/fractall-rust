@@ -148,10 +148,12 @@ fn light_tracker_matches_reference_bit_for_bit() {
                 "{stem} {dc:?} borne"
             );
             nonzero += (new.trk.err.mantissa != 0.0) as u32;
-            flagged += (crate::fractal::perturbation::delta::escape_undetermined(
+            flagged += (crate::fractal::perturbation::delta::exit_undetermined(
                 old.trk.error_bound(),
                 ro.z_final,
+                num_complex::Complex64::new(0.0, 0.0),
                 g.limits.bailout,
+                crate::fractal::bytecode::interp_batch::PhaseShape::SQUARE,
             ) >= crate::fractal::bytecode::reliability::reliability_runaway() as f32)
                 as u32;
         }
@@ -383,7 +385,13 @@ fn check_grid(stem: &str, w: u32, step: usize) -> (u32, u32, u32, ScaledStats) {
                 && ((bg - br).abs() <= 1e-9 * br.abs() || tg.err.exponent > 900);
             assert!(close, "tracé ({i},{j}) borne {:?} vs {:?}", tg.err, tr.err);
             let flag = |b: f32, z| {
-                crate::fractal::perturbation::delta::escape_undetermined(b, z, limits.bailout)
+                crate::fractal::perturbation::delta::exit_undetermined(
+                    b,
+                    z,
+                    num_complex::Complex64::new(0.0, 0.0),
+                    limits.bailout,
+                    crate::fractal::bytecode::interp_batch::PhaseShape::SQUARE,
+                )
                     >= crate::fractal::bytecode::reliability::reliability_runaway() as f32
             };
             let f_ref = flag(tr.error_bound(), rt.z_final);

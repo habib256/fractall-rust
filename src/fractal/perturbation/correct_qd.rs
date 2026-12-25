@@ -72,7 +72,7 @@ pub(super) fn correct_pixels_qd(
             let dc_q = ComplexQd::from_complex(&dc_s, &mut scratch);
             let (r, bound) =
                 iterate_pixel_qd_mandelbrot(orbit, &zq.z, dc_q, s, zq.prec, limits, true);
-            // Même critère d'évasion relatif (opt-in) que le dd.
+            // Même critère d'évasion relatif que le dd.
             let bound = if r.iteration < limits.iteration_max {
                 crate::fractal::bytecode::pixel_loop_dd::dd_escape_bound(bound, r.z_final)
             } else {
@@ -118,7 +118,8 @@ pub(super) fn qd_stage(
         || params.seed.re != 0.0
         || params.seed.im != 0.0
         || !q::qd_enabled()
-        || !q::qd_escalation_allowed(unreliable.len(), frame_pixels, q::qd_max_fraction())
+        || !(q::qd_escalation_allowed(unreliable.len(), frame_pixels, q::qd_max_fraction())
+            || crate::render::gmp_converge::affordable(params, &unreliable, iterations))
     {
         return Some(unreliable);
     }

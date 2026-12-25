@@ -21,9 +21,8 @@
 //!    recalculé depuis le centre HP), ~10× moins chère que le GMP ;
 //! 3. ce que le double-double ne garantit pas : **quad-double** tracé
 //!    ([`scalar_qd`](crate::render::scalar_qd), 2026-11-20 — Sin et Magnet en
-//!    voies vectorielles, [`scalar_lanes`](crate::render::scalar_lanes)),
-//!    seulement si le GMP aurait tourné ([`gmp_would_run`]) ;
-//! 4. le reste : GMP pur sous le budget du path standard
+//!    voies vectorielles, [`scalar_lanes`](crate::render::scalar_lanes)) ;
+//! 4. le reste : GMP à précision croissante sous le budget de travail
 //!    (`std_reliability::correct_std_pixels`, `GmpCapped`).
 //!
 //! Étendre à un autre type = sa boucle tracée f64 + double-double et une
@@ -160,6 +159,7 @@ fn plan_for(params: &FractalParams, mode: ReliabilityMode, scope_off: bool) -> O
             | FractalType::AlphaMandelbrotJulia
             | FractalType::Newton
             | FractalType::Nova
+            | FractalType::PickoverStalks
     ) {
         return None;
     }
@@ -228,6 +228,13 @@ pub fn iterate_tracked(params: &FractalParams, z_pixel: Complex64) -> (u32, Comp
         FractalType::Nova => {
             scalar_newton::nova_f64(z_pixel, pixel_error(params, z_pixel), params.iteration_max, params.bailout)
         }
+        FractalType::PickoverStalks => crate::render::scalar_pickover::pickover_f64(
+            params.seed,
+            z_pixel,
+            pixel_error(params, z_pixel),
+            params.iteration_max,
+            params.bailout,
+        ),
         FractalType::Mandelbulb => mandelbulb_f64(
             params.seed,
             z_pixel,
@@ -1210,6 +1217,7 @@ fn dd_stage(params: &FractalParams, points: &[(Dd, Dd)]) -> Option<Vec<(u32, Com
         }
         // État à deux composantes (z, y) : étage dédié (`scalar_phoenix`).
         FractalType::Phoenix => Some(crate::render::scalar_phoenix::dd_stage(points, n, r)),
+        FractalType::PickoverStalks => Some(crate::render::scalar_pickover::dd_stage(params.seed, points, n, r)),
         _ => None,
     }
 }
@@ -1221,20 +1229,6 @@ fn parse_at(prec: u32, hp: &Option<String>, f: f64) -> Float {
         _ => Float::with_val(prec, f),
     }
 }
-
-/// La correction `GmpCapped` de `std_reliability::correct_std_pixels`
-/// recalculerait-elle ces pixels ? (Plafond en pixels OU budget de 5 % des
-/// itérations de la frame — mêmes règles, sur les comptes f64 courants.)
-fn gmp_would_run(rest: &[usize], iterations: &[u32]) -> bool {
-    let rest_iters: f64 = rest.iter().map(|&i| iterations[i] as f64).sum();
-    let frame_iters: f64 = iterations.iter().map(|&n| n as f64).sum();
-    rel::gmp_escalation_allowed(rest.len(), iterations.len(), rel::reliability_gmp_max_fraction())
-        || rest_iters <= STD_GMP_ITER_BUDGET * frame_iters
-}
-
-/// Copie de `std_reliability::STD_GMP_ITER_BUDGET` (privée là-bas) : à
-/// garder égale.
-const STD_GMP_ITER_BUDGET: f64 = 0.05;
 
 /// `FRACTALL_SCALAR_QD=0` : pas d'étage quad-double (pixels au-delà du dd
 /// droit au GMP pur — A/B). Lu une fois.
@@ -1319,7 +1313,7 @@ pub fn correct(
                 t.elapsed().as_secs_f64()
             );
         }
-        if !crate::render::std_reliability::deep_view(params) && !gmp_would_run(&rest, iterations) {
+        if !rest.is_empty() && !crate::render::std_reliability::deep_view(params) {
             eprintln!(
                 "[RELIABILITY-SCALAR] {} unreliable pixels ({:.2} %) left at their f64 value (type {:?}) — over the work budget; lower --iterations, or set FRACTALL_DIRECT_WORK_BUDGET=inf to correct them all",
                 rest.len(),
@@ -1330,15 +1324,8 @@ pub fn correct(
         }
     }
     // Étage quad-double : ce que le dd ne détermine pas (cf. `scalar_qd`).
-    // Point exact recalculé à la précision de l'étage GMP qui suit. Il ne
-    // remplace QUE du GMP : il ne tourne que si le GMP aurait tourné (même
-    // plafond que `correct_std_pixels`, `GmpCapped`). Bord Barnsley
-    // Mandelbrot (CHAOS, 97 % de pixels au-delà du dd, GMP hors budget) :
-    // (Vue profonde : le GMP y est sans budget, l'étage est toujours utile.)
-    // sans ce garde le qd coûtait 0,8 → 2,5 s pour des pixels qui restent
-    // ensuite en f64 et ne changeait rien de garanti.
-    if !rest.is_empty() && scalar_qd_enabled()
-        && (crate::render::std_reliability::deep_view(params) || gmp_would_run(&rest, iterations)) {
+    // Point exact recalculé à la précision de l'étage GMP qui suit.
+    if !rest.is_empty() && scalar_qd_enabled() {
         let qprec = prec.max(GMP_FLOOR_BITS);
         let qcx = parse_at(qprec, &params.center_x_hp, params.center_x);
         let qcy = parse_at(qprec, &params.center_y_hp, params.center_y);
@@ -1416,7 +1403,6 @@ pub fn correct(
         } else {
             params
         };
-        let runs = crate::render::std_reliability::deep_view(params) || gmp_would_run(&rest, iterations);
         crate::render::std_reliability::correct_std_pixels(
             gmp_params,
             crate::render::std_reliability::StdCorrection::GmpCapped,
@@ -1425,97 +1411,6 @@ pub fn correct(
             iterations,
             zs,
         )?;
-        if runs {
-            raise_barnsley_precision(gmp_params, cancel, rest, iterations, zs)?;
-        }
-    }
-    Some(())
-}
-
-/// Budget de travail de [`raise_barnsley_precision`], en itérations GMP 256 b
-/// (~100 ns) : ~400 s·cœur. Aucune limite de PRÉCISION : un pixel isolé a les
-/// bits que son compte exige, si nombreux soient-ils.
-const BARNSLEY_WORK_BUDGET: f64 = 4e9;
-
-/// Barnsley : refait les pixels rendus par le GMP avec trop peu de bits.
-///
-/// La carte `z' = (z ∓ 1)·c` est affine par morceaux : une erreur y croît
-/// d'exactement |c| par pas. Un pixel sorti au pas `n` exige donc
-/// `n·log2|c|` bits, plus 80 de marge (arrondis cumulés, et tests
-/// `Re z ≥ 0` et d'évasion à moins de ~2⁻⁶⁰ du seuil) ; sinon il est refait
-/// au palier qui couvre `n`, jusqu'à ce que son PROPRE compte soit couvert.
-/// Les pixels les moins chers passent d'abord ; budget épuisé, les autres
-/// gardent leur valeur, avec un avertissement.
-fn raise_barnsley_precision(
-    params: &FractalParams,
-    cancel: &AtomicBool,
-    mut pixels: Vec<usize>,
-    iterations: &mut [u32],
-    zs: &mut [Complex64],
-) -> Option<()> {
-    let julia = match params.fractal_type {
-        FractalType::BarnsleyJulia => true,
-        FractalType::BarnsleyMandelbrot => false,
-        _ => return Some(()),
-    };
-    // |c| : la graine, ou le pixel — constant à 1e-13 près en vue profonde,
-    // majoré par la vue entière sinon.
-    let c = if julia {
-        params.seed.norm()
-    } else {
-        Complex64::new(params.center_x, params.center_y).norm() + 0.5 * params.span_x.hypot(params.span_y)
-    };
-    let growth = c.max(1.0).log2() * (1.0 + 1e-12);
-    let need = |n: u32| 80.0 + n as f64 * growth;
-    let mut bits = compute_perturbation_precision_bits(params).max(GMP_FLOOR_BITS);
-    let mut budget = BARNSLEY_WORK_BUDGET;
-    let mut left = 0usize;
-    loop {
-        pixels.retain(|&i| need(iterations[i]) > bits as f64);
-        if pixels.is_empty() || bits == u32::MAX {
-            break;
-        }
-        bits = bits.saturating_mul(2);
-        // Chaque pixel va droit au palier qui couvre son compte.
-        let mut now: Vec<usize> =
-            pixels.iter().copied().filter(|&i| need(iterations[i]) <= bits as f64).collect();
-        if now.is_empty() {
-            continue;
-        }
-        now.sort_unstable_by_key(|&i| (iterations[i], i));
-        let weight = (bits as f64 / 256.0).powf(1.5);
-        let fits = now
-            .iter()
-            .take_while(|&&i| {
-                budget -= iterations[i] as f64 * weight;
-                budget >= 0.0
-            })
-            .count();
-        if fits < now.len() {
-            left = pixels.len() - fits;
-        }
-        now.truncate(fits);
-        let mut gp = params.clone();
-        gp.engine.precision_bits = bits;
-        crate::render::std_reliability::correct_std_pixels(
-            &gp,
-            crate::render::std_reliability::StdCorrection::GmpCapped,
-            cancel,
-            &now,
-            iterations,
-            zs,
-        )?;
-        if left > 0 {
-            break;
-        }
-    }
-    if left > 0 {
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| {
-            eprintln!(
-                "[RELIABILITY-SCALAR] {left} Barnsley pixels need more than {bits} bits and exceed the work budget: best-effort GMP value kept"
-            )
-        });
     }
     Some(())
 }

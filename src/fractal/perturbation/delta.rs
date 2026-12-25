@@ -1,3 +1,4 @@
+use crate::fractal::bytecode::interp_batch::PhaseShape;
 use num_complex::Complex64;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -34,8 +35,8 @@ fn adaptive_batch_size(power: f64) -> u32 {
 /// (`FRACTALL_ATOM_PERIOD=0` force OFF pour debug/comparaison). Const pour la
 /// durée du process (lu une fois). Mandelbrot uniquement, dès que la
 /// perturbation est le path réel (`ATOM_PERIOD_PIXEL_SIZE_THRESHOLD`).
-/// Deep (>1e280) : path HP ComplexExp + BLA FloatExp. Mid-range (1e13–1e280,
-/// hors fast-path dd ≤96 b) : réf tronquée cyclée par rebase-at-end du pixel
+/// Deep (>1e280) : path HP ComplexExp + BLA FloatExp. Mid-range (1e13–1e280) :
+/// réf tronquée cyclée par rebase-at-end du pixel
 /// loop f64 (`ReferenceOrbit::atom_truncated`, extension 2026-07-12, G2).
 ///
 /// **Pourquoi ON par défaut** (validation corpus 2026-07-11 vs F3 EXR) : le path
@@ -607,7 +608,7 @@ impl DdLanesFrame {
         use crate::fractal::bytecode::pixel_loop_dd as pdd;
         let table = self.entry.dd_table.as_ref();
         if pdd::lanes::supported(ref_orbit, dcs, &self.limits) {
-            return pdd::lanes::iterate(&self.z_ref, table, dcs, &self.limits, false, |_| false);
+            return pdd::lanes::iterate(&self.z_ref, table, dcs, &self.limits, false);
         }
         dcs.iter()
             .map(|&dc| {
@@ -757,41 +758,43 @@ pub(crate) fn harmonic_entry_active(params: &FractalParams, orbit: &ReferenceOrb
         .unwrap_or(false)
 }
 
-/// Epsilon de la table BLA FloatExp du tier exp (cf. son build) — 2⁻⁵³.
-/// Critère de DÉTERMINATION de l'évasion (complète l'emballement) : le compte
-/// d'itération n'est fixé par l'arithmétique que si `|z_final|` reste du MÊME
-/// côté du rayon d'évasion à la borne `E` près. Une borne qui n'a pas eu le
-/// temps de s'emballer (le pixel s'évade dès que E ~ |z|) passait sinon pour
-/// fiable : mesuré tier exp (wfs_mb 96², 2 pixels faux à borne 1..1e30).
-/// Renvoie `+∞` (non fiable) si `E ≥ ||z_final| − R|`, la borne sinon.
+/// Détermination de l'évasion aux tiers f64 et exp : le compte n'est sûr que si `|z_n|`
+/// ET `|z_{n−1}|` restent du même côté de `R` à leur borne d'erreur près. Le
+/// pas précédent se relit par `κ·|z_{n−1}|^d = |z_n − c|` (`shape` : la phase
+/// du dernier pas ; un pliage ou une conjugaison conserve le module) et son
+/// erreur vaut `E / dκ|z_{n−1}|^(d−1)` : resté juste SOUS le cercle, il fait
+/// sortir un pas trop tard.
+///
+/// L'emballement seul (1e30) ne voit pas un pixel qui s'évade quand sa borne
+/// décolle : une à cinq itérations d'écart sur ~3 % des vues de bord Burning
+/// Ship profondes, sans avertissement (chasse du 2026-12-26). Coût : +5 à
+/// +10 %. `FRACTALL_F64_MARGIN=0` ne garde que la bande [`CIRCLE_BAND`].
 #[inline]
-pub(crate) fn escape_undetermined(bound: f32, z_final: Complex64, bailout: f64) -> f32 {
+pub(crate) fn exit_undetermined(
+    bound: f32,
+    z_final: Complex64,
+    c: Complex64,
+    bailout: f64,
+    shape: PhaseShape,
+) -> f32 {
     let e = bound as f64;
-    let margin = (z_final.norm() - bailout).abs();
-    if e.is_finite() && e >= margin {
+    if !e.is_finite() {
+        return bound;
+    }
+    let e = if f64_escape_margin_enabled() { MARGIN_SAFETY * e } else { e.min(CIRCLE_BAND) };
+    let power = (z_final - c).norm() / shape.scale;
+    let before = if shape.degree == 2 { power.sqrt() } else { power.powf(1.0 / shape.degree as f64) };
+    let slope = shape.degree as f64 * shape.scale * power / before;
+    let at = |r: f64, e: f64| (r - bailout).abs() <= e + 1e-14 * bailout;
+    if at(z_final.norm(), e) || at(before, e / slope.max(1.0)) {
         f32::INFINITY
     } else {
         bound
     }
 }
 
-/// Vue traversée par le cercle d'évasion : `|z|` y diffère de `R` de moins que
-/// l'arrondi f64, et le compte est faux d'une unité sur la moitié des pixels
-/// (Burning Ship 1e24). Version de [`escape_undetermined`] limitée aux
-/// `CIRCLE_BAND` autour de `R` : le test complet signale aussi les bords
-/// chaotiques, où `E` surestime (+75 à +195 %, opt-in `FRACTALL_F64_MARGIN`) ;
-/// celle-ci ne touche presque aucun pixel d'une vue structurée. Juge le pas de
-/// sortie ET le précédent, relu par `|z_{n−1}|² = |z_n − c|` (un pliage ou une
-/// conjugaison conserve le module) : resté juste SOUS le cercle, il sort un pas
-/// trop tard.
-#[inline]
-pub(crate) fn circle_undetermined(bound: f32, z_final: Complex64, c: Complex64, bailout: f64) -> f32 {
-    if bound.is_finite() && on_escape_circle((bound as f64).min(CIRCLE_BAND), z_final, c, bailout) {
-        f32::INFINITY
-    } else {
-        bound
-    }
-}
+/// La borne est du premier ordre : juste à un petit facteur près.
+const MARGIN_SAFETY: f64 = 4.0;
 
 pub(crate) const CIRCLE_BAND: f64 = 1e-9;
 
@@ -965,8 +968,9 @@ fn try_bytecode_unified_path(
                         EXP_BLA_EPSILON,
                     )
                 };
+                let c = c_ref + dc.to_complex64_approx();
                 error_bound =
-                    escape_undetermined(tracker.error_bound(), res_exp.z_final, params.bailout);
+                    exit_undetermined(tracker.error_bound(), res_exp.z_final, c, params.bailout, PhaseShape::SQUARE);
                 return Some(crate::fractal::bytecode::pixel_loop::UnifiedPixelResult {
                     iteration: res_exp.iteration,
                     z_final: res_exp.z_final,
@@ -1091,7 +1095,11 @@ fn try_bytecode_unified_path(
                         F64_BLA_EPSILON_PIXEL,
                     )
                 {
-                    error_bound = escape_undetermined(tracker.error_bound(), res.z_final, params.bailout);
+                    // Phase du DERNIER pas : c'est elle qui relie `z_n` à `z_{n−1}`.
+                    let last = &formula.phases[res.iteration.saturating_sub(1) as usize % formula.phases.len()];
+                    let shape = crate::fractal::bytecode::interp_batch::phase_shape(last).unwrap_or(PhaseShape::SQUARE);
+                    error_bound =
+                        exit_undetermined(tracker.error_bound(), res.z_final, c_ref + dc_approx, params.bailout, shape);
                     return Some(res);
                 }
             }
@@ -1153,7 +1161,8 @@ fn try_bytecode_unified_path(
                             params.bailout,
                             params.perturbation.max_perturb_iterations,
                         );
-                    error_bound = tracker.error_bound();
+                    let c = c_ref + dc_approx;
+                    error_bound = exit_undetermined(tracker.error_bound(), res.z_final, c, params.bailout, PhaseShape::SQUARE);
                     return Some(res);
                 }
                 return Some(
@@ -1210,12 +1219,8 @@ fn try_bytecode_unified_path(
                     crate::fractal::bytecode::pixel_loop::PixelLoopLimits::from(params),
                     F64_BLA_EPSILON_PIXEL,
                 );
-            error_bound = if f64_escape_margin_enabled() {
-                escape_undetermined(tracker.error_bound(), res.z_final, params.bailout)
-            } else {
-                // (Cercle d'évasion : `settle_circle_pixels`, en fin de rendu.)
-                tracker.error_bound()
-            };
+            let c = c_ref + dc_approx;
+            error_bound = exit_undetermined(tracker.error_bound(), res.z_final, c, params.bailout, PhaseShape::SQUARE);
             return Some(res);
         }
 
@@ -1245,16 +1250,8 @@ fn try_bytecode_unified_path(
                     F64_BLA_EPSILON_PIXEL,
                 )
             {
-                error_bound = if f64_escape_margin_enabled() {
-                    escape_undetermined(tracker.error_bound(), res.z_final, params.bailout)
-                } else {
-                    let c = if is_julia {
-                        params.seed
-                    } else {
-                        Complex64::new(params.center_x, params.center_y)
-                    };
-                    circle_undetermined(tracker.error_bound(), res.z_final, c, params.bailout)
-                };
+                let c = if is_julia { params.seed } else { c_ref + dc_approx };
+                error_bound = exit_undetermined(tracker.error_bound(), res.z_final, c, params.bailout, PhaseShape::SQUARE);
                 return Some(res);
             }
         }
@@ -1376,7 +1373,7 @@ fn family_scope(raw: Option<&str>) -> (bool, bool, bool) {
 
 fn f64_escape_margin_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FRACTALL_F64_MARGIN").is_some())
+    *ON.get_or_init(|| std::env::var("FRACTALL_F64_MARGIN").map_or(true, |v| v.trim() != "0"))
 }
 
 fn rebase_stride() -> u32 {
@@ -3307,16 +3304,26 @@ mod tests {
     /// Une borne qui chevauche le rayon d'évasion rend le compte INDÉTERMINÉ,
     /// même loin de l'emballement (wfs_mb exp : 2 pixels faux à borne finie).
     #[test]
-    fn escape_undetermined_when_bound_straddles_bailout() {
-        let r = 25.0;
-        // évadé de justesse : |z| = 26, borne 2 ⇒ indéterminé
-        assert!(escape_undetermined(2.0, Complex64::new(26.0, 0.0), r).is_infinite());
-        // évadé franchement : borne 0,5 < 1 ⇒ conservée
-        assert_eq!(escape_undetermined(0.5, Complex64::new(26.0, 0.0), r), 0.5);
-        // non évadé mais tout près : |z| = 24,8, borne 0,5 ⇒ indéterminé
-        assert!(escape_undetermined(0.5, Complex64::new(24.8, 0.0), r).is_infinite());
-        // borne déjà infinie : inchangée
-        assert!(escape_undetermined(f32::INFINITY, Complex64::new(100.0, 0.0), r).is_infinite());
+    fn exit_undetermined_when_bound_straddles_bailout() {
+        let flag = |e: f32, z: f64, c: f64, shape| {
+            exit_undetermined(e, Complex64::new(z, 0.0), Complex64::new(c, 0.0), 25.0, shape).is_infinite()
+        };
+        let sq = PhaseShape::SQUARE;
+        // Évadé de justesse, borne 2 ; franchement, borne 0,2 (× 4 < 1).
+        assert!(flag(2.0, 26.0, 0.0, sq));
+        assert!(!flag(0.2, 26.0, 0.0, sq));
+        // Non évadé mais tout près ; borne déjà infinie.
+        assert!(flag(0.5, 24.8, 0.0, sq));
+        assert!(flag(f32::INFINITY, 100.0, 0.0, sq));
+        // Pas PRÉCÉDENT juste sous le cercle : |z_{n−1}| = 24,999, erreur E / 2|z_{n−1}|.
+        let z = 24.999f64 * 24.999 + 0.5;
+        assert!(flag(0.02, z, 0.5, sq));
+        assert!(!flag(0.002, z, 0.5, sq));
+        // Même chose au degré 3.
+        let cube = PhaseShape { degree: 3, scale: 1.0, products: 2 };
+        let z = 24.999f64.powi(3) + 0.5;
+        assert!(flag(1.0, z, 0.5, cube));
+        assert!(!flag(0.1, z, 0.5, cube));
     }
 
     #[test]

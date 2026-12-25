@@ -8,11 +8,9 @@
 //! puis arrondis en qd. Jamais d'orbite GMP complète recalculée quand ces
 //! points existent.
 //!
-//! Repli (orbite sans points de contrôle : fast-path dd ≤ 96 b, capture
-//! eager `FRACTALL_LAZY_LO=0`, frame dd) : orbite GMP séquentielle de même
-//! longueur à `max(précision, QD_MIN_ORBIT_PREC)` bits. Le fast-path dd itère
-//! la référence EN dd : une orbite à ~106 b n'a pas la fidélité qu'exige un
-//! pixel qd (le pixel hérite de l'arrondi de la référence à chaque pas).
+//! Repli (orbite sans points de contrôle : capture eager
+//! `FRACTALL_LAZY_LO=0`, frame dd) : orbite GMP séquentielle de même longueur
+//! à `max(précision, QD_MIN_ORBIT_PREC)` bits.
 
 use rayon::prelude::*;
 use rug::{Complex, Float};

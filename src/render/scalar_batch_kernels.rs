@@ -9,6 +9,7 @@ use crate::fractal::bytecode::direct_simd::V;
 use crate::fractal::{FractalParams, FractalType};
 use crate::render::scalar_newton as nw;
 use crate::render::scalar_phoenix as ph;
+use crate::render::scalar_pickover::{undetermined, LOST};
 use crate::render::scalar_reliability::{
     self as sr, E_MAX, E_MAX_NL, MB_FLOOR, SIN_FLOOR, SPLIT_X, SPLIT_Y, U64,
 };
@@ -435,11 +436,6 @@ impl<const L: usize> Kernel<L> for Phoenix<'_> {
 }
 
 /// `iterations::iterate_point` d'un type non suivi.
-fn untracked(p: &FractalParams, c: Complex64) -> (u32, Complex64, bool) {
-    let r = crate::fractal::iterations::iterate_point(p, c);
-    (r.iteration, r.z, false)
-}
-
 /// `iterations::nova` (p = 3). `p` = le pixel.
 #[derive(Clone, Copy)]
 struct Nova<'a>(&'a FractalParams);
@@ -521,29 +517,42 @@ impl<const L: usize> Kernel<L> for Pickover<'_> {
         s.zr.0[l] = self.0.seed.re;
         s.zi.0[l] = self.0.seed.im;
         s.n2.0[l] = self.0.seed.norm_sqr();
+        s.e.0[l] = 0.0;
         s.p[0].0[l] = c.re;
         s.p[1].0[l] = c.im;
-        s.x[0].0[l] = 1e10;
+        s.p[2].0[l] = sr::pixel_error(self.0, c) + 2.0 * U64 * (c.re.abs() + c.im.abs());
+        for x in &mut s.x[..3] {
+            x.0[l] = 1e10;
+        }
     }
     #[inline(always)]
     fn step(&self, s: &mut St<L>) -> (M<L>, M<L>) {
         let (qr, qi) = csqr(s.zr, s.zi);
         s.zr = qr + s.p[0];
         s.zi = qi + s.p[1];
+        let e = s.e * (k(2.0) * s.n2.sqrt() + s.e) + (k(2.0 * U64) * s.n2 + s.p[2]);
+        s.e = e;
         s.n2 = norm2(s.zr, s.zi);
         // Une composante NaN : `f64::min` rend l'autre — l'ordre des deux
         // sélections fait de même sur les seules sorties non finies.
-        let (a, b, m) = (s.zr.abs(), s.zi.abs(), s.x[0]);
-        let m = select(lt(a, m), a, m);
-        s.x[0] = select(lt(b, m), b, m);
+        let (a, b) = (s.zr.abs(), s.zi.abs());
+        let min = |x: V<L>, m: V<L>| select(lt(x, m), x, m);
+        s.x[0] = min(b, min(a, s.x[0]));
+        let t = min(a, b);
+        s.x[1] = min(t - e, s.x[1]);
+        s.x[2] = min(t + e, s.x[2]);
+        let near = lt(e * (k(2.0 * self.0.bailout) + e), (s.n2 - k(self.1)).abs()).not();
+        s.bad = s.bad.or(lt(e, k(LOST)).not()).or(near);
         (lt(s.n2, k(self.1)).not(), M::NONE)
     }
     #[inline(always)]
     fn finish(&self, s: &St<L>, l: usize, _i: u32) -> (u32, bool) {
-        (crate::fractal::iterations::pickover_value(s.x[0].0[l], self.0.iteration_max), false)
+        let n = self.0.iteration_max;
+        let bad = s.bad.0[l] != 0 || undetermined(s.x[1].0[l], s.x[2].0[l], n);
+        (crate::fractal::iterations::pickover_value(s.x[0].0[l], n), bad)
     }
     fn scalar(&self, c: Complex64) -> (u32, Complex64, bool) {
-        untracked(self.0, c)
+        sr::iterate_tracked(self.0, c)
     }
 }
 

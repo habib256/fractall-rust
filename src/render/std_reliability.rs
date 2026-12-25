@@ -50,73 +50,25 @@ use crate::fractal::perturbation::{
 };
 use crate::fractal::perturbation::ReferenceOrbitCache;
 use crate::fractal::{FractalParams, FractalType, PlaneTransform};
-
-/// Réglage `FRACTALL_RELIABILITY_STD`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StdScope {
-    /// Pas de suivi du path standard.
-    Off,
-    /// Mandelbrot et Julia (correction par perturbation) — défaut.
-    MandelbrotJulia,
-    /// + toutes les familles suivables (correction GMP sous plafond).
-    All,
-}
-
-fn parse_scope(raw: Option<&str>) -> StdScope {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("0") | Some("off") | Some("false") => StdScope::Off,
-        Some("all") => StdScope::All,
-        _ => StdScope::MandelbrotJulia,
-    }
-}
-
-fn std_scope() -> StdScope {
-    static SCOPE: std::sync::OnceLock<StdScope> = std::sync::OnceLock::new();
-    *SCOPE.get_or_init(|| parse_scope(std::env::var("FRACTALL_RELIABILITY_STD").ok().as_deref()))
-}
+use crate::render::gmp_converge::{self, converge};
 
 /// Le suivi du path standard est-il coupé (`FRACTALL_RELIABILITY_STD=0`) ?
 /// Partagé avec le suivi des boucles scalaires (`scalar_reliability`).
 pub(crate) fn std_scope_is_off() -> bool {
-    std_scope() == StdScope::Off
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| parse_off(std::env::var("FRACTALL_RELIABILITY_STD").ok().as_deref()))
+}
+
+fn parse_off(raw: Option<&str>) -> bool {
+    matches!(raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("0") | Some("off") | Some("false"))
 }
 
 /// Correction des pixels signalés : par perturbation (Mandelbrot / Julia) ou
-/// par double-double direct puis GMP pur sous plafond (autres familles).
+/// par les étages directs puis GMP à précision croissante (tout le reste).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StdCorrection {
     Perturbation,
     GmpCapped,
-}
-
-/// Variantes Julia des familles à pliage suivies par défaut (correction
-/// double-double puis GMP sous plafond). Leurs bords sont CONVERGÉS (juge
-/// 256 b ≡ 512 b), contrairement aux versions Mandelbrot-like. Celtic Julia
-/// n'y est PAS : son intérieur est un attracteur chaotique borné — la borne
-/// s'emballe (52 % des pixels signalés sur le bord ×4096) sans que le compte
-/// (le plafond) soit jamais faux, et aucun de ces pixels n'est garanti par le
-/// double-double ; le suivre coûterait ×7 pour un avertissement.
-fn fold_julia_tracked_by_default(ft: FractalType) -> bool {
-    matches!(
-        ft,
-        FractalType::BurningShipJulia
-            | FractalType::TricornJulia
-            | FractalType::BuffaloJulia
-            | FractalType::PerpendicularBurningShipJulia
-    )
-}
-
-/// Familles à pliage Mandelbrot-like, suivies par défaut. Leur bord est
-/// chaotique (~98 % de pixels signalés) : jusqu'au 2026-12-26 la correction y
-/// renonçait et 83 à 86 % des pixels décidables étaient faux.
-fn fold_mandelbrot_tracked_by_default(ft: FractalType) -> bool {
-    matches!(
-        ft,
-        FractalType::PerpendicularBurningShip
-            | FractalType::BurningShip
-            | FractalType::Buffalo
-            | FractalType::Celtic
-    )
 }
 
 /// Erreur absolue que la transformation de plan f64 ajoute au point `p` :
@@ -161,16 +113,16 @@ pub fn std_tracking_plan(
     params: &FractalParams,
     phase: &[Phase],
 ) -> Option<(StdCorrection, bool)> {
-    plan_for(params, phase, rel::reliability_mode(), std_scope())
+    plan_for(params, phase, rel::reliability_mode(), std_scope_is_off())
 }
 
 fn plan_for(
     params: &FractalParams,
     phase: &[Phase],
     mode: ReliabilityMode,
-    scope: StdScope,
+    off: bool,
 ) -> Option<(StdCorrection, bool)> {
-    if !mode.tracks() || scope == StdScope::Off || !phases_trackable(phase) {
+    if !mode.tracks() || off || !phases_trackable(phase) {
         return None;
     }
     let mandelbrot_like = !crate::fractal::bytecode::Formula::is_julia_for(params.fractal_type);
@@ -194,30 +146,10 @@ fn plan_for(
     if perturbable {
         return Some((StdCorrection::Perturbation, escalate));
     }
-    let hybrid = params.is_hybrid_formula();
-    // Mandelbrot / Julia / Tricorn tournés ou dans un autre plan que Mu,
-    // Multibrot entier, familles à pliage, hybrides : étages directs, puis GMP pur
-    // sous plafond (DcGmpContext porte K, `direct_point` la transformation).
-    if hybrid || matches!(
-        params.fractal_type,
-        FractalType::Mandelbrot
-            | FractalType::Julia
-            | FractalType::Tricorn
-            | FractalType::Multibrot
-            | FractalType::MultibrotJulia
-    )
-        || fold_julia_tracked_by_default(params.fractal_type)
-        || fold_mandelbrot_tracked_by_default(params.fractal_type)
-        || scope == StdScope::All
-    {
-        return Some((StdCorrection::GmpCapped, escalate));
-    }
-    // Celtic Julia : 52 % du bord signalé sans compte faux en vue peu profonde
-    // (option `all`) ; en vue profonde le f64 brut est faux partout.
-    if params.fractal_type == FractalType::CelticJulia && deep_view(params) {
-        return Some((StdCorrection::GmpCapped, escalate));
-    }
-    None
+    // Tout le reste (vues tournées, autres plans, Multibrot entier, familles à
+    // pliage et leurs variantes Julia, hybrides) : étages directs, puis GMP
+    // (`DcGmpContext` porte K, `direct_point` la transformation).
+    Some((StdCorrection::GmpCapped, escalate))
 }
 
 /// Vue où l'image f64 brute ne vaut plus rien (pixel < 1e-13, ~450 ulp de 1).
@@ -306,17 +238,16 @@ pub fn correct_std_pixels_cached(
             // Étages DIRECTS d'abord — double-double (~10-15 ns/itération)
             // puis quad-double, contre ~150 en GMP pur : ils ne rendent que
             // des pixels garantis, le reste seul passe au GMP sous plafond.
-            // Un pixel que les étages longs laissent (budget de travail) n'est
-            // pas davantage garanti par le GMP à 256 b : il garde son f64.
-            let mut gmp_useful = true;
-            // Vue profonde hors de portée de tout étage direct : GMP pour
-            // tous, sans budget (le f64 de repli serait faux partout).
-            let mut gmp_only = deep_view(params);
+            // Le reste passe au GMP à précision croissante — sauf ce que les
+            // étages longs laissent, qui a déjà épuisé le budget de travail.
+            let mut fixed_point = false;
+            // Hors de portée de tout étage direct : le f64 de repli est faux
+            // partout, la première précision GMP est due à tous.
+            let mut no_stage = deep_view(params);
             let (mut fixed, rest) = match direct_dd_phases(params, true) {
                 Some(phase) => {
-                    let fixed_point = direct_fixed_applies(params, &phase);
-                    gmp_only &= !fixed_point && !direct_stage_fits(params, 212.0);
-                    gmp_useful = !fixed_point;
+                    fixed_point = direct_fixed_applies(params, &phase);
+                    no_stage &= !fixed_point && !direct_stage_fits(params, 212.0);
                     direct_stages(params, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, flagged, cancel)
                 }
                 None => (Vec::new(), flagged.to_vec()),
@@ -325,25 +256,16 @@ pub fn correct_std_pixels_cached(
                 return None;
             }
             dd_fixed = fixed.len();
-            let rest_iters: f64 = rest.iter().map(|&i| iterations[i] as f64).sum();
-            let frame_iters: f64 = iterations.iter().map(|&n| n as f64).sum();
-            if rest.is_empty()
-                || gmp_only
-                || (gmp_useful
-                    && (rel::gmp_escalation_allowed(rest.len(), n_pixels, rel::reliability_gmp_max_fraction())
-                        || rest_iters <= STD_GMP_ITER_BUDGET * frame_iters))
-            {
-                fixed.extend(gmp_pixels(params, &ctx, cancel, &rest)?);
-            } else {
-                let knob = if gmp_useful {
-                    "FRACTALL_RELIABILITY_GMP_MAX_FRACTION=1"
-                } else {
-                    "FRACTALL_DIRECT_WORK_BUDGET=inf"
-                };
+            let mut left = rest.len();
+            if left > 0 && !fixed_point {
+                let c = converge(params, cancel, &rest, iterations, gmp_converge::budget(), no_stage)?;
+                fixed.extend(c.values);
+                left = c.left;
+            }
+            if left > 0 {
                 eprintln!(
-                    "[RELIABILITY-STD] {} unreliable pixels ({:.2} %) left at their f64 value (type {:?}) — over the work budget; lower --iterations, or set {knob} to correct them all",
-                    rest.len(),
-                    100.0 * rest.len() as f64 / n_pixels.max(1) as f64,
+                    "[RELIABILITY-STD] {left} unreliable pixels ({:.2} %) not guaranteed (type {:?}) — over the work budget; lower --iterations, or set FRACTALL_DIRECT_WORK_BUDGET=inf to correct them all",
+                    100.0 * left as f64 / n_pixels.max(1) as f64,
                     params.fractal_type
                 );
             }
@@ -371,11 +293,6 @@ pub fn correct_std_pixels_cached(
     }
     Some(n)
 }
-
-/// Budget du GMP pur des familles sans perturbation : Σ itérations des pixels
-/// signalés ≤ cette fraction des itérations de la frame (même valeur que
-/// `FAMILY_GMP_ITER_BUDGET` en perturbation).
-const STD_GMP_ITER_BUDGET: f64 = 0.05;
 
 /// Point exact d'un pixel : centre HP + dc GMP (K compris), à la précision
 /// de la perturbation. Partagé par l'étage double-double et le GMP pur.
@@ -412,7 +329,7 @@ impl GmpPointContext {
     }
 }
 
-fn gmp_pixels(
+pub(crate) fn gmp_pixels(
     params: &FractalParams,
     ctx: &GmpPointContext,
     cancel: &AtomicBool,
