@@ -36,8 +36,8 @@
   20 pixels faux sur 5 760 ; [M,BS] et [Celtic,PerpBS] 1e12 à 1e18 : 30 à 60 %.
 - Ouvert, à décider : Burning Ship en perturbation (suivi en opt-in) 55 à 60 % de
   pixels faux de 1e12 à 1e18 sur un bord ; `FRACTALL_RELIABILITY_FAMILY=all`
-  signale mais laisse le f64, faute de budget GMP. Les étages directs n'y sont
-  tentés qu'APRÈS le contrôle de budget : les faire passer avant.
+  les ramène à 6 à 10 sur 5 760 depuis que les étages directs passent avant le
+  budget GMP, pour 0,4 → 3 s en 720p. Le mettre par défaut ?
 - Ouvert : Julia en perturbation, 0 à 3 pixels faux sur 5 760 de 1e18 à 1e120
   (préimages d'un point fixe, juges 640 = 1280 b) — défaut ancien.
 - Ouvert : types hors bytecode en vue très profonde. Leur dernier étage est le qd

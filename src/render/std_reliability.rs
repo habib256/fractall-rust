@@ -958,6 +958,35 @@ mod tests {
         }
     }
 
+    /// Julia en perturbation : les pixels signalés dépassent ici le budget GMP ;
+    /// les étages directs doivent passer avant lui (17 pixels faux sinon). Le
+    /// pixel toléré n'est pas signalé par le traqueur f64 (marge à l'évasion).
+    #[test]
+    fn family_correction_runs_direct_stages_before_the_gmp_budget() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (w, h) = (96u32, 60u32);
+        let mut p = default_params_for_type(FractalType::Julia, w, h);
+        p.seed = Complex64::new(-1.25, 0.02);
+        let (x, y) = ("-1.71118697468764434729377554471073", "0.00512381707668770670608693402381");
+        crate::fractal::ViewHp::from_center_and_zoom(x, y, "1e14", w, h, 256)
+            .unwrap()
+            .write_to_params(&mut p);
+        p.iteration_max = 2000;
+        assert_eq!(
+            crate::fractal::wisdom::plan(&p).algorithm,
+            crate::fractal::wisdom::Algorithm::Perturbation
+        );
+        let out = crate::render::render_request(crate::render::RenderRequest::new(&p, &cancel), &mut None)
+            .unwrap();
+        let all: Vec<usize> = (0..(w * h) as usize).collect();
+        let mut q = p.clone();
+        q.engine.precision_bits = 1024;
+        let judge = gmp_pixels(&q, &GmpPointContext::new(&q), &cancel, &all).unwrap();
+        let wrong = judge.iter().filter(|g| out.iterations[g.0] != g.1).count();
+        let distinct = judge.iter().map(|g| g.1).collect::<std::collections::HashSet<_>>().len();
+        assert!(distinct > 500 && wrong <= 1, "{wrong} pixels faux, {distinct} comptes");
+    }
+
     /// Hybride à pliage : budgété, et vue d'accueil juste.
     #[test]
     fn folding_hybrid_is_budgeted_and_its_home_view_matches_gmp() {

@@ -986,8 +986,12 @@ faux non signalés sans elle, jusqu'à 812 itérations d'écart) ; pas de tier
 dd pour cette famille : pixels signalés recalculés en GMP pur
 (`iterate_point_mpc`) sous le plafond 0,1 % OU un budget de 5 % des
 itérations de la frame (`FAMILY_GMP_ITER_BUDGET`), valeur f64 + avertissement
-au-delà. Burning Ship / Tricorn : opt-in `FRACTALL_RELIABILITY_FAMILY=all`
-(107 scènes sondées, aucun pixel faux adjudicable). **Sans suivi** :
+au-delà. Depuis le 2026-12-25 les étages DIRECTS (dd → td → virgule fixe) passent AVANT
+ce budget, qui ne vaut plus que pour ce qu'ils refusent (verrou
+`family_correction_runs_direct_stages_before_the_gmp_budget`). Tricorn est suivi
+par défaut ; Burning Ship reste en opt-in `FRACTALL_RELIABILITY_FAMILY=all`
+⚠️ alors que ses bords y sont faux à 55-60 % (1e13 à 1e20, juge GMP 1024 b) :
+`all` les ramène à 6-10 pixels sur 5 760, 720p 0,4 → 3 s. **Sans suivi** :
 hybrides, DE, Julia au tier exp.
 ⚠️ **Le test d'évasion d'un étage dd/qd se fait sur une norme f64**
 (parties hautes, arrondie à ~2⁻⁵²·R) : sa marge doit couvrir cet arrondi

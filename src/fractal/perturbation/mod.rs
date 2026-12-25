@@ -2095,6 +2095,8 @@ pub fn render_perturbation_with_cache(
         let mut dd_unreliable: Vec<usize> = Vec::new();
         // Pixels envoyés DROIT au GMP pur (`iterate_point_mpc`), cf. plus bas.
         let mut pure_first: Vec<usize> = Vec::new();
+        // Familles sans tier dd : ce que les étages directs n'ont pas garanti.
+        let family_rest: Vec<usize>;
         // Frame dd : les pixels non fiables sont ceux du traqueur DD.
         let frame_dd = bytecode_path
             && params.engine.use_dd_tier
@@ -2131,6 +2133,31 @@ pub fn render_perturbation_with_cache(
                 );
             if family_pure {
                 use crate::fractal::bytecode::reliability as rel;
+                // Étages DIRECTS d'abord (dd → td → virgule fixe) : ~10× moins
+                // chers que le GMP et vérifiés par leur borne. Le budget
+                // ci-dessous ne vaut que pour ce qu'ils refusent.
+                if let Some(phase) = direct_dd_phase(params, false) {
+                    let prec = compute_perturbation_precision_bits(params);
+                    let parse = |hp: &Option<String>, f: f64| match hp.as_deref().map(Float::parse) {
+                        Some(Ok(v)) => Float::with_val(prec, v),
+                        _ => Float::with_val(prec, f),
+                    };
+                    let cx = parse(&params.center_x_hp, params.center_x);
+                    let cy = parse(&params.center_y_hp, params.center_y);
+                    let dc_ctx = DcGmpContext::new(params, prec);
+                    let (fixed, rest) =
+                        direct_stages(params, &phase, &cx, &cy, &dc_ctx, &unreliable_indices, cancel);
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    for (idx, it, z) in fixed {
+                        iterations[idx] = it;
+                        zs[idx] = z;
+                    }
+                    family_rest = rest;
+                } else {
+                    family_rest = unreliable_indices.clone();
+                }
                 // Plafond : celui de l'escalade dd → GMP (0,1 % des pixels),
                 // OU un budget en ITÉRATIONS — le GMP est ici le PREMIER
                 // recours (pas de dd), et ces pixels coûtent leur compte f64 :
@@ -2142,24 +2169,26 @@ pub fn render_perturbation_with_cache(
                 // (73) corrigés. Déterministe (aucune mesure de temps).
                 let prec_weight =
                     (compute_perturbation_precision_bits(params) as f64 / 256.0).max(1.0);
-                let flagged_iters: f64 = unreliable_indices
+                let flagged_iters: f64 = family_rest
                     .iter()
                     .map(|&idx| iterations[idx] as f64)
                     .sum::<f64>()
                     * prec_weight;
                 let frame_iters: f64 = iterations.iter().map(|&n| n as f64).sum();
-                if rel::gmp_escalation_allowed(
-                    unreliable_indices.len(),
+                if family_rest.is_empty() {
+                    // Tout est garanti.
+                } else if rel::gmp_escalation_allowed(
+                    family_rest.len(),
                     width * height,
                     rel::reliability_gmp_max_fraction(),
                 ) || flagged_iters <= FAMILY_GMP_ITER_BUDGET * frame_iters
                 {
-                    pure_first.extend_from_slice(&unreliable_indices);
+                    pure_first.extend_from_slice(&family_rest);
                 } else {
                     eprintln!(
                         "[RELIABILITY] {} unreliable pixels ({:.2} %) left at their f64 value (type {:?}, no dd tier) — estimated GMP recomputation over budget; set FRACTALL_RELIABILITY_GMP_MAX_FRACTION=1 to correct them all",
-                        unreliable_indices.len(),
-                        100.0 * unreliable_ratio,
+                        family_rest.len(),
+                        100.0 * family_rest.len() as f64 / (width * height).max(1) as f64,
                         params.fractal_type
                     );
                 }
