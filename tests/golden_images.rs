@@ -283,8 +283,8 @@ const CASES: &[Case] = &[
     // couverture que ce cas comble). ⚠️ Lent (~14 s, escalade dd) : seul cas
     // >512², assumé pour couvrir la classe de bug réf-intérieure.
     // VERROU G4 jalon 2 — hybride multi-phase RENDU. `--phases mandelbrot,
-    // burning_ship` (Mandel-Ship alternant) via le path f64 standard (seul à
-    // cycler les phases). Image genuine (≠ Mandelbrot ET ≠ Burning Ship, vérifié
+    // burning_ship` (Mandel-Ship alternant) via le path f64 standard
+    // (noyau par lots). Image genuine (≠ Mandelbrot ET ≠ Burning Ship, vérifié
     // 4440/2974 px). Rougit si le câblage hybride (formula_for_params, cyclage
     // iterate_bytecode_f64) ou le routage StandardF64 régresse. L'invariant
     // [M,M]==M est verrouillé séparément par le unit test
@@ -521,7 +521,7 @@ fn golden_image_corpus() {
 /// (2 phases identiques z²+c) DOIT rendre PIXEL-EXACT comme le Mandelbrot
 /// mono-phase perturbation. Prouve que le cyclage de phases + le rebasing du
 /// path perturbation multi-phase sont corrects, SANS ground truth GMP externe
-/// (le GMP par-pixel ne cycle pas les phases). Rougit si le routage multi-phase
+/// (`--algorithm gmp` cycle les phases depuis le 2026-12-25). Rougit si le routage multi-phase
 /// (delta.rs) ou `select_algorithm` (bande hybride) régresse.
 #[test]
 fn hybrid_mm_equals_mandelbrot_deep_perturbation() {
@@ -567,7 +567,7 @@ fn hybrid_mm_equals_mandelbrot_deep_perturbation() {
 /// `pixel_size` underflow f64 -> tier exp), 32000 iters pour de VRAIS escapes
 /// (a faible iter la tuile est uniforme, invariant trivial). Prouve le cyclage
 /// de phases + rebasing F3 en FloatExp de `iterate_pixel_unified_exp_multi_phase`,
-/// sans ground truth GMP externe (le GMP par-pixel ne cycle pas les phases).
+/// sans ground truth GMP externe (`--algorithm gmp` cycle les phases depuis le 2026-12-25).
 #[test]
 fn hybrid_mm_equals_mandelbrot_deep_exp_e1000() {
     let common: &[&str] = &[

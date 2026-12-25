@@ -1052,7 +1052,8 @@ pour tous les pixels restants, puis GMP sans budget quand aucun étage ne porte
 assez loin. Plans ≠ Mu au-delà de 1e16 : ce même path au lieu du GMP de chaque
 pixel (`std_certifies_deep_view`, lu par `wisdom::select_algorithm`). 720p,
 1 000 it., 1e20 : plan 4 18 → 1,1 s ; Celtic 1,2 s, Perp. BS 0,7 s, Buffalo
-7,7 s (orbites chaotiques menées au 980 b) — justes. Les étages en virgule fixe
+7,7 s (orbites chaotiques menées au 980 b) — justes sur les vues structurées
+jugées (Celtic et Buffalo jusqu'à 1e60, Perp. BS et plan 4 jusqu'à 1e20). Les étages en virgule fixe
 relèvent l'annulation (`Queue::pop`). Verrou
 `deep_views_without_perturbation_match_gmp`.
 **Tricorn suivi par défaut + étage double-double DIRECT (2026-11-19)** —
@@ -1484,7 +1485,7 @@ Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
 | `FRACTALL_SCALAR_TD=0` | boucles Sin / Magnet / Alpha / Mandelbulb : pas d'étage triple-double, les pixels que le dd refuse vont droit au qd (coupé aussi par `FRACTALL_SCALAR_QD=0` et `FRACTALL_SIN_LANES=0`) |
 | `FRACTALL_SIN_LANES=0` | étages dd/qd de Sin, Magnet, Alpha, Mandelbulb, Barnsley, Multibrot 2,5 et Phoenix (dd) en boucle scalaire au lieu des voies vectorielles |
 | `FRACTALL_STD_BATCH=0` | path f64 standard : interpréteur scalaire au lieu du noyau par lots (bytecode ET boucles hors bytecode) |
-| `FRACTALL_RELIABILITY_STD=0\|all` | path f64 standard : `0` coupe le traqueur et la correction ; défaut Mandelbrot + Julia + Tricorn (correction par perturbation), variantes Julia à pliage, et BS / Celtic / Buffalo / PerpBS budgétés (≤ 12 % de signalés, pixels évadés seulement) ; `all` lève ces budgets et ajoute Celtic Julia |
+| `FRACTALL_RELIABILITY_STD=0\|all` | path f64 standard : `0` coupe le traqueur et la correction ; défaut Mandelbrot + Julia + Tricorn (correction par perturbation), variantes Julia à pliage, plans ≠ Mu, Multibrot entier, hybrides et opcodes (étages directs), et BS / Celtic / Buffalo / PerpBS / hybrides à pliage budgétés (≤ 12 % de signalés, pixels évadés seulement ; budget levé sous un pixel de 1e-13 pour Celtic / Buffalo / PerpBS) ; `all` lève ces budgets et ajoute Celtic Julia |
 | `FRACTALL_STD_MARGIN=0` | path f64 standard : pas de test de détermination à l'évasion (emballement seul — moitié moins de pixels signalés, ~15× plus de pixels faux résiduels sur le volet `std:*`) |
 | `FRACTALL_STD_CYCLE=0` | path f64 standard (lots ET boucles scalaires) : pas de raccourci des cycles exacts — chaque point intérieur itère jusqu'au plafond |
 | `FRACTALL_ORBIT_PAR=0` | orbite de référence : itération GMP sur un seul cœur |

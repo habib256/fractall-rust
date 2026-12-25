@@ -30,8 +30,16 @@
   les bords d'hybrides à pliage (justes avec `FRACTALL_RELIABILITY_STD=all`,
   6 à 18 s en 720p).
 - ✅ Vues profondes (pixel < 1e-13) de Celtic, Buffalo, Perp. BS : 85 à 100 % de
-  pixels faux → 0 jusqu'à 1e60 ; plans ≠ Mu ×10 à ×15 plus rapides au-delà de
-  1e16.
+  pixels faux → 0 (vues structurées jugées : Celtic et Buffalo jusqu'à 1e60,
+  Perp. BS jusqu'à 1e20) ; plans ≠ Mu ×10 à ×15 plus rapides au-delà de 1e16.
+- Ouvert : perturbation multi-phase non suivie. `sqr rot{30} add` 1e12 et 1e14 :
+  20 pixels faux sur 5 760 ; [M,BS] et [Celtic,PerpBS] 1e12 à 1e18 : 30 à 60 %.
+- Ouvert, à décider : Burning Ship en perturbation (suivi en opt-in) 55 à 60 % de
+  pixels faux de 1e12 à 1e18 sur un bord ; `FRACTALL_RELIABILITY_FAMILY=all`
+  signale mais laisse le f64, faute de budget GMP. Les étages directs n'y sont
+  tentés qu'APRÈS le contrôle de budget : les faire passer avant.
+- Ouvert : Julia en perturbation, 0 à 3 pixels faux sur 5 760 de 1e18 à 1e120
+  (préimages d'un point fixe, juges 640 = 1280 b) — défaut ancien.
 - Ouvert : types hors bytecode en vue très profonde. Leur dernier étage est le qd
   (212 b), puis le GMP sous budget : Multibrot 2,5 1e16 5 % de pixels faux,
   Barnsley Julia 1e14 à 1e20 5 à 14 %. Non mesuré au-delà de 1e20.
