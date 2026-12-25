@@ -110,6 +110,8 @@ use rayon::prelude::*;
 use rug::Float;
 
 use crate::fractal::bytecode::direct_dd::{dd_from_gmp, qd_from_gmp};
+use crate::fractal::bytecode::direct_fixed::Map;
+use crate::fractal::perturbation::long_stages::long_stages;
 use crate::fractal::perturbation::direct_points;
 use crate::render::scalar_newton;
 use crate::render::scalar_qd::{qd_stage, Cqd};
@@ -1241,6 +1243,17 @@ fn scalar_qd_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("FRACTALL_SCALAR_QD").map_or(true, |v| v != "0"))
 }
 
+/// Carte du type en virgule fixe (`direct_fixed`), s'il en a une et si le rayon
+/// d'évasion y tient.
+fn fixed_map(params: &FractalParams) -> Option<Map<'static>> {
+    let map = match params.fractal_type {
+        FractalType::BarnsleyJulia | FractalType::BarnsleyMandelbrot => Map::Barnsley,
+        FractalType::Multibrot | FractalType::MultibrotJulia => Map::HalfPower(tracked_half_power(params)?),
+        _ => return None,
+    };
+    (crate::fractal::bytecode::direct_dd::direct_qd_enabled() && map.supported(params.bailout)).then_some(map)
+}
+
 /// Précision minimale de l'étage GMP qui suit le double-double.
 const GMP_FLOOR_BITS: u32 = 256;
 
@@ -1257,46 +1270,6 @@ pub fn correct(
         return Some(());
     }
     let t = std::time::Instant::now();
-    // Multibrot demi-entier : un pixel signalé resté au PLAFOND en f64 est
-    // une orbite bornée CHAOTIQUE (la coupure de √z replie le plan comme les
-    // familles à pliage) — sensibilité 2²⁰⁰-2³⁵⁰ mesurée sur le bord ×4096
-    // (`diag_multibrot_edge`) : ni le dd ni le qd n'en certifient aucun, le
-    // GMP 256 b ≡ 512 b y rend en général le même plafond. Quand ils sont
-    // plus nombreux que le plafond en pixels de l'escalade GMP (qui seule
-    // pourrait les certifier), seuls les pixels ÉVADÉS sont tentés (même
-    // règle que `StdCorrection::Budgeted`) et les plafonnés gardent leur
-    // compte f64 — sur une vue d'accueil (peu de plafonnés signalés) toute la
-    // chaîne s'applique : un plafonné f64 peut vraiment s'évader (128×80 :
-    // un pixel faux sinon).
-    let escaped_only: Vec<usize>;
-    let mut keep_capped = false;
-    let flagged: &[usize] =
-        if matches!(params.fractal_type, FractalType::Multibrot | FractalType::MultibrotJulia) {
-            let cap = params.iteration_max;
-            let capped = flagged.iter().filter(|&&i| iterations[i] >= cap).count();
-            if rel::gmp_escalation_allowed(capped, iterations.len(), rel::reliability_gmp_max_fraction()) {
-                flagged
-            } else if crate::render::std_reliability::deep_view(params) {
-                // Vue profonde : le f64 est faux presque partout, un plafonné
-                // s'évade souvent. Les étages vectoriels essaient tout ; seul
-                // le GMP (sans budget ici) épargne les plafonnés.
-                keep_capped = true;
-                flagged
-            } else {
-                escaped_only = flagged.iter().copied().filter(|&i| iterations[i] < cap).collect();
-                if perf_enabled() {
-                    eprintln!(
-                        "[RELIABILITY-SCALAR] {capped} flagged pixels at the cap kept (bounded chaotic orbits, over the GMP ceiling)"
-                    );
-                }
-                if escaped_only.is_empty() {
-                    return Some(());
-                }
-                &escaped_only
-            }
-        } else {
-            flagged
-        };
     let prec = compute_perturbation_precision_bits(params);
     let cx = parse_at(prec, &params.center_x_hp, params.center_x);
     let cy = parse_at(prec, &params.center_y_hp, params.center_y);
@@ -1323,6 +1296,39 @@ pub fn correct(
     let t_dd = t.elapsed().as_secs_f64();
     let beyond_dd = rest.len();
     let (mut td_fixed, mut t_td) = (0usize, 0.0f64);
+    // Barnsley et Multibrot demi-entier : virgule fixe, aux bits que chaque
+    // compte exige, sous le budget de travail commun.
+    if let Some(map) = fixed_map(params).filter(|_| !rest.is_empty()) {
+        let before = rest.len();
+        let (fixed, left) = long_stages(params, map, rest, cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        for (idx, it, z) in fixed {
+            iterations[idx] = it;
+            zs[idx] = z;
+        }
+        rest = left;
+        if perf_enabled() {
+            eprintln!(
+                "[RELIABILITY-SCALAR] flagged={} dd_fixed={} fixed_point={} left={} time={:.3}s",
+                flagged.len(),
+                flagged.len() - beyond_dd,
+                before - rest.len(),
+                rest.len(),
+                t.elapsed().as_secs_f64()
+            );
+        }
+        if !crate::render::std_reliability::deep_view(params) && !gmp_would_run(&rest, iterations) {
+            eprintln!(
+                "[RELIABILITY-SCALAR] {} unreliable pixels ({:.2} %) left at their f64 value (type {:?}) — over the work budget; lower --iterations, or set FRACTALL_DIRECT_WORK_BUDGET=inf to correct them all",
+                rest.len(),
+                100.0 * rest.len() as f64 / iterations.len().max(1) as f64,
+                params.fractal_type
+            );
+            return Some(());
+        }
+    }
     // Étage quad-double : ce que le dd ne détermine pas (cf. `scalar_qd`).
     // Point exact recalculé à la précision de l'étage GMP qui suit. Il ne
     // remplace QUE du GMP : il ne tourne que si le GMP aurait tourné (même
@@ -1394,9 +1400,6 @@ pub fn correct(
             t_td,
             t.elapsed().as_secs_f64() - t_dd - t_td
         );
-    }
-    if keep_capped {
-        rest.retain(|&i| iterations[i] < params.iteration_max);
     }
     if !rest.is_empty() {
         // Le GMP arbitre des pixels que le double-double (~106 b) n'a PAS su

@@ -21,10 +21,10 @@
 //!   garantit pas, sous le plafond des familles sans dd de la perturbation —
 //!   0,1 % des pixels OU 5 % des itérations de la frame — sinon valeur f64
 //!   gardée et avertissement.
-//! - **Burning Ship, Buffalo, Celtic, Perp. Burning Ship** (Mandelbrot-like) :
-//!   même chaîne en mode [`StdCorrection::Budgeted`] — seuls les pixels évadés
-//!   sont tentés, rien au-delà de 12 % de pixels signalés ; une sonde
-//!   ([`budgeted_probe_gives_up`]) évite même de payer le traqueur sur ces vues.
+//! - **Burning Ship, Buffalo, Celtic, Perp. Burning Ship**, hybrides et
+//!   opcodes : même chaîne. Leurs bords sont chaotiques : un compte `n` y
+//!   demande jusqu'à ~0,9·n bits, donnés par `perturbation::long_stages` sous
+//!   un budget de TRAVAIL (aucun plafond de bits ni de pixels).
 //!
 //! Interrupteurs (lus une fois) : `FRACTALL_RELIABILITY=off` coupe tout,
 //! `observe` suit et rapporte sans corriger ; `FRACTALL_RELIABILITY_STD=0`
@@ -42,7 +42,7 @@ use rug::Float;
 
 use crate::fractal::bytecode::interp_batch::phases_trackable;
 use crate::fractal::bytecode::reliability::{self as rel, ReliabilityMode};
-use crate::fractal::bytecode::{Op, Phase};
+use crate::fractal::bytecode::Phase;
 use crate::fractal::gmp::{complex_from_xy, complex_to_complex64, iterate_formula_mpc, iterate_point_mpc, MpcParams};
 use crate::fractal::perturbation::{
     compute_perturbation_precision_bits, direct_dd_phases, direct_fixed_applies, direct_point, direct_stage_fits, direct_stages,
@@ -87,19 +87,7 @@ pub(crate) fn std_scope_is_off() -> bool {
 pub enum StdCorrection {
     Perturbation,
     GmpCapped,
-    /// Comme `GmpCapped`, mais SILENCIEUX et borné en amont : au-delà de
-    /// [`FOLD_FLAG_BUDGET`] pixels signalés la frame garde ses valeurs f64
-    /// sans rien payer, et ce que ni le double-double ni le budget GMP ne
-    /// couvrent reste en f64 sans avertissement. Familles à pliage
-    /// Mandelbrot-like par défaut, dont le bord est `CHAOS` (~98 % signalés).
-    Budgeted,
 }
-
-/// Fraction de pixels signalés au-delà de laquelle la correction
-/// [`StdCorrection::Budgeted`] renonce (vue d'accueil Perp. BS 128×80 :
-/// 1,3 % ; Burning Ship / Celtic ~5 % ; Buffalo 9,6 % ; bords ×4096 : 97-99 %).
-/// Le seuil laisse passer les quatre vues d'accueil.
-pub const FOLD_FLAG_BUDGET: f64 = 0.12;
 
 /// Variantes Julia des familles à pliage suivies par défaut (correction
 /// double-double puis GMP sous plafond). Leurs bords sont CONVERGÉS (juge
@@ -118,9 +106,10 @@ fn fold_julia_tracked_by_default(ft: FractalType) -> bool {
     )
 }
 
-/// Familles à pliage Mandelbrot-like suivies par défaut en mode
-/// [`StdCorrection::Budgeted`].
-fn fold_mandelbrot_budgeted_by_default(ft: FractalType) -> bool {
+/// Familles à pliage Mandelbrot-like, suivies par défaut. Leur bord est
+/// chaotique (~98 % de pixels signalés) : jusqu'au 2026-12-26 la correction y
+/// renonçait et 83 à 86 % des pixels décidables étaient faux.
+fn fold_mandelbrot_tracked_by_default(ft: FractalType) -> bool {
     matches!(
         ft,
         FractalType::PerpendicularBurningShip
@@ -128,70 +117,6 @@ fn fold_mandelbrot_budgeted_by_default(ft: FractalType) -> bool {
             | FractalType::Buffalo
             | FractalType::Celtic
     )
-}
-
-/// Sonde du mode [`StdCorrection::Budgeted`], AVANT la frame : itère moins de
-/// 1 % des pixels avec le traqueur et renvoie `true` si la part signalée
-/// dépasse le DOUBLE du budget — la correction renoncerait, autant ne pas
-/// payer le traqueur (+30 % sur un bord Burning Ship / Buffalo 720p). Entre le
-/// budget et son double, la frame entière décide. Les valeurs f64 du noyau
-/// sont les mêmes avec ou sans traqueur : la sonde ne change aucun pixel.
-pub fn budgeted_probe_gives_up(params: &FractalParams, phase: &[Phase]) -> bool {
-    use crate::fractal::bytecode::interp_batch::iterate_bytecode_f64_batch_tracked;
-    let (w, h) = (params.width as usize, params.height as usize);
-    let n = w * h;
-    // Petite frame : l'échantillon ne serait ni représentatif ni rentable.
-    if n < 8192 {
-        return false;
-    }
-    let count = (n / 128).min(4096);
-    let rot = params.transform_matrix();
-    // Suite R2 (Roberts) : couverture régulière, sans alignement sur la grille.
-    let points: Vec<Complex64> = (0..count)
-        .map(|k| {
-            let u = (0.5 + (k + 1) as f64 * 0.7548776662466927).fract() - 0.5;
-            let v = (0.5 + (k + 1) as f64 * 0.5698402909980532).fract() - 0.5;
-            let (dx, dy) = (u * params.span_x, v * params.span_y);
-            let (dx, dy) = match rot {
-                Some((a, b, c, d)) => (a * dx + b * dy, c * dx + d * dy),
-                None => (dx, dy),
-            };
-            params.plane_transform.transform(Complex64::new(params.center_x + dx, params.center_y + dy))
-        })
-        .collect();
-    let bad: usize = points
-        .par_chunks(64)
-        .map(|chunk| {
-            let mut it = vec![0u32; chunk.len()];
-            let mut z = vec![Complex64::new(0.0, 0.0); chunk.len()];
-            let mut unreliable = vec![false; chunk.len()];
-            iterate_bytecode_f64_batch_tracked(
-                phase,
-                chunk,
-                params.seed,
-                false,
-                params.iteration_max,
-                params.bailout,
-                &mut it,
-                &mut z,
-                &mut unreliable,
-                &[],
-            );
-            unreliable.iter().filter(|&&u| u).count()
-        })
-        .sum();
-    let frac = bad as f64 / count as f64;
-    let give_up = frac > 2.0 * FOLD_FLAG_BUDGET;
-    if give_up {
-        if perf_enabled() {
-            eprintln!(
-                "[RELIABILITY-STD] probe: {bad}/{count} flagged ({:.1} %) — over budget, f64 kept",
-                100.0 * frac
-            );
-        }
-        warn_budgeted_left((frac * n as f64) as usize, n, params);
-    }
-    give_up
 }
 
 /// Erreur absolue que la transformation de plan f64 ajoute au point `p` :
@@ -269,17 +194,9 @@ fn plan_for(
     if perturbable {
         return Some((StdCorrection::Perturbation, escalate));
     }
-    // Hybride ou opcodes avec un pliage : comme les familles à pliage, bords
-    // justes mais 6 à 18 s en 720p (1 à 2 s en f64) — budgétés.
     let hybrid = params.is_hybrid_formula();
-    if hybrid && mandelbrot_like && scope != StdScope::All {
-        let folds = |p: &Phase| p.ops.iter().any(|op| matches!(op, Op::AbsX | Op::AbsY));
-        if phase.iter().any(folds) {
-            return Some((StdCorrection::Budgeted, escalate));
-        }
-    }
     // Mandelbrot / Julia / Tricorn tournés ou dans un autre plan que Mu,
-    // Multibrot entier, hybrides sans pliage : étages directs, puis GMP pur
+    // Multibrot entier, familles à pliage, hybrides : étages directs, puis GMP pur
     // sous plafond (DcGmpContext porte K, `direct_point` la transformation).
     if hybrid || matches!(
         params.fractal_type,
@@ -290,15 +207,10 @@ fn plan_for(
             | FractalType::MultibrotJulia
     )
         || fold_julia_tracked_by_default(params.fractal_type)
+        || fold_mandelbrot_tracked_by_default(params.fractal_type)
         || scope == StdScope::All
     {
         return Some((StdCorrection::GmpCapped, escalate));
-    }
-    if fold_mandelbrot_budgeted_by_default(params.fractal_type) {
-        // Vue profonde : la grille f64 ne sépare plus les pixels, renoncer
-        // rendrait une image entièrement fausse.
-        let correction = if deep_view(params) { StdCorrection::GmpCapped } else { StdCorrection::Budgeted };
-        return Some((correction, escalate));
     }
     // Celtic Julia : 52 % du bord signalé sans compte faux en vue peu profonde
     // (option `all`) ; en vue profonde le f64 brut est faux partout.
@@ -362,32 +274,6 @@ pub fn correct_std_pixels_cached(
     }
     let t = std::time::Instant::now();
     let n_pixels = iterations.len();
-    let quiet_over_budget = correction == StdCorrection::Budgeted;
-    if quiet_over_budget && flagged.len() as f64 > FOLD_FLAG_BUDGET * n_pixels as f64 {
-        if perf_enabled() {
-            eprintln!(
-                "[RELIABILITY-STD] flagged={} ({:.3} %) over the {:.0} % budget — f64 kept",
-                flagged.len(),
-                100.0 * flagged.len() as f64 / n_pixels.max(1) as f64,
-                100.0 * FOLD_FLAG_BUDGET
-            );
-        }
-        warn_budgeted_left(flagged.len(), n_pixels, params);
-        return Some(0);
-    }
-    // Mode Budgeted : les pixels signalés restés au PLAFOND sont, sur ces
-    // familles, des orbites bornées chaotiques (intérieur « hirsute ») que le
-    // double-double ne garantit pas non plus — Perp. BS accueil 720p : 86 %
-    // des signalés, ×3 sur le rendu pour 0 pixel garanti. Seuls les pixels
-    // évadés sont tentés (meilleur effort, sans avertissement).
-    let escaped_only: Vec<usize>;
-    let flagged: &[usize] = if quiet_over_budget {
-        let cap = params.iteration_max;
-        escaped_only = flagged.iter().copied().filter(|&i| iterations[i] < cap).collect();
-        &escaped_only
-    } else {
-        flagged
-    };
     let mut dd_fixed = 0usize;
     let fixed: Vec<(usize, u32, Complex64)> = match correction {
         StdCorrection::Perturbation => {
@@ -415,13 +301,13 @@ pub fn correct_std_pixels_cached(
             }
             recompute_pixels_cpu(&orbit_params, &cache, flagged)
         }
-        StdCorrection::GmpCapped | StdCorrection::Budgeted => {
+        StdCorrection::GmpCapped => {
             let ctx = GmpPointContext::new(params);
             // Étages DIRECTS d'abord — double-double (~10-15 ns/itération)
             // puis quad-double, contre ~150 en GMP pur : ils ne rendent que
             // des pixels garantis, le reste seul passe au GMP sous plafond.
-            // Un pixel que les 476 b n'ont pas garanti ne l'est pas
-            // davantage par le GMP à 256 b — il garde sa valeur f64.
+            // Un pixel que les étages longs laissent (budget de travail) n'est
+            // pas davantage garanti par le GMP à 256 b : il garde son f64.
             let mut gmp_useful = true;
             // Vue profonde hors de portée de tout étage direct : GMP pour
             // tous, sans budget (le f64 de repli serait faux partout).
@@ -430,7 +316,7 @@ pub fn correct_std_pixels_cached(
                 Some(phase) => {
                     let fixed_point = direct_fixed_applies(params, &phase);
                     gmp_only &= !fixed_point && !direct_stage_fits(params, 212.0);
-                    gmp_useful = !fixed_point || ctx.prec > 476;
+                    gmp_useful = !fixed_point;
                     direct_stages(params, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, flagged, cancel)
                 }
                 None => (Vec::new(), flagged.to_vec()),
@@ -441,25 +327,21 @@ pub fn correct_std_pixels_cached(
             dd_fixed = fixed.len();
             let rest_iters: f64 = rest.iter().map(|&i| iterations[i] as f64).sum();
             let frame_iters: f64 = iterations.iter().map(|&n| n as f64).sum();
-            // Budgeted : le plafond en PIXELS seulement — le budget de 5 % des
-            // itérations y coûtait ×4 (Perp. BS accueil 720p : 1 056 pixels
-            // évadés au-delà du dd, 1,25 s de GMP pour un rendu de 0,28 s).
             if rest.is_empty()
                 || gmp_only
                 || (gmp_useful
-                    && rel::gmp_escalation_allowed(
-                        rest.len(),
-                        n_pixels,
-                        rel::reliability_gmp_max_fraction(),
-                    ))
-                || (!quiet_over_budget && rest_iters <= STD_GMP_ITER_BUDGET * frame_iters)
+                    && (rel::gmp_escalation_allowed(rest.len(), n_pixels, rel::reliability_gmp_max_fraction())
+                        || rest_iters <= STD_GMP_ITER_BUDGET * frame_iters))
             {
                 fixed.extend(gmp_pixels(params, &ctx, cancel, &rest)?);
-            } else if quiet_over_budget {
-                warn_budgeted_left(rest.len(), n_pixels, params);
             } else {
+                let knob = if gmp_useful {
+                    "FRACTALL_RELIABILITY_GMP_MAX_FRACTION=1"
+                } else {
+                    "FRACTALL_DIRECT_WORK_BUDGET=inf"
+                };
                 eprintln!(
-                    "[RELIABILITY-STD] {} unreliable pixels ({:.2} %) left at their f64 value (type {:?}) — GMP recomputation over budget; set FRACTALL_RELIABILITY_GMP_MAX_FRACTION=1 to correct them all",
+                    "[RELIABILITY-STD] {} unreliable pixels ({:.2} %) left at their f64 value (type {:?}) — over the work budget; lower --iterations, or set {knob} to correct them all",
                     rest.len(),
                     100.0 * rest.len() as f64 / n_pixels.max(1) as f64,
                     params.fractal_type
@@ -488,25 +370,6 @@ pub fn correct_std_pixels_cached(
         );
     }
     Some(n)
-}
-
-/// Mode [`StdCorrection::Budgeted`] : des pixels signalés gardent leur valeur
-/// f64. Le mode ne corrige rien de plus, mais il le DIT — une fois par
-/// processus (la GUI rend des dizaines de passes), sur stderr. Jusqu'au
-/// 2026-12-04 il se taisait : l'axe `types` du harness mesure 1,3 % de pixels
-/// faux sur les vues d'accueil Buffalo / Burning Ship à 5000 itérations et
-/// 83-86 % sur leurs bords ×4096, là où Barnsley (mode `GmpCapped`) avertit.
-fn warn_budgeted_left(left: usize, n_pixels: usize, params: &FractalParams) {
-    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if left == 0 || WARNED.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    eprintln!(
-        "[RELIABILITY-STD] {} unreliable pixels ({:.2} %) left at their f64 value (type {:?}) — over the correction budget of this family; set FRACTALL_RELIABILITY_STD=all to correct them (slower). Reported once.",
-        left,
-        100.0 * left as f64 / n_pixels.max(1) as f64,
-        params.fractal_type
-    );
 }
 
 /// Budget du GMP pur des familles sans perturbation : Σ itérations des pixels

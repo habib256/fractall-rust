@@ -116,6 +116,7 @@ pub mod dd;
 pub mod qd;
 pub mod orbit_qd;
 mod correct_qd;
+pub(crate) mod long_stages;
 use correct_qd::qd_stage;
 
 /// Budget de la correction GMP pure des familles sans tier dd (Julia,
@@ -417,52 +418,23 @@ pub(crate) fn direct_beyond_dd_pixels(
     } else {
         rest
     };
-    let (more, rest) = direct_fixed_pixels(params, phase, rest, cancel);
+    let (more, rest) = if direct_fixed_applies(params, phase) {
+        long_stages::long_stages(params, crate::fractal::bytecode::direct_fixed::Map::Phases(phase), rest, cancel)
+    } else {
+        (Vec::new(), rest)
+    };
     fixed.extend(more);
     (fixed, rest, t_td, n_td)
 }
 
-/// Bits du dernier étage direct.
+/// Profondeur, en bits, au-delà de laquelle une vue ne passe plus par les
+/// étages directs (routage du sage compris). Ce n'est PAS la précision du
+/// dernier étage : une orbite chaotique y monte autant qu'il faut
+/// (`long_stages`).
 pub(crate) const DEEPEST_DIRECT_BITS: f64 = 980.0;
 
 /// Pour les corrections sans jeton d'annulation.
 static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
-
-/// Part des pixels au-delà de laquelle l'étage 980 b ne tourne pas.
-const FIXED_LONG_MAX_FRACTION: f64 = 0.01;
-
-/// Étages en VIRGULE FIXE (476 puis 980 bits, `bytecode::direct_fixed`) des
-/// pixels que le quad-double ne garantit pas. Le point du pixel est recalculé
-/// à la précision de l'étage (le `dc` de la correction n'a que ~256 bits).
-/// Le 980 b coûte trois fois le 476 b : il ne tourne que s'il reste au plus
-/// [`FIXED_LONG_MAX_FRACTION`] des pixels (plancher 16) — sauf en vue
-/// profonde, où la valeur f64 de repli ne vaut rien.
-fn direct_fixed_pixels(
-    params: &FractalParams,
-    phase: &[crate::fractal::bytecode::Phase],
-    flagged: Vec<usize>,
-    cancel: &AtomicBool,
-) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
-    use crate::fractal::bytecode::reliability as rel;
-    if flagged.is_empty() || !direct_fixed_applies(params, phase) {
-        return (Vec::new(), flagged);
-    }
-    let (mut fixed, mut rest) = if direct_stage_fits(params, 476.0) {
-        let (fixed, rest, _) = fixed_stage::<18>(params, phase, flagged, cancel);
-        (fixed, rest)
-    } else {
-        (Vec::new(), flagged)
-    };
-    let frame = params.width as usize * params.height as usize;
-    let allowed = effective_pixel_size(params) < SHALLOW_DD_PIXEL
-        || rel::gmp_escalation_allowed(rest.len(), frame, FIXED_LONG_MAX_FRACTION);
-    if !rest.is_empty() && allowed && direct_stage_fits(params, DEEPEST_DIRECT_BITS) {
-        let (more, left, _) = fixed_stage::<36>(params, phase, rest, cancel);
-        fixed.extend(more);
-        rest = left;
-    }
-    (fixed, rest)
-}
 
 /// Les étages en virgule fixe servent-ils ce rendu ? `FRACTALL_DIRECT_FIXED=0`
 /// les coupe (lu une fois).

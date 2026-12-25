@@ -1,0 +1,480 @@
+//! Étages LONGS de la correction directe (2026-12-26) : de 476 bits à autant
+//! qu'il en faut.
+//!
+//! L'erreur d'une orbite chaotique double en moyenne toutes les 1 à 5
+//! itérations : un compte `n` exige `λ·n` bits, avec `λ` propre à la vue
+//! (0,9 au bord de Buffalo, 0,35 Burning Ship, 0,2 Celtic). À 5 000 itérations
+//! cela va jusqu'à 4 400 bits — aucun compte n'y est hors de portée, seulement
+//! plus ou moins cher. Un échantillon mesure les besoins de la vue, puis la
+//! suite de largeurs la moins chère sert tous les pixels.
+//!
+//! Le coût croît comme `n³` : seul un budget de TRAVAIL le borne
+//! (`fractal::work`), jamais un nombre de bits ni de pixels. Il se compte dans
+//! un modèle fixe, pas en secondes : l'image ne dépend pas de la machine.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use num_complex::Complex64;
+use rayon::prelude::*;
+use rug::{Float, Integer};
+
+use super::{direct_point, direct_stage_fits, perf_enabled, DcGmpContext};
+use crate::fractal::bytecode::direct_dd::{DirectDdResult, E_MAX};
+use crate::fractal::bytecode::direct_fixed::{self as fx, Map};
+use crate::fractal::bytecode::{Formula, Op, Phase};
+use crate::fractal::{work, FractalParams, FractalType, PlaneTransform};
+
+/// Largeurs possibles, en chiffres de 28 bits. Les phases polynomiales ont déjà
+/// eu leur étage à 9 chiffres.
+const WIDTHS: [usize; 7] = [18, 36, 54, 80, 118, 172, fx::WIDEST];
+/// Celles des cartes hors bytecode, juste après le double-double.
+const MAP_WIDTHS: [usize; 11] = [9, 13, 18, 24, 36, 54, 72, 80, 118, 172, fx::WIDEST];
+/// Bits du premier passage au-delà de la plus grande largeur.
+const BIG_BITS: u32 = 10_240;
+/// Pixels itérés par paquet (la descente suspend leurs chiffres).
+const CHUNK: usize = 32_768;
+/// Pixels de l'échantillon.
+const SAMPLE: usize = 256;
+
+/// Travail au-delà duquel la correction s'annonce (~15 s sur 16 fils).
+const NOTICE_WORK: f64 = 2.5e11;
+
+/// Pixels garantis et pixels laissés.
+pub(crate) type Out = (Vec<(usize, u32, Complex64)>, Vec<usize>);
+
+/// Coût modèle d'une itération à `w` chiffres : ns·fil, tous les fils pris et
+/// en régime SOUTENU (i7-10700F : passé quelques secondes, sa limite de
+/// puissance divise le débit par ~1,5 et tous les noyaux y valent leur nombre
+/// de produits). Jusqu'à 18 chiffres les carrés sont déroulés.
+fn step_cost(map: Map, w: f64) -> f64 {
+    match map {
+        Map::Phases(_) if w <= 18.0 => 9.0 * w,
+        Map::Phases(_) => 13.0 * w + 0.18 * w * w,
+        // Trois produits complets au lieu de trois carrés.
+        Map::Barnsley => 6.0 * w + 0.72 * w * w,
+        // Racine par Newton : une dizaine de produits.
+        Map::HalfPower(_) => 60.0 * w + 2.5 * w * w,
+    }
+}
+
+/// Coût d'une orbite de `n` pas qui a besoin de `r` chiffres, tentée à `w` : la
+/// précision descend avec l'erreur accumulée ; refusée, elle s'arrête quand
+/// les `w` chiffres sont épuisés.
+fn orbit_cost(map: Map, n: f64, r: f64, w: f64) -> f64 {
+    let (n, used) = if r <= w { (n, r) } else { (n * w / r, w) };
+    let mean: f64 = (0..8).map(|k| step_cost(map, (w - used * (k as f64 + 0.5) / 8.0).max(9.0))).sum();
+    n * mean / 8.0
+}
+
+/// Coût d'une orbite au-delà de [`WIDTHS`] (GMP), précision doublée jusqu'au
+/// besoin.
+fn big_cost(n: f64, r: f64) -> f64 {
+    big_pass(n, (28.0 * r).max(BIG_BITS as f64))
+}
+
+/// Coût d'un passage GMP à `bits` bits.
+fn big_pass(n: f64, bits: f64) -> f64 {
+    n * 3.0 * (200.0 + 0.35 * (bits / 64.0).powf(1.7))
+}
+
+/// Un pixel de l'échantillon : itérations et chiffres nécessaires.
+#[derive(Clone, Copy, Debug)]
+struct Need {
+    n: f64,
+    digits: f64,
+}
+
+/// Suite de largeurs la moins chère pour ces besoins, et son coût moyen par
+/// pixel. `None` : passage GMP final nécessaire compris.
+fn cheapest_plan(map: Map, needs: &[Need], widths: &[usize]) -> (Vec<usize>, f64) {
+    let mut best = (Vec::new(), f64::INFINITY);
+    for mask in 0..1u32 << widths.len() {
+        let plan: Vec<usize> = (0..widths.len()).filter(|k| mask >> k & 1 == 1).map(|k| widths[k]).collect();
+        let cost: f64 = needs.iter().map(|p| pixel_cost(map, p, &plan)).sum();
+        if cost < best.1 {
+            best = (plan, cost);
+        }
+    }
+    (best.0, best.1 / needs.len().max(1) as f64)
+}
+
+fn pixel_cost(map: Map, p: &Need, plan: &[usize]) -> f64 {
+    let mut total = 0.0;
+    for &w in plan {
+        total += orbit_cost(map, p.n, p.digits, w as f64);
+        if p.digits <= w as f64 {
+            return total;
+        }
+    }
+    total + big_cost(p.n, p.digits)
+}
+
+/// Une étape de la suite : une largeur fixe, ou le GMP tracé.
+fn run_width(ctx: &Job, w: usize, pixels: &[usize], cancel: &AtomicBool) -> Vec<DirectDdResult> {
+    let t = Instant::now();
+    let mut out = Vec::with_capacity(pixels.len());
+    for chunk in pixels.chunks(CHUNK) {
+        out.extend(ctx.fixed(w, chunk, cancel));
+    }
+    if perf_enabled() {
+        let ok = out.iter().filter(|r| r.reliable).count();
+        let its: u64 = out.iter().map(|r| r.iteration as u64).sum();
+        eprintln!(
+            "[DIRECT-LONG] bits={} px={} kept={ok} iters={its} time={:.3}s",
+            fx::frac_bits(w),
+            pixels.len(),
+            t.elapsed().as_secs_f64()
+        );
+    }
+    out
+}
+
+/// Garantit les pixels `flagged` à la précision que chacun exige. Rend aussi
+/// ceux que le budget laisse.
+pub(crate) fn long_stages(params: &FractalParams, map: Map, flagged: Vec<usize>, cancel: &AtomicBool) -> Out {
+    let all = if matches!(map, Map::Phases(_)) { &WIDTHS[..] } else { &MAP_WIDTHS[..] };
+    let fits = |w: &usize| *w <= map.widest() && direct_stage_fits(params, fx::frac_bits(*w) as f64);
+    let widths: Vec<usize> = all.iter().copied().filter(fits).collect();
+    if flagged.is_empty() || widths.is_empty() {
+        return (Vec::new(), flagged);
+    }
+    let julia = match map {
+        Map::Phases(_) => Formula::is_julia_for(params.fractal_type),
+        Map::Barnsley => params.fractal_type == FractalType::BarnsleyJulia,
+        Map::HalfPower(_) => params.fractal_type == FractalType::MultibrotJulia,
+    };
+    let ctx = Job { params, map, julia };
+    let (mut fixed, mut rest) = (Vec::new(), flagged);
+    // Ordre des tuiles : dépend des fils. L'échantillon, donc le plan, non.
+    rest.sort_unstable();
+    // Échantillon régulier, mené par toutes les largeurs.
+    let stride = (rest.len() / SAMPLE).max(1);
+    let sample: Vec<usize> = rest.iter().copied().step_by(stride).collect();
+    let (mut needs, mut todo) = (Vec::with_capacity(sample.len()), sample);
+    let mut done = std::collections::HashSet::new();
+    // Bits par itération, mesurés sur les refus (la largeur y est épuisée).
+    let (mut spent_bits, mut spent_its) = (0.0, 0.0);
+    for &w in &widths {
+        if todo.is_empty() || cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut next = Vec::new();
+        for (&idx, r) in todo.iter().zip(run_width(&ctx, w, &todo, cancel)) {
+            if r.reliable {
+                fixed.push((idx, r.iteration, r.z));
+                done.insert(idx);
+                needs.push((r.iteration as f64, w));
+            } else {
+                spent_bits += fx::frac_bits(w) as f64;
+                spent_its += r.iteration.max(1) as f64;
+                next.push(idx);
+            }
+        }
+        todo = next;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return (fixed, Vec::new());
+    }
+    let rate = if spent_its > 0.0 { spent_bits / spent_its / 28.0 } else { 0.0 };
+    let digits = |n: f64| 2.0 + rate * n;
+    let mut needs: Vec<Need> = needs
+        .into_iter()
+        .map(|(n, w)| {
+            let floor = widths.iter().rev().find(|&&v| v < w).map_or(0.0, |&v| v as f64 + 1.0);
+            Need { n, digits: digits(n).clamp(floor.min(w as f64), w as f64) }
+        })
+        .collect();
+    let cap = params.iteration_max as f64;
+    needs.extend(todo.iter().map(|_| Need { n: cap, digits: digits(cap).max(fx::WIDEST as f64 + 1.0) }));
+    rest.retain(|i| !done.contains(i));
+    if rest.is_empty() {
+        return (fixed, rest);
+    }
+    let (plan, mean) = cheapest_plan(map, &needs, &widths);
+    let total = mean * rest.len() as f64;
+    work::report(total);
+    // Budget : les largeurs qui tiennent, dans l'ordre — donc les pixels les
+    // moins chers d'abord.
+    let mut left = work::frame_budget();
+    let scale = rest.len() as f64 / needs.len() as f64;
+    if perf_enabled() {
+        eprintln!(
+            "[DIRECT-LONG] px={} bits/iter={:.3} plan={plan:?} work={:.3e} budget={left:.1e}",
+            rest.len(),
+            rate * 28.0,
+            total
+        );
+    }
+    if total.min(left) > NOTICE_WORK {
+        eprintln!(
+            "[RELIABILITY-STD] {} chaotic pixels need up to {:.0} bits each: exact correction under way, about {:.0} s on {} threads (FRACTALL_DIRECT_WORK_BUDGET=0 skips it)",
+            rest.len(),
+            28.0 * needs.iter().map(|p| p.digits).fold(0.0, f64::max),
+            total.min(left) * 1e-9 / rayon::current_num_threads() as f64,
+            rayon::current_num_threads()
+        );
+    }
+    let mut pending: Vec<Need> = needs;
+    for w in plan {
+        let cost: f64 = scale * pending.iter().map(|p| orbit_cost(map, p.n, p.digits, w as f64)).sum::<f64>();
+        if rest.is_empty() || cost > left || cancel.load(Ordering::Relaxed) {
+            return (fixed, rest);
+        }
+        left -= cost;
+        pending.retain(|p| p.digits > w as f64);
+        let mut next = Vec::new();
+        for (&idx, r) in rest.iter().zip(run_width(&ctx, w, &rest, cancel)) {
+            if r.reliable {
+                fixed.push((idx, r.iteration, r.z));
+            } else {
+                next.push(idx);
+            }
+        }
+        rest = next;
+    }
+    let cost: f64 = rest.len() as f64 * big_cost(cap, digits(cap));
+    // Part de chacun dans le budget restant : elle borne le doublement.
+    let share = left / rest.len().max(1) as f64;
+    if !matches!(map, Map::Phases(_)) || rest.is_empty() || cost > left || cancel.load(Ordering::Relaxed) {
+        return (fixed, rest);
+    }
+    let tried: Vec<_> = rest.par_iter().with_max_len(1).map(|&idx| (idx, ctx.big(idx, BIG_BITS, share, cancel))).collect();
+    rest.clear();
+    for (idx, r) in tried {
+        match r {
+            Some(r) => fixed.push((idx, r.iteration, r.z)),
+            None => rest.push(idx),
+        }
+    }
+    (fixed, rest)
+}
+
+struct Job<'a> {
+    params: &'a FractalParams,
+    map: Map<'a>,
+    julia: bool,
+}
+
+impl Job<'_> {
+    /// Centre et décalages exacts à `prec` bits.
+    fn frame(&self, prec: u32) -> (Float, Float, DcGmpContext) {
+        let p = self.params;
+        let parse = |hp: &Option<String>, f: f64| match hp.as_deref().map(Float::parse) {
+            Some(Ok(v)) => Float::with_val(prec, v),
+            _ => Float::with_val(prec, f),
+        };
+        (parse(&p.center_x_hp, p.center_x), parse(&p.center_y_hp, p.center_y), DcGmpContext::new(p, prec))
+    }
+
+    /// `pixels` à `w` chiffres ; un point hors du domaine est refusé.
+    fn fixed(&self, w: usize, pixels: &[usize], cancel: &AtomicBool) -> Vec<DirectDdResult> {
+        let p = self.params;
+        let (cx, cy, dc) = self.frame(fx::frac_bits(w) + 64);
+        let (width, height) = (p.width.max(1) as usize, p.height.max(1) as usize);
+        let point = |idx: usize| direct_point(p, &cx, &cy, &dc, idx, width);
+        let digits = |v: &Float| fx::digits_of(v, w);
+        let separable = p.plane_transform == PlaneTransform::Mu && dc.rot.is_none() && dc.aa_jitter.is_none();
+        // Une abscisse par colonne et une ordonnée par ligne, sinon un point
+        // par pixel : `at(k)` donne leurs indices.
+        let (xs, ys): (Vec<_>, Vec<_>) = if separable && pixels.len() > width + height {
+            (
+                (0..width).into_par_iter().map(|i| digits(&point(i).0)).collect(),
+                (0..height).into_par_iter().map(|j| digits(&point(j * width).1)).collect(),
+            )
+        } else {
+            pixels.par_iter().map(|&i| point(i)).map(|(x, y)| (digits(&x), digits(&y))).unzip()
+        };
+        let by_line = separable && pixels.len() > width + height;
+        let at = |k: usize| if by_line { (pixels[k] % width, pixels[k] / width) } else { (k, k) };
+        let inside: Vec<usize> =
+            (0..pixels.len()).filter(|&k| xs[at(k).0].is_some() && ys[at(k).1].is_some()).collect();
+        let none = DirectDdResult { iteration: 0, z: Complex64::new(0.0, 0.0), reliable: false };
+        let mut out = vec![none; pixels.len()];
+        let seed = [p.seed.re, p.seed.im].map(|v| digits(&Float::with_val(64, v)));
+        let [Some(sx), Some(sy)] = seed else { return out };
+        let point = |m: usize| {
+            let (i, j) = at(inside[m]);
+            (xs[i].as_deref().unwrap_or(&sx), ys[j].as_deref().unwrap_or(&sy))
+        };
+        let tried = fx::iterate_wide(
+            self.map,
+            w,
+            inside.len(),
+            &point,
+            (&sx, &sy),
+            self.julia,
+            p.iteration_max,
+            p.bailout,
+            cancel,
+        );
+        for (k, r) in inside.into_iter().zip(tried) {
+            out[k] = r;
+        }
+        out
+    }
+
+    /// Un pixel en entiers GMP tracés, précision doublée jusqu'à la garantie.
+    /// (Phases polynomiales seulement.) `None` : `budget` épuisé, ou annulé. Sans
+    /// ce budget un pixel indécidable doublait ses nombres jusqu'à remplir la
+    /// mémoire de la machine.
+    fn big(&self, idx: usize, mut bits: u32, mut budget: f64, cancel: &AtomicBool) -> Option<DirectDdResult> {
+        let Map::Phases(phase) = self.map else { return None };
+        loop {
+            budget -= big_pass(self.params.iteration_max as f64, bits as f64);
+            if budget < 0.0 {
+                return None;
+            }
+            let (cx, cy, dc) = self.frame(bits + 64);
+            let point = direct_point(self.params, &cx, &cy, &dc, idx, self.params.width.max(1) as usize);
+            let r = iterate_big(phase, &point, self.params, self.julia, bits, cancel)?;
+            if r.reliable {
+                return Some(r);
+            }
+            bits = bits.checked_mul(2)?;
+        }
+    }
+}
+
+/// Orbite tracée en virgule fixe GMP, `bits` bits de fraction au départ, puis
+/// de moins en moins à mesure que l'erreur grandit. Même garantie que
+/// `direct_fixed`. `None` : annulé, ou point hors du domaine.
+fn iterate_big(
+    phase: &[Phase],
+    point: &(Float, Float),
+    params: &FractalParams,
+    julia: bool,
+    bits: u32,
+    cancel: &AtomicBool,
+) -> Option<DirectDdResult> {
+    let fixed = |v: &Float| {
+        let prec = v.prec().max(64);
+        Float::with_val(prec, v << bits).to_integer_round(rug::float::Round::Zero).map(|r| r.0)
+    };
+    let p = [fixed(&point.0)?, fixed(&point.1)?];
+    let s = [params.seed.re, params.seed.im].map(|v| fixed(&Float::with_val(64, v)));
+    let [Some(sx), Some(sy)] = s else { return None };
+    let (mut z, mut c) = if julia { (p, [sx, sy]) } else { ([sx, sy], p) };
+    let mut f = bits;
+    // log₂ de l'erreur en unités 2^−f ; chaque pas la majore de 1e-9.
+    let mut e = 1.0f64;
+    let grow = |a: f64, b: f64| a.max(b) + (1.0 + (-(a - b).abs()).exp2()).log2() + 1e-9;
+    let real = |v: &Integer, f: u32| {
+        let (m, x) = v.to_f64_exp();
+        m * 2f64.powi((x as i64 - f as i64).clamp(-1070, 1000) as i32)
+    };
+    let norm = |z: &[Integer; 2], f: u32| real(&z[0], f).hypot(real(&z[1], f));
+    let mul = |a: &[Integer; 2], b: &[Integer; 2], f: u32| {
+        let re = Integer::from(&a[0] * &b[0]) - Integer::from(&a[1] * &b[1]);
+        let im = Integer::from(&a[0] * &b[1]) + Integer::from(&a[1] * &b[0]);
+        [re >> f, im >> f]
+    };
+    // Hors du cercle d'évasion ? `None` : l'erreur ne permet pas de le dire. La
+    // norme f64 tranche presque toujours ; sinon `|z|² − R²` exact (le cercle
+    // peut traverser une vue profonde entière). Une égalité qui survit à des
+    // milliers de bits est une égalité : évadé, comme `|z|² < R²` est faux.
+    let r2 = Float::with_val(128, params.bailout).square();
+    let outside = |z: &[Integer; 2], e: f64, f: u32| -> Option<bool> {
+        let (n, err) = (norm(z, f), (e - f as f64).exp2());
+        let slack = err + 1e-12 * params.bailout;
+        if (n - params.bailout).abs() > slack {
+            return Some(n > params.bailout);
+        }
+        let square = Integer::from(z[0].square_ref()) + Integer::from(z[1].square_ref());
+        let limit = Float::with_val(2 * f + 128, &r2 << (2 * f)).to_integer().unwrap_or_default();
+        let gap = square - limit;
+        let (m, x) = gap.to_f64_exp();
+        let size = if gap == 0 { f64::NEG_INFINITY } else { m.abs().log2() + x as f64 };
+        if size > (2.0 * params.bailout + 1.0).log2() + 1.0 + e + f as f64 {
+            return Some(gap > 0);
+        }
+        (e < 0.5 * f as f64).then_some(true)
+    };
+    let mut store: ([Integer; 2], f64, f64) = (z.clone(), 0.0, e);
+    let mut it = 0u32;
+    loop {
+        let n = norm(&z, f);
+        let err = (e - f as f64).exp2();
+        let done = |ok| Some(DirectDdResult { iteration: it, z: Complex64::new(real(&z[0], f), real(&z[1], f)), reliable: ok });
+        if it >= params.iteration_max {
+            return done(true);
+        }
+        match outside(&z, e, f) {
+            Some(true) => return done(err < E_MAX.max(0.01 * n)),
+            Some(false) if err < E_MAX => {}
+            _ => return done(false),
+        }
+        if it % 64 == 0 {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            // Mots entiers sous le bruit (24 bits de garde) : retirés.
+            let drop = ((e - 24.0) / 64.0).floor().max(0.0) as u32 * 64;
+            if drop >= (f / 16).max(64) && f - drop >= 128 {
+                for v in z.iter_mut().chain(c.iter_mut()) {
+                    *v >>= drop;
+                }
+                f -= drop;
+                e = grow(e - drop as f64, 1.0);
+            }
+        }
+        for ph in phase {
+            for op in &ph.ops {
+                match op {
+                    Op::Sqr => {
+                        let n = norm(&z, f) * (1.0 + 1e-15) + 1e-300;
+                        e = grow(grow(e + (2.0 * n).log2(), 2.0 * e - f as f64), 2.0);
+                        let s = Integer::from(&z[0] + &z[1]).square();
+                        let (a, b) = (Integer::from(z[0].square_ref()), Integer::from(z[1].square_ref()));
+                        let im = s - &a - &b;
+                        z = [(a - b) >> f, im >> f];
+                    }
+                    Op::Store => store = (z.clone(), norm(&z, f) * (1.0 + 1e-15) + 1e-300, e),
+                    Op::Mul => {
+                        let n = norm(&z, f) * (1.0 + 1e-15) + 1e-300;
+                        let cross = grow(e + store.1.log2(), store.2 + n.log2());
+                        e = grow(grow(cross, e + store.2 - f as f64), 2.0);
+                        z = mul(&z, &store.0, f);
+                    }
+                    Op::Rot { cos_theta, sin_theta } => {
+                        let at = |v: f64| {
+                            Float::with_val(f + 64, Float::with_val(64, v) << f)
+                                .to_integer_round(rug::float::Round::Zero)
+                                .map_or_else(Integer::new, |r| r.0)
+                        };
+                        let n = norm(&z, f) + 1.0;
+                        e = grow(grow(e + (cos_theta.hypot(*sin_theta) * (1.0 + 1e-15)).log2(), 1.0 + n.log2()), 2.0);
+                        z = mul(&z, &[at(*cos_theta), at(*sin_theta)], f);
+                    }
+                    Op::AbsX => z[0].abs_mut(),
+                    Op::AbsY => z[1].abs_mut(),
+                    Op::NegX => z[0] = -std::mem::take(&mut z[0]),
+                    Op::NegY => z[1] = -std::mem::take(&mut z[1]),
+                    Op::Add => {
+                        z[0] += &c[0];
+                        z[1] += &c[1];
+                        e = grow(e, 1.0);
+                    }
+                }
+            }
+            it += 1;
+            // L'évasion se juge à chaque phase, comme dans les autres étages.
+            if phase.len() > 1 && it < params.iteration_max && norm(&z, f) >= params.bailout * 0.5 {
+                let (n, err) = (norm(&z, f), (e - f as f64).exp2());
+                let side = outside(&z, e, f);
+                if side != Some(false) {
+                    let ok = side == Some(true) && err < E_MAX.max(0.01 * n);
+                    let z = Complex64::new(real(&z[0], f), real(&z[1], f));
+                    return Some(DirectDdResult { iteration: it, z, reliable: ok });
+                }
+            }
+            if it >= params.iteration_max {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "long_stages_tests.rs"]
+mod tests;

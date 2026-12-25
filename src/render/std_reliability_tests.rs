@@ -422,16 +422,16 @@ fn family_correction_runs_direct_stages_before_the_gmp_budget() {
     assert!(distinct > 500 && wrong <= 1, "{wrong} pixels faux, {distinct} comptes");
 }
 
-/// Hybride à pliage : budgété, et vue d'accueil juste.
+/// Hybride à pliage : suivi par défaut, vue d'accueil juste.
 #[test]
-fn folding_hybrid_is_budgeted_and_its_home_view_matches_gmp() {
+fn folding_hybrid_home_view_matches_gmp() {
     let (w, h) = (96u32, 60u32);
     let mut p = default_params_for_type(FractalType::Mandelbrot, w, h);
     p.formula.hybrid_phases = Some(vec![FractalType::Mandelbrot, FractalType::BurningShip]);
     p.iteration_max = 2000;
     let phases = crate::fractal::bytecode::hybrid_formula(&p).unwrap().phases;
     let plan = |scope| plan_for(&p, &phases, ReliabilityMode::Escalate, scope);
-    assert_eq!(plan(StdScope::MandelbrotJulia), Some((StdCorrection::Budgeted, true)));
+    assert_eq!(plan(StdScope::MandelbrotJulia), Some((StdCorrection::GmpCapped, true)));
     assert_eq!(plan(StdScope::All), Some((StdCorrection::GmpCapped, true)));
     let cancel = Arc::new(AtomicBool::new(false));
     let render = |p: &FractalParams| {
@@ -444,8 +444,7 @@ fn folding_hybrid_is_budgeted_and_its_home_view_matches_gmp() {
     q.engine.precision_bits = 1024;
     let judge = render(&q);
     let wrong = (0..(w * h) as usize).filter(|&i| out.iterations[i] != judge.iterations[i]).count();
-    println!("hybride accueil : {wrong} faux");
-    assert!(wrong <= 2, "{wrong} faux");
+    assert_eq!(wrong, 0);
 }
 
 /// Vues d'accueil des familles à pliage par le dispatcher de production :
@@ -503,19 +502,38 @@ fn fold_home_views_match_gmp_by_default() {
     }
 }
 
+/// Bords ×4096 des familles à pliage, d'une orbite sur deux au plus bornée :
+/// un compte `n` y demande jusqu'à ~0,9·n bits. Chaque pixel est celui du GMP
+/// (deux précisions). Jusqu'au 2026-12-26 la correction y renonçait : 18 à
+/// 32 % de pixels faux à 1 000 itérations, 73 à 88 % à 5 000.
 #[test]
-fn budgeted_probe_gives_up_only_on_edges() {
+fn chaotic_fold_edges_match_gmp() {
+    let cancel = Arc::new(AtomicBool::new(false));
     for (ty, cx, cy) in [
         (FractalType::BurningShip, -0.857635498046875, -0.591802978515625),
         (FractalType::Buffalo, -1.524261474609375, -0.731927490234375),
         (FractalType::Celtic, -1.2645797729492188, -0.14105072021484374),
         (FractalType::PerpendicularBurningShip, -0.756500244140625, -0.556121826171875),
     ] {
-        let mut p = default_params_for_type(ty, 160, 100);
-        p.iteration_max = 5000;
-        assert!(!budgeted_probe_gives_up(&p, &phase(ty)), "{ty:?} accueil");
-        let edge = scene(ty, cx, cy, 4096.0, 160, 100, 5000);
-        assert!(budgeted_probe_gives_up(&edge, &phase(ty)), "{ty:?} bord");
+        let p = scene(ty, cx, cy, 4096.0, 48, 30, 1200);
+        let render = |p: &FractalParams| {
+            crate::render::render_request(crate::render::RenderRequest::new(p, &cancel), &mut None).unwrap().iterations
+        };
+        let out = render(&p);
+        let gmp = |bits: u32| {
+            let mut q = p.clone();
+            q.engine.precision_bits = bits;
+            let all: Vec<usize> = (0..out.len()).collect();
+            let r = gmp_pixels(&q, &GmpPointContext::new(&q), &cancel, &all).unwrap();
+            r.into_iter().map(|g| g.1).collect::<Vec<_>>()
+        };
+        let (a, b) = (gmp(1536), gmp(3072));
+        assert_eq!(a, b, "{ty:?} : juge non convergé");
+        let wrong = (0..out.len()).filter(|&i| out[i] != b[i]).count();
+        let late = b.iter().filter(|&&n| n > 200 && n < 1200).count();
+        println!("{ty:?} : {wrong} faux, {late} évadés tardifs");
+        assert!(late > 100, "{ty:?} : vue sans intérêt");
+        assert_eq!(wrong, 0, "{ty:?}");
     }
 }
 
@@ -551,12 +569,12 @@ fn tracking_plan_routes_families() {
         plan_for(&pl, &mp, esc, StdScope::MandelbrotJulia),
         Some((StdCorrection::GmpCapped, true))
     );
-    // Burning Ship : budgété par défaut, GMP sous plafond en `all`.
+    // Familles à pliage : étages directs, par défaut comme en `all`.
     let bs = default_params_for_type(FractalType::BurningShip, 64, 64);
     let bp = phase(FractalType::BurningShip);
     assert_eq!(
         plan_for(&bs, &bp, esc, StdScope::MandelbrotJulia),
-        Some((StdCorrection::Budgeted, true))
+        Some((StdCorrection::GmpCapped, true))
     );
     assert_eq!(
         plan_for(&bs, &bp, esc, StdScope::All),
@@ -584,12 +602,11 @@ fn tracking_plan_routes_families() {
         plan_for(&cj, &cjp, esc, StdScope::All),
         Some((StdCorrection::GmpCapped, true))
     );
-    // Perp. BS : budgété par défaut, GMP sous plafond en `all`.
     let pb = default_params_for_type(FractalType::PerpendicularBurningShip, 64, 64);
     let pbp = phase(FractalType::PerpendicularBurningShip);
     assert_eq!(
         plan_for(&pb, &pbp, esc, StdScope::MandelbrotJulia),
-        Some((StdCorrection::Budgeted, true))
+        Some((StdCorrection::GmpCapped, true))
     );
     assert_eq!(
         plan_for(&pb, &pbp, esc, StdScope::All),

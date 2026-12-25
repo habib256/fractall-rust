@@ -2084,6 +2084,7 @@ mod tests {
             predicted_change: 0.001,
             ceiling_hit: false,
             no_escape: false,
+            work_limited: false,
             round_log: Vec::new(),
         };
         let lines = auto_iterations_messages(&r);

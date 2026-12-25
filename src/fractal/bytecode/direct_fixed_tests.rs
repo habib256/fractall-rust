@@ -13,7 +13,7 @@ fn value(d: &[i64]) -> Float {
         v <<= B;
         v += x;
     }
-    Float::with_val(8192, v) >> frac_bits(d.len())
+    Float::with_val(16384, v) >> frac_bits(d.len())
 }
 
 fn lane<const N: usize>(a: &[Row; N], l: usize) -> [i64; N] {
@@ -31,8 +31,10 @@ fn check_ops<const N: usize>() {
         state
     };
     let half = 1i64 << (B - 1);
-    let (mut worst, u) = (0.0f64, ulp(N));
-    for t in 0..1500 {
+    let mut worst = 0.0f64;
+    // En unités (`ulp` est nulle au-delà de 38 chiffres).
+    let units = |v: Float| Float::with_val(64, v << frac_bits(N)).to_f64();
+    for t in 0..if N > 36 { 84 } else { 1500 } {
         let mut gen = || -> [Row; N] {
             let mut a = [[0i64; 8]; N];
             for l in 0..8 {
@@ -50,18 +52,19 @@ fn check_ops<const N: usize>() {
         };
         let (a, b) = (gen(), gen());
         let (mut x, mut y, mut s, mut m) = (a, b, a, a);
-        sqr_step(&mut x, &mut y, 0);
+        // z² + (b, a) : `c` entre dans la chaîne de retenues du carré.
+        sqr_step(&mut x, &mut y, (&b, &a), 0, &mut Work::new());
         add_step(&mut s, &b, 0);
-        abs_step(&mut m);
+        abs_step(&mut m, 0);
         let h = head(&a);
         for l in 0..8 {
             let (va, vb) = (value(&lane(&a, l)), value(&lane(&b, l)));
-            let re = Float::with_val(8192, va.square_ref()) - Float::with_val(8192, vb.square_ref());
-            let im = Float::with_val(8192, &va * &vb) * 2u32;
-            let er = (value(&lane(&x, l)) - re).to_f64() / u;
-            let ei = (value(&lane(&y, l)) - im).to_f64() / u;
+            let re = Float::with_val(16384, va.square_ref()) - Float::with_val(16384, vb.square_ref()) + &vb;
+            let im = Float::with_val(16384, &va * &vb) * 2u32 + &va;
+            let er = units(value(&lane(&x, l)) - re);
+            let ei = units(value(&lane(&y, l)) - im);
             worst = worst.max(er.hypot(ei));
-            assert_eq!(value(&lane(&s, l)), Float::with_val(8192, &va + &vb), "N={N} somme");
+            assert_eq!(value(&lane(&s, l)), Float::with_val(16384, &va + &vb), "N={N} somme");
             assert_eq!(value(&lane(&m, l)), va.clone().abs(), "N={N} module");
             let f = va.to_f64();
             assert!((h[l] - f).abs() <= TAIL + f.abs() * 2.3e-16, "N={N} tête {} {f}", h[l]);
@@ -82,19 +85,21 @@ fn fixed_ops_match_gmp_within_bounds() {
     check_ops::<9>();
     check_ops::<18>();
     check_ops::<36>();
+    check_ops::<100>();
+    check_ops::<WIDEST>();
 }
 
 /// Mandelbrot-like, tous les points depuis le départ.
 fn job_of<'a, const N: usize>(
     phase: &'a [Phase],
     pts: &'a [([i64; N], [i64; N])],
-    point: PointOf<'a>,
+    point: PointOf<'a, 'a>,
     zero: &'a ([i64; N], [i64; N]),
     iteration_max: u32,
     next: usize,
-) -> Job<'a> {
+) -> Job<'a, 'a> {
     let other = (&zero.0[..], &zero.1[..]);
-    Job { phase, len: pts.len(), point, other, julia: false, iteration_max, bailout: 25.0, resume: None, next }
+    Job { map: Map::Phases(phase), len: pts.len(), point, other, julia: false, iteration_max, bailout: 25.0, resume: None, next }
 }
 
 /// Un palier de la descente (`lo` premiers chiffres ignorés) fait le calcul
@@ -115,13 +120,13 @@ fn short_steps_equal_the_shorter_kernel() {
         let short: [[Row; 20]; 4] = std::array::from_fn(|_| std::array::from_fn(|i| gen(i == 19)));
         let long = short.map(|a| -> [Row; 36] { std::array::from_fn(|i| if i < LO { [0; 8] } else { a[i - LO] }) });
         let run = |[mut x, mut y, u, v]: [[Row; 20]; 4]| {
-            sqr_step(&mut x, &mut y, 0);
+            sqr_step(&mut x, &mut y, (&u, &v), 0, &mut Work::new());
             add_step(&mut x, &u, 0);
             mul_step(&mut x, &mut y, &u, &v, 0);
             (x, y)
         };
         let run_long = |[mut x, mut y, u, v]: [[Row; 36]; 4]| {
-            sqr_step(&mut x, &mut y, LO);
+            sqr_step(&mut x, &mut y, (&u, &v), LO, &mut Work::new());
             add_step(&mut x, &u, LO);
             mul_step(&mut x, &mut y, &u, &v, LO);
             (x, y)
@@ -237,19 +242,19 @@ fn avx2_fixed_lanes_match_portable_lanes() {
             v
         };
         let job = job_of(&phase, &pts, &point, &zero, 800, next);
-        let (a, left_a) = drive::<N, Row>(&job, &Queue::new(&NEVER), 0);
+        let (a, left_a) = drive::<N, false, Row>(&job, &Queue::new(&NEVER), 0);
         let a = sorted(a);
         // SAFETY : `avx2` et `fma` viennent d'être détectés.
-        let (b, left_b) = unsafe { drive_avx2::<N>(&job, &Queue::new(&NEVER), 0) };
+        let (b, left_b) = unsafe { drive_avx2::<N, false>(&job, &Queue::new(&NEVER), 0) };
         assert_eq!(a, sorted(b), "{ft:?} N={N}");
         // Orbites suspendues au palier : mêmes chiffres, puis même suite.
         assert_eq!((&left_a.meta, &left_a.digits), (&left_b.meta, &left_b.digits), "{ft:?} N={N}");
         assert!(next == 0 || left_a.meta.len() > 10, "{ft:?} N={N} : {} suspendues", left_a.meta.len());
         if next > UNROLLED {
-            let job = Job { len: left_a.meta.len(), resume: Some(&left_a), next: 0, ..job };
-            let (a, _) = drive::<N, Row>(&job, &Queue::new(&NEVER), N - next);
+            let job = job.on(left_a.meta.len(), &point, Some(&left_a), 0);
+            let (a, _) = drive::<N, false, Row>(&job, &Queue::new(&NEVER), N - next);
             // SAFETY : idem.
-            let (b, _) = unsafe { drive_avx2::<N>(&job, &Queue::new(&NEVER), N - next) };
+            let (b, _) = unsafe { drive_avx2::<N, false>(&job, &Queue::new(&NEVER), N - next) };
             assert_eq!(sorted(a), sorted(b), "{ft:?} N={N} palier {next}");
         }
         assert!(a.iter().any(|r| r.1.reliable && r.1.iteration < 800));
@@ -268,12 +273,12 @@ fn bench_fixed() {
     let phase = compile_formula(FractalType::Mandelbrot, 2.0).unwrap().phases;
     let fold = compile_formula(FractalType::Buffalo, 2.0).unwrap().phases;
     fn run<const N: usize>(phase: &[Phase]) {
-        let c = (Float::with_val(1100, -0.12) / 3u32 * 3u32, Float::with_val(1100, 0.1));
+        let c = (Float::with_val(8000, -0.12) / 3u32 * 3u32, Float::with_val(8000, 0.1));
         let pts = vec![dig::<N>(&c); 8];
         let zero = ([0; N], [0; N]);
         let t = std::time::Instant::now();
         let point = |k: usize| (&pts[k].0[..], &pts[k].1[..]);
-        let (r, _) = worker::<N>(&job_of(phase, &pts, &point, &zero, 300_000, 0), &Queue::new(&NEVER), 0);
+        let (r, _) = worker::<N, false>(&job_of(phase, &pts, &point, &zero, 40_000_000 / (N * N) as u32, 0), &Queue::new(&NEVER), 0);
         let its: u64 = r.iter().map(|r| r.1.iteration as u64).sum();
         println!("{} b : {:.1} ns/it", frac_bits(N), t.elapsed().as_secs_f64() * 1e9 / its as f64);
     }
@@ -283,6 +288,11 @@ fn bench_fixed() {
     run::<12>(&phase);
     run::<18>(&phase);
     run::<36>(&phase);
+    run::<54>(&phase);
+    run::<43>(&phase);
+    run::<80>(&phase);
+    run::<160>(&phase);
+    run::<WIDEST>(&phase);
     println!("Buffalo :");
     run::<18>(&fold);
 }
