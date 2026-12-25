@@ -770,6 +770,33 @@ pub(crate) fn escape_undetermined(bound: f32, z_final: Complex64, bailout: f64) 
     }
 }
 
+/// Vue traversée par le cercle d'évasion : `|z|` y diffère de `R` de moins que
+/// l'arrondi f64, et le compte est faux d'une unité sur la moitié des pixels
+/// (Burning Ship 1e24). Version de [`escape_undetermined`] limitée aux
+/// `CIRCLE_BAND` autour de `R` : le test complet signale aussi les bords
+/// chaotiques, où `E` surestime (+75 à +195 %, opt-in `FRACTALL_F64_MARGIN`) ;
+/// celle-ci ne touche presque aucun pixel d'une vue structurée. Juge le pas de
+/// sortie ET le précédent, relu par `|z_{n−1}|² = |z_n − c|` (un pliage ou une
+/// conjugaison conserve le module) : resté juste SOUS le cercle, il sort un pas
+/// trop tard.
+#[inline]
+pub(crate) fn circle_undetermined(bound: f32, z_final: Complex64, c: Complex64, bailout: f64) -> f32 {
+    if bound.is_finite() && on_escape_circle((bound as f64).min(CIRCLE_BAND), z_final, c, bailout) {
+        f32::INFINITY
+    } else {
+        bound
+    }
+}
+
+pub(crate) const CIRCLE_BAND: f64 = 1e-9;
+
+/// `|z_n|` ou `|z_{n−1}|` à moins de `e` (plus l'arrondi f64) de `R` ?
+#[inline]
+pub(crate) fn on_escape_circle(e: f64, z_final: Complex64, c: Complex64, bailout: f64) -> bool {
+    let at = |r: f64| (r - bailout).abs() <= e + 1e-14 * bailout;
+    at(z_final.norm()) || at((z_final - c).norm().sqrt())
+}
+
 pub(crate) const EXP_BLA_EPSILON: f64 = 1.0 / (1u64 << 53) as f64;
 
 /// Epsilon de la table BLA f64 (miroir de `F64_BLA_EPSILON` du build) : erreur
@@ -1181,6 +1208,7 @@ fn try_bytecode_unified_path(
             error_bound = if f64_escape_margin_enabled() {
                 escape_undetermined(tracker.error_bound(), res.z_final, params.bailout)
             } else {
+                // (Cercle d'évasion : `settle_circle_pixels`, en fin de rendu.)
                 tracker.error_bound()
             };
             return Some(res);
@@ -1190,8 +1218,8 @@ fn try_bytecode_unified_path(
         // Boucles rapides à noyau statique, monomorphisées avec le traqueur
         // (résultat bit-identique à la boucle non suivie). Les pixels flaggés
         // sont recalculés en GMP pur par l'appelant (pas de tier dd pour ces
-        // familles). Julia par défaut ; Burning Ship / Tricorn en opt-in
-        // (`FRACTALL_RELIABILITY_FAMILY=all`, cf. `family_tracking_enabled`).
+        // familles). Actif par défaut, `FRACTALL_RELIABILITY_FAMILY=0` le coupe
+        // (cf. `family_tracking_enabled`).
         if reliability.tracks()
             && family_tracking_enabled(params.fractal_type)
             && !params.channels.enable_orbit_traps
@@ -1215,7 +1243,12 @@ fn try_bytecode_unified_path(
                 error_bound = if f64_escape_margin_enabled() {
                     escape_undetermined(tracker.error_bound(), res.z_final, params.bailout)
                 } else {
-                    tracker.error_bound()
+                    let c = if is_julia {
+                        params.seed
+                    } else {
+                        Complex64::new(params.center_x, params.center_y)
+                    };
+                    circle_undetermined(tracker.error_bound(), res.z_final, c, params.bailout)
                 };
                 return Some(res);
             }
@@ -1290,7 +1323,9 @@ fn try_bytecode_unified_path(
 /// - défaut : **Julia seulement** — l'étude du 2026-11-06 (sonde
 ///   `examples/probe_truth`, GMP 256 b == 512 b) y a mesuré 0,7 % de pixels
 ///   faux non signalés (jusqu'à 812 itérations d'écart), tous rattrapés ;
-/// - `all` : corrige aussi Burning Ship. Historique : pour ces deux familles la sonde
+/// - **Burning Ship corrigé par défaut depuis le 2026-12-25** (`all` = défaut) :
+///   bords 1e13 à 1e20 faux à 55-60 %, ramenés à quelques pixels par les étages
+///   directs. Historique : pour ces deux familles la sonde
 ///   n'a trouvé AUCUN pixel faux adjudicable : scènes profondes de bord soit
 ///   à vérité GMP non convergée (12-70 % des pixels changent entre 256 et
 ///   512 b — chaos, le traqueur y flagge ~100 % et la correction est hors
@@ -1309,28 +1344,14 @@ pub(crate) fn family_tracking_enabled(fractal_type: crate::fractal::FractalType)
     use crate::fractal::FractalType;
     // (Julia, Tricorn, Burning Ship)
     static ON: OnceLock<(bool, bool, bool)> = OnceLock::new();
-    let (julia, tricorn, _) = *ON.get_or_init(|| {
+    let (julia, tricorn, others) = *ON.get_or_init(|| {
         family_scope(std::env::var("FRACTALL_RELIABILITY_FAMILY").ok().as_deref())
     });
     match fractal_type {
         FractalType::Julia => julia,
         FractalType::Tricorn => tricorn,
-        // Suivi même sans correction : le rendu avertit (cf.
-        // [`family_correction_enabled`]).
-        _ => tricorn,
+        _ => others,
     }
-}
-
-/// Les pixels signalés de cette famille sont-ils corrigés ? Burning Ship ne
-/// l'est qu'avec `FRACTALL_RELIABILITY_FAMILY=all` ; par défaut ses pixels
-/// signalés gardent leur valeur f64, avec un avertissement.
-pub(crate) fn family_correction_enabled(fractal_type: crate::fractal::FractalType) -> bool {
-    use crate::fractal::FractalType;
-    static ALL: OnceLock<bool> = OnceLock::new();
-    !matches!(fractal_type, FractalType::BurningShip)
-        || *ALL.get_or_init(|| {
-            family_scope(std::env::var("FRACTALL_RELIABILITY_FAMILY").ok().as_deref()).2
-        })
 }
 
 /// Hybrides et opcodes en perturbation (`FRACTALL_RELIABILITY_FAMILY`, même
@@ -1344,8 +1365,7 @@ pub(crate) fn hybrid_tracking_enabled() -> bool {
 fn family_scope(raw: Option<&str>) -> (bool, bool, bool) {
     match raw {
         Some("0") => (false, false, false),
-        Some("all") => (true, true, true),
-        _ => (true, true, false),
+        _ => (true, true, true),
     }
 }
 

@@ -123,21 +123,6 @@ use correct_qd::qd_stage;
 /// la précision) ≤ cette fraction des itérations de la frame.
 const FAMILY_GMP_ITER_BUDGET: f64 = 0.05;
 
-/// Famille suivie mais non corrigée par défaut : le dire, une fois par
-/// processus (la GUI rend des dizaines de passes).
-fn warn_family_left(left: usize, n_pixels: usize, params: &FractalParams) {
-    static WARNED: AtomicBool = AtomicBool::new(false);
-    if left == 0 || WARNED.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    eprintln!(
-        "[RELIABILITY] {} unreliable pixels ({:.2} %) left at their f64 value (type {:?}); set FRACTALL_RELIABILITY_FAMILY=all to correct them (slower). Reported once.",
-        left,
-        100.0 * left as f64 / n_pixels.max(1) as f64,
-        params.fractal_type
-    );
-}
-
 /// Rapport du détecteur de fiabilité (G9.6) : ligne `[RELIABILITY]` (quand
 /// le suivi est actif et que les stats perturbation — `FRACTALL_PERTURB_STATS`,
 /// actives par défaut — ou `FRACTALL_RELIABILITY_LOG` le demandent) et dump
@@ -618,6 +603,53 @@ pub(crate) fn direct_stages(
         );
     }
     (fixed, rest)
+}
+
+/// Mandelbrot : refait par les étages directs les pixels dont le dernier `|z|`
+/// (ou l'avant-dernier) tombe sur le cercle d'évasion à [`delta::CIRCLE_BAND`]
+/// près. Une vue profonde peut être traversée par ce cercle : l'arrondi — f64,
+/// puis dd au-delà de ~1e30 — y décide du compte. En fin de rendu plutôt que
+/// dans le traqueur : la correction dd de la famille aurait la même faiblesse,
+/// et rendrait la frame entière en dd pour rien. Coûte un parcours des `zs`.
+fn settle_circle_pixels(
+    params: &FractalParams,
+    cancel: &AtomicBool,
+    iterations: &mut [u32],
+    zs: &mut [Complex64],
+) -> Option<()> {
+    if !crate::fractal::wisdom::dd_tier_applicable(params) {
+        return Some(());
+    }
+    let c = Complex64::new(params.center_x, params.center_y);
+    let at: Vec<usize> = zs
+        .par_iter()
+        .enumerate()
+        .filter(|(_, z)| delta::on_escape_circle(delta::CIRCLE_BAND, **z, c, params.bailout))
+        .map(|(i, _)| i)
+        .collect();
+    if at.is_empty() {
+        return Some(());
+    }
+    let Some(phase) = direct_dd_phases(params, true) else {
+        return Some(());
+    };
+    let prec = compute_perturbation_precision_bits(params);
+    let parse = |hp: &Option<String>, f: f64| match hp.as_deref().map(Float::parse) {
+        Some(Ok(v)) => Float::with_val(prec, v),
+        _ => Float::with_val(prec, f),
+    };
+    let cx = parse(&params.center_x_hp, params.center_x);
+    let cy = parse(&params.center_y_hp, params.center_y);
+    let dc_ctx = DcGmpContext::new(params, prec);
+    let (fixed, _) = direct_stages(params, &phase, &cx, &cy, &dc_ctx, &at, cancel);
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    for (idx, it, z) in fixed {
+        iterations[idx] = it;
+        zs[idx] = z;
+    }
+    Some(())
 }
 
 /// Taille de pixel au-dessus de laquelle une vue est « peu profonde » pour la
@@ -2187,9 +2219,7 @@ pub fn render_perturbation_with_cache(
                             | crate::fractal::FractalType::BurningShip
                             | crate::fractal::FractalType::Tricorn
                     ));
-            if family_pure && !delta::family_correction_enabled(params.fractal_type) {
-                warn_family_left(unreliable_indices.len(), width * height, params);
-            } else if family_pure {
+            if family_pure {
                 use crate::fractal::bytecode::reliability as rel;
                 // Étages DIRECTS d'abord (dd → td → virgule fixe) : ~10× moins
                 // chers que le GMP et vérifiés par leur borne. Le budget
@@ -2600,6 +2630,9 @@ pub fn render_perturbation_with_cache(
                 );
             }
 }
+        if escalate_unreliable && !params.engine.find_nucleus {
+            settle_circle_pixels(params, cancel, &mut iterations, &mut zs)?;
+        }
         let t_post = t_post_start.elapsed();
 
         if perf {
