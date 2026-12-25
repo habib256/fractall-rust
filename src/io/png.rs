@@ -28,9 +28,10 @@ fn palette_color(
     orbit: Option<&OrbitData>,
     distance: Option<f64>,
 ) -> (u8, u8, u8) {
-    // Distance au bord en quarts de VUE, pas en unités du plan : les courbes de
+    // Distance au bord en fraction de VUE, pas en unités du plan : les courbes de
     // couleur couvrent quatre décades et saturaient dès ×10⁴ (les trois modes
-    // Distance ne montraient plus que les itérations). Inchangé au span 4.
+    // Distance ne montraient plus que les itérations). Inchangé à la
+    // hauteur par défaut (3).
     let distance = distance.map(|d| d * view_scale(params));
     color_for_pixel_with_lut(
         iter,
@@ -48,15 +49,17 @@ fn palette_color(
     )
 }
 
-/// Facteur unités du plan → quarts de vue (1 au span 4).
+/// Facteur unités du plan → tiers de hauteur de vue (1 au cadrage par défaut).
+/// La HAUTEUR : c'est elle qu'un redimensionnement conserve. Au-delà de 1e308
+/// le span f64 est nul et les distances aussi : pas d'échelle.
 fn view_scale(params: &FractalParams) -> f64 {
-    let scale = 4.0 / params.span_x;
+    let scale = 3.0 / params.span_y;
     if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
 }
 
 /// Lumière (0,35 à 1,25) reçue par le pixel `idx`, éclairé d'en haut à gauche :
 /// le relief monte avec la distance au bord puis s'aplatit, de sorte que chaque
-/// filament est une vallée. `scale` met les distances en quarts de vue, `step`
+/// filament est une vallée. `scale` met les distances en tiers de vue, `step`
 /// est la taille d'un pixel dans cette unité.
 fn relief_light(distances: &[f64], scale: f64, idx: usize, w: usize, h: usize, step: f64) -> f64 {
     /// Distance où la pente est divisée par quatre.
@@ -163,7 +166,7 @@ pub fn colorize_buffers(
             if !relief || distance.is_none() || iter >= params.iteration_max {
                 return rgb;
             }
-            let light = relief_light(distances, distances_in_view, idx, w, h, 4.0 / f64::from(params.width.max(1)));
+            let light = relief_light(distances, distances_in_view, idx, w, h, 3.0 / h as f64);
             let shade = |c: u8| (f64::from(c) * light).round().min(255.0) as u8;
             (shade(rgb.0), shade(rgb.1), shade(rgb.2))
         }
@@ -857,6 +860,11 @@ mod tests {
             for k in [20, 60, 200] {
                 assert_eq!(image(2f64.powi(k)), home, "{mode:?} 2^{k}");
             }
+            // Fenêtre élargie : la hauteur de vue est conservée, les teintes aussi.
+            let mut p = crate::fractal::default_params_for_type(FractalType::Mandelbrot, 6, 1);
+            p.color.out_coloring_mode = mode;
+            (p.span_x, p.span_y) = (9.0, 4.0 / 6.0);
+            assert_eq!(colorize_buffers(&p, &iterations, &zs, &shape, &[], 6, 1), home);
         }
     }
 

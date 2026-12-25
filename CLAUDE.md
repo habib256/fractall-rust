@@ -1063,8 +1063,8 @@ bord Mandelbrot 720p distance 3,3 → 1,8 s, pièges 9,7 → 2,3 s. Reste sur
 l'ancien chemin scalaire : intérieur, orbites brutes, `--no-bytecode`.
 ⚠️ (1) z₀ = 0 n'est PAS un point de piège (il l'était : distance 0 partout) ;
 (2) formules à pliage : la distance lit les DEUX colonnes du jacobien ;
-(3) les couleurs Distance* lisent la distance en fraction de VUE
-(`palette_color`), sinon elles saturent dès ×10⁴ ; Distance3D = teintes de
+(3) les couleurs Distance* lisent la distance en fraction de la HAUTEUR de
+vue, conservée au redimensionnement (`view_scale`), sinon elles saturent dès ×10⁴ ; Distance3D = teintes de
 Distance × éclairage du relief (`relief_light`, voisins du pixel). Verrous
 `channels_never_change_the_render`, `replayed_channels_match_the_scalar_loop`,
 `distance_matches_the_gradient_of_the_smooth_count`,
@@ -1270,9 +1270,8 @@ le noyau en valeur (`impl Fn`) ni le cacher dans une closure un peu grosse :
 l'enveloppe `Fn::call` est compilée à part SANS AVX2/FMA — sortie juste,
 étages 3× plus lents, invisible en natif (binaire x86-64 baseline : 1,70 →
 0,90 s une fois l'appel direct, = natif). Contrôle : compter les `ymm` par
-symbole (`objdump -dC`, `CARGO_PROFILE_RELEASE_STRIP=false`). Reste : la
-phase f64 tracée (~la moitié du bord Sin), bornée par le DÉBIT de `sincos` +
-`expm1` (entrelacer les pixels n'y gagne rien, mesuré — cf. TODO). **Alpha
+symbole (`objdump -dC`, `CARGO_PROFILE_RELEASE_STRIP=false`). La
+phase f64 tracée passe par lots depuis le 2026-12-25 (`vsin.rs`). **Alpha
 Mandelbrot et Mandelbulb** passent par les mêmes voies
 (`scalar_lanes_steps.rs`, dd / td / qd) : bord 640×400 en release x86-64
 2,08 → 1,23 s et 1,71 → 0,86 s, natif −2 à −6 % (⚠️ un banc à un fil y
@@ -1655,9 +1654,7 @@ JAMAIS former `fl(x²) − fl(y²)` (double arrondi) si l'on veut les bits de
 **Types à racine / sinus / division (2026-11-19)** — f64 : Multibrot
 DEMI-entier (défaut 2,5) par `z^k·√z` algébrique (même branche que `powf`,
 signe de ±0 sur l'axe réel négatif compris) : ×2,1-2,6 ; sinus complexe
-`csin` par un `sincos` + un `expm1`, raccourci |Im z| < 2⁻²⁸ (sans lui
-l'accueil Mandelbrot Sin, dont l'intérieur est sur l'axe réel, perdait
-25 %) : ×1,1-1,3 ; Nova a le raccourci des cycles exacts. Juges GMP de ces
+`csin` : cf. `vsin.rs` ; Nova a le raccourci des cycles exacts. Juges GMP de ces
 types (`gmp.rs::MpfrOps`, tampons MPFR réutilisés + `MpcCycle` + puissances
 entières par multiplications) : Magnet M accueil 32 → 1,2 s, Multibrot
 Julia bord 135 → 2,2 s, Mandelbrot Sin accueil > 150 → 8 s — des scènes de
@@ -1668,9 +1665,8 @@ l'intérieur de Mandelbrot Sin tend vers 0 sans l'atteindre, le raccourci de
 cycle ne mord jamais et `mpfr_sinh_cosh` travaille à p + log2(1/|t|) bits
 (~600 µs/itération) — d'où le raccourci du sinus d'argument minuscule.
 ⚠️ Le `ns/px·it` de Pickover n'a pas de sens (sa sortie « itération » est
-une valeur de piège). Reste : ces boucles sont bornées par la LATENCE
-(sqrt → div, sincos/expm1) — le levier est un traitement par voies comme
-`interp_batch`.
+une valeur de piège). Ces boucles étaient bornées par la LATENCE : elles
+passent toutes par lots (`render/scalar_batch.rs`).
 
 **Itération GMP de l'orbite** (`orbit.rs::fast_sqr_scratch`, Mandelbrot
 mono-phase) : `re' = (re+im)(re−im) + cr`, `im' = 2·re·im + ci` en 2
