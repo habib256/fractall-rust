@@ -90,7 +90,7 @@ use rayon::prelude::*;
 
 use crate::fractal::bytecode::compile_formula;
 use crate::fractal::bytecode::pixel_loop_gmp::iterate_pixel_gmp;
-use crate::fractal::gmp::{complex_from_xy, complex_to_complex64, iterate_point_mpc, MpcParams};
+use crate::fractal::gmp::{complex_from_xy, complex_to_complex64, iterate_formula_mpc, iterate_point_mpc, MpcParams};
 use crate::fractal::perturbation::compress::strip_orbit_arrays_for_compress;
 use crate::fractal::perturbation::delta::{bytecode_path_label, iterate_pixel_with_dd};
 use crate::fractal::perturbation::orbit::{
@@ -122,6 +122,21 @@ use correct_qd::qd_stage;
 /// Burning Ship, Tricorn) : Σ itérations des pixels non fiables (pondérée par
 /// la précision) ≤ cette fraction des itérations de la frame.
 const FAMILY_GMP_ITER_BUDGET: f64 = 0.05;
+
+/// Famille suivie mais non corrigée par défaut : le dire, une fois par
+/// processus (la GUI rend des dizaines de passes).
+fn warn_family_left(left: usize, n_pixels: usize, params: &FractalParams) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if left == 0 || WARNED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    eprintln!(
+        "[RELIABILITY] {} unreliable pixels ({:.2} %) left at their f64 value (type {:?}); set FRACTALL_RELIABILITY_FAMILY=all to correct them (slower). Reported once.",
+        left,
+        100.0 * left as f64 / n_pixels.max(1) as f64,
+        params.fractal_type
+    );
+}
 
 /// Rapport du détecteur de fiabilité (G9.6) : ligne `[RELIABILITY]` (quand
 /// le suivi est actif et que les stats perturbation — `FRACTALL_PERTURB_STATS`,
@@ -242,39 +257,18 @@ pub(crate) fn direct_dd_pixels(
     cy: &Float,
     dc_ctx: &DcGmpContext,
     flagged: &[usize],
-) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
+) -> StageOut {
     use crate::fractal::bytecode::{direct_dd as ddd, direct_simd};
     use crate::fractal::perturbation::dd::DoubleDouble;
-    let width = params.width.max(1) as usize;
     let is_julia = crate::fractal::bytecode::Formula::is_julia_for(params.fractal_type);
     let seed = (
         DoubleDouble::from_f64(params.seed.re),
         DoubleDouble::from_f64(params.seed.im),
     );
-    let points: Vec<(DoubleDouble, DoubleDouble)> = flagged
-        .par_iter()
-        .map(|&idx| {
-            let (re, im) = direct_point(params, cx, cy, dc_ctx, idx, width);
-            (ddd::dd_from_gmp(&re), ddd::dd_from_gmp(&im))
-        })
-        .collect();
-    let tried: Vec<ddd::DirectDdResult> = points
-        .par_chunks(direct_chunk(points.len()))
-        .flat_map_iter(|ch| {
-            direct_simd::direct_dd_lanes(phase, ch, seed, is_julia, params.iteration_max, params.bailout)
-        })
-        .collect();
+    let points = direct_points(params, cx, cy, dc_ctx, flagged, ddd::dd_from_gmp);
+    let tried: Vec<ddd::DirectDdResult> =
+        direct_simd::direct_dd_lanes(phase, &points, seed, is_julia, params.iteration_max, params.bailout);
     split_direct_results(flagged, tried)
-}
-
-/// Pixels par tâche rayon des étages directs (chaque tâche les passe en
-/// voies vectorielles, `bytecode::direct_simd`) : au plus 32, assez de
-/// tâches pour occuper tous les fils (≥ 4 par fil) — mais jamais moins d'un
-/// pixel par voie. Le découpage ne change aucun résultat (voies
-/// indépendantes).
-fn direct_chunk(n: usize) -> usize {
-    let lanes = crate::fractal::bytecode::direct_simd::QD_LANES;
-    (n / (4 * rayon::current_num_threads().max(1))).clamp(lanes, 32)
 }
 
 /// Point exact `centre HP + dc` d'un pixel (dc en GMP : K, jitter AA et
@@ -299,15 +293,48 @@ pub(crate) fn direct_point(
     params.plane_transform.transform_gmp(&rug::Complex::with_val(prec, (re, im)), prec).into_real_imag()
 }
 
+/// [`direct_point`] de chaque pixel, converti par `conv`. Sans rotation,
+/// jitter ni transformation de plan, `x` ne dépend que de la colonne et `y` que
+/// de la ligne : une conversion GMP par colonne et par ligne au lieu de deux
+/// par pixel (la moitié de l'étage td en 720p), mêmes valeurs.
+fn direct_points<T: Copy + Send + Sync>(
+    params: &FractalParams,
+    cx: &Float,
+    cy: &Float,
+    dc_ctx: &DcGmpContext,
+    pixels: &[usize],
+    conv: impl Fn(&Float) -> T + Sync,
+) -> Vec<(T, T)> {
+    let (width, height) = (params.width.max(1) as usize, params.height.max(1) as usize);
+    let point = |idx: usize| direct_point(params, cx, cy, dc_ctx, idx, width);
+    let separable = params.plane_transform == crate::fractal::PlaneTransform::Mu
+        && dc_ctx.rot.is_none()
+        && dc_ctx.aa_jitter.is_none();
+    if separable && pixels.len() > width + height {
+        let xs: Vec<T> = (0..width).into_par_iter().map(|i| conv(&point(i).0)).collect();
+        let ys: Vec<T> = (0..height).into_par_iter().map(|j| conv(&point(j * width).1)).collect();
+        return pixels.iter().map(|&idx| (xs[idx % width], ys[idx / width])).collect();
+    }
+    let both = |&idx: &usize| {
+        let (re, im) = point(idx);
+        (conv(&re), conv(&im))
+    };
+    pixels.par_iter().map(both).collect()
+}
+
+/// Sortie d'un étage : pixels garantis, pixels refusés, itérations faites sur
+/// les refusés avant l'abandon.
+type StageOut = (Vec<(usize, u32, Complex64)>, Vec<usize>, u64);
+
 fn split_direct_results(
     flagged: &[usize],
     tried: Vec<crate::fractal::bytecode::direct_dd::DirectDdResult>,
-) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
+) -> StageOut {
     let mut fixed = Vec::with_capacity(tried.len());
     let mut rest = Vec::new();
+    let ko: u64 = tried.iter().filter(|r| !r.reliable).map(|r| r.iteration as u64).sum();
     if perf_enabled() {
         let ok: u64 = tried.iter().filter(|r| r.reliable).map(|r| r.iteration as u64).sum();
-        let ko: u64 = tried.iter().filter(|r| !r.reliable).map(|r| r.iteration as u64).sum();
         eprintln!("[DIRECT-STAGE] kept_iters={ok} refused_iters={ko} (iterations done before the stage gave up)");
     }
     for (&idx, r) in flagged.iter().zip(tried) {
@@ -317,7 +344,7 @@ fn split_direct_results(
             rest.push(idx);
         }
     }
-    (fixed, rest)
+    (fixed, rest, ko)
 }
 
 /// Étage quad-double DIRECT (~212 bits) : comme [`direct_dd_pixels`], pour
@@ -332,25 +359,14 @@ pub(crate) fn direct_qd_pixels(
     cy: &Float,
     dc_ctx: &DcGmpContext,
     flagged: &[usize],
-) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
+) -> StageOut {
     use crate::fractal::bytecode::{direct_dd as ddd, direct_simd};
     use crate::fractal::perturbation::qd::Qd;
-    let width = params.width.max(1) as usize;
     let is_julia = crate::fractal::bytecode::Formula::is_julia_for(params.fractal_type);
     let seed = (Qd::from_f64(params.seed.re), Qd::from_f64(params.seed.im));
-    let points: Vec<(Qd, Qd)> = flagged
-        .par_iter()
-        .map(|&idx| {
-            let (re, im) = direct_point(params, cx, cy, dc_ctx, idx, width);
-            (ddd::qd_from_gmp(&re), ddd::qd_from_gmp(&im))
-        })
-        .collect();
-    let tried: Vec<ddd::DirectDdResult> = points
-        .par_chunks(direct_chunk(points.len()))
-        .flat_map_iter(|ch| {
-            direct_simd::direct_qd_lanes(phase, ch, seed, is_julia, params.iteration_max, params.bailout)
-        })
-        .collect();
+    let points = direct_points(params, cx, cy, dc_ctx, flagged, ddd::qd_from_gmp);
+    let tried: Vec<ddd::DirectDdResult> =
+        direct_simd::direct_qd_lanes(phase, &points, seed, is_julia, params.iteration_max, params.bailout);
     split_direct_results(flagged, tried)
 }
 
@@ -365,25 +381,14 @@ pub(crate) fn direct_td_pixels(
     cy: &Float,
     dc_ctx: &DcGmpContext,
     flagged: &[usize],
-) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
+) -> StageOut {
     use crate::fractal::bytecode::direct_simd::{self, Td};
     use crate::fractal::bytecode::direct_dd as ddd;
-    let width = params.width.max(1) as usize;
     let is_julia = crate::fractal::bytecode::Formula::is_julia_for(params.fractal_type);
     let seed = (Td::from_f64(params.seed.re), Td::from_f64(params.seed.im));
-    let points: Vec<(Td, Td)> = flagged
-        .par_iter()
-        .map(|&idx| {
-            let (re, im) = direct_point(params, cx, cy, dc_ctx, idx, width);
-            (ddd::td_from_gmp(&re), ddd::td_from_gmp(&im))
-        })
-        .collect();
-    let tried: Vec<ddd::DirectDdResult> = points
-        .par_chunks(direct_chunk(points.len()))
-        .flat_map_iter(|ch| {
-            direct_simd::direct_td_lanes(phase, ch, seed, is_julia, params.iteration_max, params.bailout)
-        })
-        .collect();
+    let points = direct_points(params, cx, cy, dc_ctx, flagged, ddd::td_from_gmp);
+    let tried: Vec<ddd::DirectDdResult> =
+        direct_simd::direct_td_lanes(phase, &points, seed, is_julia, params.iteration_max, params.bailout);
     split_direct_results(flagged, tried)
 }
 
@@ -404,7 +409,7 @@ pub(crate) fn direct_beyond_dd_pixels(
     let t = Instant::now();
     let td = direct_dd::direct_td_enabled() && direct_stage_fits(params, 159.0);
     let (mut fixed, rest) = if !flagged.is_empty() && td {
-        direct_td_pixels(params, phase, cx, cy, dc_ctx, flagged)
+        sampled_stage(flagged, TD_MIN_KEPT, |px| direct_td_pixels(params, phase, cx, cy, dc_ctx, &px))
     } else {
         (Vec::new(), flagged.to_vec())
     };
@@ -417,9 +422,10 @@ pub(crate) fn direct_beyond_dd_pixels(
         let (fq, rq) = if !direct_stage_fits(params, 212.0) {
             (Vec::new(), rest)
         } else if direct_fixed_applies(params, phase) {
-            fixed_stage::<9>(params, phase, rest, cancel)
+            sampled_stage(&rest, FIXED_MIN_KEPT, |px| fixed_stage::<9>(params, phase, px, cancel))
         } else {
-            direct_qd_pixels(params, phase, cx, cy, dc_ctx, &rest)
+            let (fixed, rest, _) = direct_qd_pixels(params, phase, cx, cy, dc_ctx, &rest);
+            (fixed, rest)
         };
         fixed.extend(fq);
         rq
@@ -457,7 +463,8 @@ fn direct_fixed_pixels(
         return (Vec::new(), flagged);
     }
     let (mut fixed, mut rest) = if direct_stage_fits(params, 476.0) {
-        fixed_stage::<18>(params, phase, flagged, cancel)
+        let (fixed, rest, _) = fixed_stage::<18>(params, phase, flagged, cancel);
+        (fixed, rest)
     } else {
         (Vec::new(), flagged)
     };
@@ -465,7 +472,7 @@ fn direct_fixed_pixels(
     let allowed = effective_pixel_size(params) < SHALLOW_DD_PIXEL
         || rel::gmp_escalation_allowed(rest.len(), frame, FIXED_LONG_MAX_FRACTION);
     if !rest.is_empty() && allowed && direct_stage_fits(params, DEEPEST_DIRECT_BITS) {
-        let (more, left) = fixed_stage::<36>(params, phase, rest, cancel);
+        let (more, left, _) = fixed_stage::<36>(params, phase, rest, cancel);
         fixed.extend(more);
         rest = left;
     }
@@ -485,7 +492,7 @@ fn fixed_stage<const N: usize>(
     phase: &[crate::fractal::bytecode::Phase],
     flagged: Vec<usize>,
     cancel: &AtomicBool,
-) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
+) -> StageOut {
     use crate::fractal::bytecode::direct_fixed as fx;
     let t = Instant::now();
     let prec = fx::frac_bits(N) + 64;
@@ -496,24 +503,30 @@ fn fixed_stage<const N: usize>(
     let cx = parse(&params.center_x_hp, params.center_x);
     let cy = parse(&params.center_y_hp, params.center_y);
     let dc_ctx = DcGmpContext::new(params, prec);
-    let width = params.width.max(1) as usize;
     let digits = |v: &(Float, Float)| Some((fx::digits::<N>(&v.0)?, fx::digits::<N>(&v.1)?));
     let seed = (Float::with_val(64, params.seed.re), Float::with_val(64, params.seed.im));
-    let Some(seed) = digits(&seed) else { return (Vec::new(), flagged) };
+    let Some(seed) = digits(&seed) else { return (Vec::new(), flagged, 0) };
     // Point hors du domaine (pôle d'une transformation de plan) : compté
     // comme refusé, sans priver les autres de l'étage.
-    let all: Vec<_> = flagged
-        .par_iter()
-        .map(|&idx| (idx, digits(&direct_point(params, &cx, &cy, &dc_ctx, idx, width))))
-        .collect();
-    let out: Vec<usize> = all.iter().filter(|p| p.1.is_none()).map(|p| p.0).collect();
-    let (flagged, points): (Vec<usize>, Vec<_>) = all.into_iter().filter_map(|(i, p)| Some((i, p?))).unzip();
+    let all = direct_points(params, &cx, &cy, &dc_ctx, &flagged, fx::digits::<N>);
+    let (mut out, mut points) = (Vec::new(), Vec::with_capacity(all.len()));
+    let mut inside = Vec::with_capacity(all.len());
+    for (idx, p) in flagged.into_iter().zip(all) {
+        match p {
+            (Some(x), Some(y)) => {
+                inside.push(idx);
+                points.push((x, y));
+            }
+            _ => out.push(idx),
+        }
+    }
+    let flagged = inside;
     let is_julia = crate::fractal::bytecode::Formula::is_julia_for(params.fractal_type);
     let t_pts = t.elapsed();
     let tried = fx::iterate(phase, &points, seed, is_julia, params.iteration_max, params.bailout, cancel);
     let n = flagged.len();
     let its: u64 = tried.iter().map(|r| r.iteration as u64).sum();
-    let (fixed, mut rest) = split_direct_results(&flagged, tried);
+    let (fixed, mut rest, refused) = split_direct_results(&flagged, tried);
     rest.extend(out);
     if perf_enabled() {
         eprintln!(
@@ -523,6 +536,44 @@ fn fixed_stage<const N: usize>(
             t_pts.as_secs_f64(),
             t.elapsed().as_secs_f64()
         );
+    }
+    (fixed, rest, refused)
+}
+
+/// Part des itérations qu'un étage doit GARANTIR pour valoir son passage :
+/// son coût par itération rapporté à celui de l'étage suivant, qui referait
+/// tout sans lui (mesuré tous fils : dd 22 ns, td 50, 224 b 60, 476 b ~110).
+const DD_MIN_KEPT: f64 = 0.4;
+const TD_MIN_KEPT: f64 = 0.75;
+const FIXED_MIN_KEPT: f64 = 0.5;
+
+/// Passe un étage direct, sauf si un échantillon régulier (1 pixel sur 64)
+/// montre qu'il en garantirait trop peu : le reste va alors droit au suivant,
+/// plus précis. Ne change que le coût : ce qu'un étage garantit, les suivants
+/// le garantissent aussi.
+fn sampled_stage(
+    flagged: &[usize],
+    min_kept: f64,
+    run: impl Fn(Vec<usize>) -> StageOut,
+) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
+    const STRIDE: usize = 64;
+    if flagged.len() < 128 * STRIDE {
+        let (fixed, rest, _) = run(flagged.to_vec());
+        return (fixed, rest);
+    }
+    let pick = |sample: bool| {
+        let keep = move |&(k, _): &(usize, &usize)| (k % STRIDE == 0) == sample;
+        flagged.iter().enumerate().filter(keep).map(|(_, &i)| i).collect::<Vec<_>>()
+    };
+    let (mut fixed, mut rest, refused) = run(pick(true));
+    let kept: u64 = fixed.iter().map(|f| f.1 as u64).sum();
+    let others = pick(false);
+    if (kept as f64) < min_kept * (kept + refused) as f64 {
+        rest.extend(others);
+    } else {
+        let (f, r, _) = run(others);
+        fixed.extend(f);
+        rest.extend(r);
     }
     (fixed, rest)
 }
@@ -541,7 +592,7 @@ pub(crate) fn direct_stages(
 ) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
     let t = Instant::now();
     let (mut fixed, rest) = if direct_stage_fits(params, 106.0) {
-        direct_dd_pixels(params, phase, cx, cy, dc_ctx, flagged)
+        sampled_stage(flagged, DD_MIN_KEPT, |px| direct_dd_pixels(params, phase, cx, cy, dc_ctx, &px))
     } else {
         (Vec::new(), flagged.to_vec())
     };
@@ -2126,20 +2177,24 @@ pub fn render_perturbation_with_cache(
             // (La perturbation GMP par pixel n'est pas une correction sûre ici :
             // elle rebasait Julia relativement à 0 et ne connaît que le critère
             // de glitch Pauldelbrot.)
+            // Hybrides et opcodes : même route, étages directs qui cyclent
+            // les phases puis `iterate_formula_mpc`.
             let family_pure = !dd_ok
-                && !params.is_hybrid_formula()
-                && matches!(
-                    params.fractal_type,
-                    crate::fractal::FractalType::Julia
-                        | crate::fractal::FractalType::BurningShip
-                        | crate::fractal::FractalType::Tricorn
-                );
-            if family_pure {
+                && (params.is_hybrid_formula()
+                    || matches!(
+                        params.fractal_type,
+                        crate::fractal::FractalType::Julia
+                            | crate::fractal::FractalType::BurningShip
+                            | crate::fractal::FractalType::Tricorn
+                    ));
+            if family_pure && !delta::family_correction_enabled(params.fractal_type) {
+                warn_family_left(unreliable_indices.len(), width * height, params);
+            } else if family_pure {
                 use crate::fractal::bytecode::reliability as rel;
                 // Étages DIRECTS d'abord (dd → td → virgule fixe) : ~10× moins
                 // chers que le GMP et vérifiés par leur borne. Le budget
                 // ci-dessous ne vaut que pour ce qu'ils refusent.
-                if let Some(phase) = direct_dd_phase(params, false) {
+                if let Some(phase) = direct_dd_phases(params, false) {
                     let prec = compute_perturbation_precision_bits(params);
                     let parse = |hp: &Option<String>, f: f64| match hp.as_deref().map(Float::parse) {
                         Some(Ok(v)) => Float::with_val(prec, v),
@@ -2220,7 +2275,7 @@ pub fn render_perturbation_with_cache(
                 let cy = parse(&params.center_y_hp, params.center_y);
                 let dc_ctx = DcGmpContext::new(params, prec);
                 let t_d = Instant::now();
-                let (ok, rest) =
+                let (ok, rest, _) =
                     direct_dd_pixels(params, phase, &cx, &cy, &dc_ctx, &unreliable_indices);
                 if perf_enabled() {
                     eprintln!(
@@ -2505,6 +2560,7 @@ pub fn render_perturbation_with_cache(
                 } else {
                     Float::with_val(prec, params.center_y)
                 };
+                let hybrid = crate::fractal::bytecode::hybrid_formula(params);
                 let pure_corrections: Vec<_> = escalate
                     .par_iter()
                     .map(|&idx| {
@@ -2519,7 +2575,10 @@ pub fn render_perturbation_with_cache(
                         let mut z_pixel_im = center_y_gmp.clone();
                         z_pixel_im += dc_gmp.imag();
                         let z_pixel = complex_from_xy(prec, z_pixel_re, z_pixel_im);
-                        let (iter_val, z_final) = iterate_point_mpc(&gmp_params, &z_pixel);
+                        let (iter_val, z_final) = match hybrid.as_ref() {
+                            Some(f) => iterate_formula_mpc(&gmp_params, f, &z_pixel),
+                            None => iterate_point_mpc(&gmp_params, &z_pixel),
+                        };
                         (idx, iter_val, complex_to_complex64(&z_final))
                     })
                     .collect();
@@ -3029,6 +3088,36 @@ mod tests {
         let d_ref = ctx.compute_dc_ref(3, 5);
         let d_plain = no_off.compute_dc_ref(3, 5);
         assert!((d_ref.real().to_f64() - d_plain.real().to_f64() - 0.3).abs() < 1e-12);
+    }
+
+    /// Points des étages directs : une conversion par colonne et par ligne rend
+    /// ceux du calcul par pixel ; rotation et jitter restent par pixel.
+    #[test]
+    fn direct_points_by_row_and_column_match_per_pixel_points() {
+        use super::{direct_point, direct_points, DcGmpContext};
+        use rug::Float;
+        let mut p = default_params_for_type(FractalType::Mandelbrot, 24, 16);
+        crate::fractal::ViewHp::from_center_and_zoom("-0.743643887037158704752191506", "0.1318259042053119704931", "1e30", 24, 16, 256)
+            .unwrap()
+            .write_to_params(&mut p);
+        for variant in 0..4 {
+            let mut q = p.clone();
+            match variant {
+                1 => q.rotation = 30.0,
+                2 => q.sampling.aa_jitter = Some((3, 1.0)),
+                3 => q.sampling.aa_subpixel_offset = [0.25, -0.125],
+                _ => {}
+            }
+            let parse = |s: &Option<String>| Float::with_val(256, Float::parse(s.as_deref().unwrap()).unwrap());
+            let (cx, cy, ctx) = (parse(&q.center_x_hp), parse(&q.center_y_hp), DcGmpContext::new(&q, 256));
+            let all: Vec<usize> = (0..24 * 16).collect();
+            let conv = crate::fractal::bytecode::direct_dd::qd_from_gmp;
+            let points = direct_points(&q, &cx, &cy, &ctx, &all, conv);
+            for (idx, (x, y)) in points.into_iter().enumerate() {
+                let (re, im) = direct_point(&q, &cx, &cy, &ctx, idx, 24);
+                assert_eq!((format!("{x:?}"), format!("{y:?}")), (format!("{:?}", conv(&re)), format!("{:?}", conv(&im))), "variante {variant} pixel {idx}");
+            }
+        }
     }
 
     /// Verrou #25 (2026-08-23) : les corrections GMP suivent le jitter AA

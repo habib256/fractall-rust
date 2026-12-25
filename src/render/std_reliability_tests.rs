@@ -140,7 +140,7 @@ fn direct_dd_stage_agrees_with_gmp_on_fold_families() {
         let phase = direct_dd_phases(&p, true).expect("phase dd");
         let ctx = GmpPointContext::new(&p);
         let all: Vec<usize> = (0..(24 * 16)).collect();
-        let (dd, refused) = direct_dd_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &all);
+        let (dd, refused, _) = direct_dd_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &all);
         let gmp = gmp_pixels(&p, &ctx, &cancel, &all).unwrap();
         for &(idx, it, z) in &dd {
             let (_, git, gz) = gmp[idx];
@@ -172,8 +172,8 @@ fn direct_qd_stage_agrees_with_gmp_beyond_dd() {
     let phase = direct_dd_phases(&p, true).expect("phase dd");
     let ctx = GmpPointContext::new(&p);
     let all: Vec<usize> = (0..(w * h) as usize).collect();
-    let (_, refused) = direct_dd_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &all);
-    let (qd, rest) = direct_qd_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &refused);
+    let (_, refused, _) = direct_dd_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &all);
+    let (qd, rest, _) = direct_qd_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &refused);
     let gmp = gmp_pixels(&p, &ctx, &cancel, &qd.iter().map(|f| f.0).collect::<Vec<_>>()).unwrap();
     for (&(idx, it, _), &(gidx, git, _)) in qd.iter().zip(&gmp) {
         assert_eq!(idx, gidx);
@@ -196,9 +196,9 @@ fn direct_td_stage_agrees_with_qd_and_gmp_beyond_dd() {
     let phase = direct_dd_phases(&p, true).expect("phase dd");
     let ctx = GmpPointContext::new(&p);
     let all: Vec<usize> = (0..(w * h) as usize).collect();
-    let (_, refused) = direct_dd_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &all);
-    let (td, _) = direct_td_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &refused);
-    let (qd, _) = direct_qd_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &refused);
+    let (_, refused, _) = direct_dd_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &all);
+    let (td, _, _) = direct_td_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &refused);
+    let (qd, _, _) = direct_qd_pixels(&p, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, &refused);
     let qd_of: std::collections::HashMap<usize, u32> = qd.iter().map(|f| (f.0, f.1)).collect();
     let gmp = gmp_pixels(&p, &ctx, &cancel, &td.iter().map(|f| f.0).collect::<Vec<_>>()).unwrap();
     let mut both = 0;
@@ -593,4 +593,35 @@ fn tracking_plan_routes_families() {
         plan_for(&j, &mp, esc, StdScope::MandelbrotJulia),
         Some((StdCorrection::Perturbation, true))
     );
+}
+
+/// Hybrides et opcodes PROFONDS (perturbation multi-phase) : suivis et
+/// corrigés par les étages directs. Avant le 2026-12-25 : 8 et 1 900 pixels
+/// faux sur ces deux vues, sans avertissement.
+#[test]
+fn deep_hybrid_perturbation_matches_gmp() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (w, h) = (96u32, 60u32);
+    let scenes = [
+        ("sqr add sqr rot{20} add store sqr mul add", "-0.6132312106752497235774702083", "0.5059265704922328495817464585"),
+        ("sqr add absx absy sqr add", "-1.418499147152949728771986459", "-0.01250968891932293346731854168"),
+    ];
+    for (text, x, y) in scenes {
+        let mut p = default_params_for_type(FractalType::Mandelbrot, w, h);
+        p.formula.hybrid_opcodes = Some(text.into());
+        crate::fractal::ViewHp::from_center_and_zoom(x, y, "1e14", w, h, 256).unwrap().write_to_params(&mut p);
+        p.iteration_max = 2000;
+        assert_eq!(crate::fractal::wisdom::plan(&p).algorithm, crate::fractal::wisdom::Algorithm::Perturbation);
+        let out = crate::render::render_request(crate::render::RenderRequest::new(&p, &cancel), &mut None).unwrap();
+        let all: Vec<usize> = (0..(w * h) as usize).collect();
+        let judge = |bits: u32| {
+            let mut q = p.clone();
+            q.engine.precision_bits = bits;
+            gmp_pixels(&q, &GmpPointContext::new(&q), &cancel, &all).unwrap()
+        };
+        let (a, b) = (judge(640), judge(1280));
+        let wrong = a.iter().zip(&b).filter(|(a, b)| a.1 == b.1 && out.iterations[a.0] != a.1).count();
+        let distinct = a.iter().map(|g| g.1).collect::<std::collections::HashSet<_>>().len();
+        assert!(distinct > 300 && wrong == 0, "{text} : {wrong} pixels faux, {distinct} comptes");
+    }
 }

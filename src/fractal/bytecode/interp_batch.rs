@@ -176,7 +176,7 @@ pub struct PhaseShape {
 
 impl PhaseShape {
     /// `z² + c`, pliages compris.
-    const SQUARE: PhaseShape = PhaseShape { degree: 2, scale: 1.0, products: 1 };
+    pub const SQUARE: PhaseShape = PhaseShape { degree: 2, scale: 1.0, products: 1 };
 }
 
 /// Forme d'une phase dont le module avant `Add` vaut `κ·|z|^d` : `Sqr` double

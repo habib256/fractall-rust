@@ -996,7 +996,16 @@ fn try_bytecode_unified_path(
         // (`use_exp_path`) → ComplexExp (jalon 4) ; sinon f64 (jalon 3). Mêmes
         // `c_ref`/`dc` que le path f64 (pas seed/zero) — c'est ce qui a été
         // vérifié pixel-exact `[M,M]==[M]` en f64 ; l'exp mirror la même boucle.
-        if multi_phase {
+        // Une formule à opcodes d'UNE phase passe aussi par cette boucle : son
+        // rebase de fin de référence évite le repli `iterate_pixel_gmp`, qui
+        // itère z² + c quelle que soit la formule.
+        let mono_opcodes = hybrid_formula.is_some()
+            && !use_exp_path
+            && !is_julia
+            && !params.channels.enable_orbit_traps
+            && !params.channels.enable_distance_estimation
+            && !params.channels.enable_interior_detection;
+        if multi_phase || mono_opcodes {
             // G4 jalon 5 : les boucles multi-phase exigent les références PAR
             // PHASE (`hybrid_phase_refs`, construites par compute_reference_orbit
             // pour tout hybride). Garde défensive — inatteignable en pratique
@@ -1033,6 +1042,26 @@ fn try_bytecode_unified_path(
                     is_interior: false,
                     ref_exhausted: res_exp.ref_exhausted,
                 });
+            }
+            // Détecteur de fiabilité (2026-12-25) : même boucle avec traqueur.
+            if crate::fractal::bytecode::reliability::reliability_mode().tracks()
+                && hybrid_tracking_enabled()
+            {
+                if let Some((res, tracker)) =
+                    crate::fractal::bytecode::pixel_loop::iterate_pixel_unified_multi_phase_tracked(
+                        ref_orbit,
+                        &entry.tables,
+                        formula,
+                        c_ref,
+                        dc_approx,
+                        delta_init,
+                        crate::fractal::bytecode::pixel_loop::PixelLoopLimits::from(params),
+                        F64_BLA_EPSILON_PIXEL,
+                    )
+                {
+                    error_bound = escape_undetermined(tracker.error_bound(), res.z_final, params.bailout);
+                    return Some(res);
+                }
             }
             let res = crate::fractal::bytecode::pixel_loop::iterate_pixel_unified_multi_phase(
                 ref_orbit,
@@ -1261,7 +1290,7 @@ fn try_bytecode_unified_path(
 /// - défaut : **Julia seulement** — l'étude du 2026-11-06 (sonde
 ///   `examples/probe_truth`, GMP 256 b == 512 b) y a mesuré 0,7 % de pixels
 ///   faux non signalés (jusqu'à 812 itérations d'écart), tous rattrapés ;
-/// - `all` : Julia + Burning Ship + Tricorn. Pour ces deux familles la sonde
+/// - `all` : corrige aussi Burning Ship. Historique : pour ces deux familles la sonde
 ///   n'a trouvé AUCUN pixel faux adjudicable : scènes profondes de bord soit
 ///   à vérité GMP non convergée (12-70 % des pixels changent entre 256 et
 ///   512 b — chaos, le traqueur y flagge ~100 % et la correction est hors
@@ -1280,14 +1309,35 @@ pub(crate) fn family_tracking_enabled(fractal_type: crate::fractal::FractalType)
     use crate::fractal::FractalType;
     // (Julia, Tricorn, Burning Ship)
     static ON: OnceLock<(bool, bool, bool)> = OnceLock::new();
-    let (julia, tricorn, others) = *ON.get_or_init(|| {
+    let (julia, tricorn, _) = *ON.get_or_init(|| {
         family_scope(std::env::var("FRACTALL_RELIABILITY_FAMILY").ok().as_deref())
     });
     match fractal_type {
         FractalType::Julia => julia,
         FractalType::Tricorn => tricorn,
-        _ => others,
+        // Suivi même sans correction : le rendu avertit (cf.
+        // [`family_correction_enabled`]).
+        _ => tricorn,
     }
+}
+
+/// Les pixels signalés de cette famille sont-ils corrigés ? Burning Ship ne
+/// l'est qu'avec `FRACTALL_RELIABILITY_FAMILY=all` ; par défaut ses pixels
+/// signalés gardent leur valeur f64, avec un avertissement.
+pub(crate) fn family_correction_enabled(fractal_type: crate::fractal::FractalType) -> bool {
+    use crate::fractal::FractalType;
+    static ALL: OnceLock<bool> = OnceLock::new();
+    !matches!(fractal_type, FractalType::BurningShip)
+        || *ALL.get_or_init(|| {
+            family_scope(std::env::var("FRACTALL_RELIABILITY_FAMILY").ok().as_deref()).2
+        })
+}
+
+/// Hybrides et opcodes en perturbation (`FRACTALL_RELIABILITY_FAMILY`, même
+/// interrupteur que les familles) : suivis par défaut, sauf `0`.
+pub(crate) fn hybrid_tracking_enabled() -> bool {
+    use crate::fractal::FractalType;
+    family_tracking_enabled(FractalType::Tricorn)
 }
 
 /// `(Julia, Tricorn, autres)` suivis pour ce réglage de l'interrupteur.

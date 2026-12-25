@@ -32,12 +32,19 @@
 - ✅ Vues profondes (pixel < 1e-13) de Celtic, Buffalo, Perp. BS : 85 à 100 % de
   pixels faux → 0 (vues structurées jugées : Celtic et Buffalo jusqu'à 1e60,
   Perp. BS jusqu'à 1e20) ; plans ≠ Mu ×10 à ×15 plus rapides au-delà de 1e16.
-- Ouvert : perturbation multi-phase non suivie. `sqr rot{30} add` 1e12 et 1e14 :
-  20 pixels faux sur 5 760 ; [M,BS] et [Celtic,PerpBS] 1e12 à 1e18 : 30 à 60 %.
+- ✅ (après-midi du 25) Perturbation multi-phase suivie et corrigée : hybrides et
+  opcodes 1e12 à 1e18, jusqu'à 55 % de pixels faux → 0. Reste le tier exp
+  (> 1e280), non suivi.
+- ✅ (après-midi du 25) Étages directs : descente de précision, file commune,
+  points par colonne/ligne, saut par échantillon (Buffalo profond −32 %).
+- ❌ **Impasse mesurée : noyau carré 36 chiffres** par paires de colonnes ou blocs
+  4×4 : ≤ 10 % à 36 chiffres, plus lent en dessous. Une fonction déroulée par
+  colonne donne 13 à 20 % au banc isolé (non intégrée : ~8 % sur Buffalo seul).
 - Ouvert, à décider : Burning Ship en perturbation (suivi en opt-in) 55 à 60 % de
   pixels faux de 1e12 à 1e18 sur un bord ; `FRACTALL_RELIABILITY_FAMILY=all`
   les ramène à 6 à 10 sur 5 760 depuis que les étages directs passent avant le
-  budget GMP, pour 0,4 → 3 s en 720p. Le mettre par défaut ?
+  budget GMP, pour 0,4 → 2,2 s en 720p. Suivi et averti par défaut depuis
+  l'après-midi du 25 ; corriger par défaut ?
 - Ouvert : Julia en perturbation, 0 à 3 pixels faux sur 5 760 de 1e18 à 1e120
   (préimages d'un point fixe, juges 640 = 1280 b) — défaut ancien.
 - Ouvert : types hors bytecode en vue très profonde. Leur dernier étage est le qd

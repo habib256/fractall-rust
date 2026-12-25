@@ -246,6 +246,52 @@ pub fn iterate_pixel_unified_multi_phase(
     delta_initial: Complex64,
     limits: PixelLoopLimits,
 ) -> UnifiedPixelResult {
+    multi_phase_loop(ref_orbit, tables, formula, c_ref, dc, delta_initial, limits, &[], &mut NoObserve)
+}
+
+/// [`iterate_pixel_unified_multi_phase`] avec le traqueur de fiabilité (même
+/// résultat au bit près). `None` si une phase n'a pas de borne connue.
+pub fn iterate_pixel_unified_multi_phase_tracked(
+    ref_orbit: &ReferenceOrbit,
+    tables: &[BlaTableUnified],
+    formula: &Formula,
+    c_ref: Complex64,
+    dc: Complex64,
+    delta_initial: Complex64,
+    limits: PixelLoopLimits,
+    bla_epsilon: f64,
+) -> Option<(UnifiedPixelResult, ShadowTracker)> {
+    // Appelé par pixel : pas d'allocation pour les formules usuelles.
+    let mut few = [super::interp_batch::PhaseShape::SQUARE; 8];
+    let many: Vec<_>;
+    let shapes = if formula.phases.len() <= few.len() {
+        for (s, p) in few.iter_mut().zip(&formula.phases) {
+            *s = super::interp_batch::phase_shape(p)?;
+        }
+        &few[..formula.phases.len()]
+    } else {
+        many = formula.phases.iter().map(super::interp_batch::phase_shape).collect::<Option<_>>()?;
+        &many[..]
+    };
+    let mut tracker = ShadowTracker::new(dc, bla_epsilon);
+    let r = multi_phase_loop(
+        ref_orbit, tables, formula, c_ref, dc, delta_initial, limits, shapes, &mut tracker,
+    );
+    Some((r, tracker))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn multi_phase_loop<O: StepObserver>(
+    ref_orbit: &ReferenceOrbit,
+    tables: &[BlaTableUnified],
+    formula: &Formula,
+    c_ref: Complex64,
+    dc: Complex64,
+    delta_initial: Complex64,
+    limits: PixelLoopLimits,
+    shapes: &[super::interp_batch::PhaseShape],
+    obs: &mut O,
+) -> UnifiedPixelResult {
     let PixelLoopLimits {
         iteration_max,
         bailout,
@@ -306,6 +352,8 @@ pub fn iterate_pixel_unified_multi_phase(
     } else {
         0
     };
+    let mut guard = ObsGuard { local: *obs, out: obs };
+    let obs = &mut guard.local;
     let mut delta = delta_initial;
     let mut c = PixelCounter::new();
     let mut phase: usize = 0;
@@ -374,6 +422,7 @@ pub fn iterate_pixel_unified_multi_phase(
                     let z_end_norm_sqr = z_end.norm_sqr();
                     let overshoots_escape = node.l >= 2 && z_end_norm_sqr >= bailout_sqr;
                     if !overshoots_escape {
+                        obs.bla(&a, &b, Complex64::new(a_re, a_im), Complex64::new(b_re, b_im), node.l);
                         delta = cand;
                         c = jumped;
                         bla_steps += 1;
@@ -414,8 +463,13 @@ pub fn iterate_pixel_unified_multi_phase(
             // Fast-path Mandelbrot (jalon 5g) : δ' = 2·Z·δ + δ² + dc, mêmes
             // opérandes/ordre que DeltaState [Sqr → Add] → bit-identique.
             let two_zm = z_m * 2.0;
-            delta = two_zm * delta + delta * delta + dc;
+            let two_zm_delta = two_zm * delta;
+            obs.direct(z_abs_norm_sqr, two_zm_delta, delta_norm_sqr);
+            delta = two_zm_delta + delta * delta + dc;
         } else {
+            if let Some(shape) = shapes.get(ph_idx) {
+                obs.phase(shape, z_abs_norm_sqr, delta_norm_sqr);
+            }
             let mut state = super::delta_form::DeltaState::new(z_m, delta);
             state.step_delta_only(&formula.phases[ph_idx], c_ref, dc);
             delta = state.delta;
@@ -449,6 +503,7 @@ pub fn iterate_pixel_unified_multi_phase(
         delta_norm_sqr = delta.norm_sqr();
         let end_of_ref = c.m_usize() + 1 >= ref_len_cur;
         if end_of_ref || z_curr_norm_sqr < delta_norm_sqr {
+            obs.rebase(z_after, z_curr);
             delta = z_curr;
             phase = (phase + c.m_usize()) % n_phases;
             c.rebase();
@@ -1899,6 +1954,29 @@ mod tests {
                     dc,
                     Complex64::new(0.0, 0.0),
                     PixelLoopLimits::uncapped(iter_max, params.bailout),
+                );
+
+                // Avec traqueur : même résultat au bit près.
+                let (tracked, _) = iterate_pixel_unified_multi_phase_tracked(
+                    &orbit,
+                    &phase_tables,
+                    &formula,
+                    orbit.cref,
+                    dc,
+                    Complex64::new(0.0, 0.0),
+                    PixelLoopLimits::uncapped(iter_max, params.bailout),
+                    F64_BLA_EPSILON,
+                )
+                .expect("formule suivable");
+                assert_eq!(
+                    (res.iteration, res.z_final.re.to_bits(), res.z_final.im.to_bits(), res.bla_steps),
+                    (
+                        tracked.iteration,
+                        tracked.z_final.re.to_bits(),
+                        tracked.z_final.im.to_bits(),
+                        tracked.bla_steps
+                    ),
+                    "{label} : le traqueur change le pixel ({gi}, {gj})"
                 );
 
                 let mut c_px = GmpComplex::with_val(prec, (dx, dy));
