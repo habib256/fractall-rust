@@ -218,7 +218,7 @@ pub fn iterate_tracked(params: &FractalParams, z_pixel: Complex64) -> (u32, Comp
         ),
         FractalType::Newton => scalar_newton::newton_f64(
             z_pixel,
-            scalar_newton::tracked_degree(params).unwrap_or(3),
+            scalar_newton::degree(params),
             pixel_error(params, z_pixel),
             params.iteration_max,
             params.bailout,
@@ -1439,6 +1439,8 @@ const BARNSLEY_MAX_BITS: u32 = 4096;
 /// `n·log2|c|` bits, plus 80 de marge (arrondis cumulés, et tests
 /// `Re z ≥ 0` et d'évasion à moins de ~2⁻⁶⁰ du seuil) ; sinon il est refait
 /// au palier qui couvre `n`, jusqu'à ce que son PROPRE compte soit couvert.
+/// Le plafond est un budget de travail : un pixel de 50 000 pas voudrait
+/// 22 000 bits, soit près d'une seconde à lui seul.
 fn raise_barnsley_precision(
     params: &FractalParams,
     cancel: &AtomicBool,
@@ -1464,21 +1466,38 @@ fn raise_barnsley_precision(
     loop {
         pixels.retain(|&i| need(iterations[i]) > bits as f64);
         if pixels.is_empty() || bits >= BARNSLEY_MAX_BITS {
-            return Some(());
+            break;
         }
-        // Palier suivant : chaque pixel y trouve son compte ou remonte encore.
         bits = (bits * 2).min(BARNSLEY_MAX_BITS);
+        // Chaque pixel va droit au palier qui couvre son compte ; hors de
+        // portée du dernier, il n'y gagnerait rien de vérifiable.
+        let now: Vec<usize> =
+            pixels.iter().copied().filter(|&i| need(iterations[i]) <= bits as f64).collect();
+        if now.is_empty() {
+            continue;
+        }
         let mut gp = params.clone();
         gp.engine.precision_bits = bits;
         crate::render::std_reliability::correct_std_pixels(
             &gp,
             crate::render::std_reliability::StdCorrection::GmpCapped,
             cancel,
-            &pixels,
+            &now,
             iterations,
             zs,
         )?;
     }
+    if !pixels.is_empty() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            eprintln!(
+                "[RELIABILITY-SCALAR] {} Barnsley pixels need more than {} bits: best-effort GMP value kept",
+                pixels.len(),
+                BARNSLEY_MAX_BITS
+            )
+        });
+    }
+    Some(())
 }
 
 #[cfg(test)]

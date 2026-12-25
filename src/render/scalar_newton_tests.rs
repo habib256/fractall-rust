@@ -62,3 +62,50 @@ fn deep_newton_nova_and_alpha_julia_match_gmp() {
         }
     }
 }
+
+/// La racine atteinte, pas seulement le compte : un pixel convergé vaut
+/// toujours `iteration_max`, le compte ne dit rien de son bassin. Degrés 2 à
+/// 16, vue structurée peu profonde et bord profond.
+#[test]
+fn newton_basins_match_gmp() {
+    let (x, y) = ("0.8724154049002684233939483843", "0.4727265746632915013342186406");
+    for d in [2u32, 3, 5, 8, 16] {
+        for zoom in ["2", "1e14", "1e18"] {
+            let mut p = default_params_for_type(FractalType::Newton, 48, 30);
+            p.seed.re = d as f64;
+            // Vue profonde : le point de bord n'est connu que pour le degré 8.
+            let (cx, cy) = if zoom == "2" { ("0", "0") } else { (x, y) };
+            if zoom != "2" && d != 8 {
+                continue;
+            }
+            ViewHp::from_center_and_zoom(cx, cy, zoom, 48, 30, 256).unwrap().write_to_params(&mut p);
+            p.iteration_max = 600;
+            let got = crate::render::render_escape_time(&p);
+            let judge = |bits: u32| {
+                let mut q = p.clone();
+                q.engine.algorithm_mode = crate::fractal::AlgorithmMode::ReferenceGmp;
+                q.engine.use_gmp = true;
+                q.engine.precision_bits = bits;
+                crate::render::render_escape_time(&q)
+            };
+            let (a, b) = (judge(384), judge(768));
+            let root = |z: Complex64| {
+                let k = (z.arg() * d as f64 / std::f64::consts::TAU).round() as i64;
+                ((z.powu(d) - 1.0).norm() < 1e-6).then_some(k.rem_euclid(d as i64))
+            };
+            let (mut judged, mut wrong) = (0, 0);
+            let mut roots = std::collections::BTreeSet::new();
+            for i in 0..got.iterations.len() {
+                let (ra, rb) = (root(a.zs[i]), root(b.zs[i]));
+                if a.iterations[i] == b.iterations[i] && ra == rb {
+                    judged += 1;
+                    roots.insert(ra);
+                    wrong += (got.iterations[i] != a.iterations[i] || root(got.zs[i]) != ra) as usize;
+                }
+            }
+            eprintln!("Newton {d} zoom {zoom} : {wrong} faux / {judged}, {} bassins", roots.len());
+            assert!(judged > 1300 && roots.len() > 1, "degré {d} zoom {zoom} : scène vide ({judged})");
+            assert_eq!(wrong, 0, "degré {d} zoom {zoom}");
+        }
+    }
+}

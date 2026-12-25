@@ -28,6 +28,18 @@ pub(super) const NEWTON_POLE: f64 = 1e-12;
 pub(super) const NOVA_POLE: f64 = 1e-10;
 pub(super) const NOVA_CONV: f64 = 1e-7;
 
+/// Degré de Newton, comme la boucle de production (sans la validation de la
+/// vue de [`tracked_degree`], qui n'a rien à faire dans la boucle par pixel).
+#[inline(always)]
+pub(super) fn degree(params: &FractalParams) -> u32 {
+    let d = params.seed.re.round() as i32;
+    if d <= 0 {
+        3
+    } else {
+        d as u32
+    }
+}
+
 /// Degré suivi de Newton, 3 pour Nova ; `None` si la boucle de production
 /// passe par ses pas de secours (`|z|` ou degré hors plage), si le rayon est
 /// dégénéré, ou si la vue dépasse le quad-double (Newton y est rendu en GMP).
@@ -35,8 +47,7 @@ pub(crate) fn tracked_degree(params: &FractalParams) -> Option<u32> {
     let r = params.bailout;
     match params.fractal_type {
         FractalType::Newton => {
-            let d = params.seed.re.round() as i32;
-            let d = if d <= 0 { 3 } else { d as u32 };
+            let d = degree(params);
             let pixel = crate::fractal::perturbation::effective_pixel_size(params);
             ((2..=64).contains(&d) && r > 1.5 && r <= 16.0 && pixel > 1e-45).then_some(d)
         }
