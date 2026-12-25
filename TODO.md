@@ -194,6 +194,12 @@ tests lib, goldens, navigation profonde verts.
    comptes des pixels fiables). ✅ **Fait le 2026-12-25** (`fractal/vsin.rs`,
    noyau `Sin` de `scalar_batch`) : bord 640×360 Julia Sin 1,63 → 0,47 s,
    Mandelbrot Sin 5,4 → 2,8 s (reste : étages dd 1,3 s et td 0,6 s).
+   ❌ **Impasse mesurée (2026-12-25) : Celtic / Buffalo profonds par la
+   perturbation** (le moteur d'hybrides sait le faire : `--phases buffalo`
+   contre `--type 8`, 480×270, 1500 it., 1e14 à 1e24) : 0 à 1 pixel d'écart et
+   ×0,6 à ×0,9 en vitesse — 21 à 86 % des pixels y sont signalés et repassent
+   par les mêmes étages directs. À revoir seulement pour des orbites bien plus
+   longues que la profondeur ne l'impose.
 2. **Binaires de RELEASE sans FMA** : `perturbation/dd.rs` et `qd.rs`
    utilisent `mul_add`, appel libm en `target-cpu=x86-64` ; le harness mesure
    en natif et ne le voit pas. À mesurer en baseline ; dispatch à l'exécution

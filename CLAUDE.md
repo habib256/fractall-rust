@@ -1061,7 +1061,8 @@ l'ancien chemin scalaire : intérieur, orbites brutes, `--no-bytecode`.
 ⚠️ (1) z₀ = 0 n'est PAS un point de piège (il l'était : distance 0 partout) ;
 (2) formules à pliage : la distance lit les DEUX colonnes du jacobien ;
 (3) les couleurs Distance* lisent la distance en fraction de VUE
-(`palette_color`), sinon elles saturent dès ×10⁴. Verrous
+(`palette_color`), sinon elles saturent dès ×10⁴ ; Distance3D = teintes de
+Distance × éclairage du relief (`relief_light`, voisins du pixel). Verrous
 `channels_never_change_the_render`, `replayed_channels_match_the_scalar_loop`,
 `distance_matches_the_gradient_of_the_smooth_count`,
 `deep_channels_match_direct_iteration`, `distance_modes_look_the_same_at_every_zoom`.

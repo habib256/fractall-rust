@@ -1213,26 +1213,6 @@ fn compute_distance_ao(distance: f64, iteration: u32, iter_max: u32) -> f64 {
     (ao_factor * 0.6 + iter_factor * 0.4).min(1.0)
 }
 
-/// 3D shading effect using distance and z angle.
-/// Simulates a light source from top-left.
-fn compute_distance_3d(distance: f64, z: Complex64, iteration: u32, iter_max: u32) -> f64 {
-    if !distance.is_finite() || distance <= 0.0 || distance == f64::INFINITY {
-        return iteration as f64 / iter_max as f64;
-    }
-
-    // Simulate a light source from top-left (like traditional 3D shading)
-    let angle = z.im.atan2(z.re);
-    let light_angle = std::f64::consts::PI * 0.75; // Top-left light
-    let dot = ((angle - light_angle).cos() + 1.0) / 2.0;
-
-    // Combine with distance for depth
-    let depth_factor = 1.0 / (1.0 + distance * 0.1);
-    let shading = (dot * depth_factor * 0.5 + 0.5).clamp(0.0, 1.0);
-
-    let iter_factor = iteration as f64 / iter_max as f64;
-    (shading * 0.6 + iter_factor * 0.4).min(1.0)
-}
-
 /// Calcule la couleur RGB pour un pixel à partir de:
 /// - son nombre d'itérations,
 /// - la valeur finale de z,
@@ -1307,16 +1287,14 @@ pub fn color_for_pixel_with_lut(
         OutColoringMode::OrbitTraps => compute_orbit_traps(orbit, iteration, iter_max),
         OutColoringMode::Wings => compute_wings(orbit, iteration, iter_max),
         // Distance modes - require distance estimation to be enabled
-        OutColoringMode::Distance => match distance {
+        // Distance3D : mêmes teintes, l'éclairage du relief s'y multiplie
+        // (`io::png::relief_light`, qui a besoin des pixels voisins).
+        OutColoringMode::Distance | OutColoringMode::Distance3D => match distance {
             Some(d) => compute_distance_gradient(d, iteration, iter_max),
             None => smooth_iteration(iteration, z_positive, iter_max, 2.0),
         },
         OutColoringMode::DistanceAO => match distance {
             Some(d) => compute_distance_ao(d, iteration, iter_max),
-            None => smooth_iteration(iteration, z_positive, iter_max, 2.0),
-        },
-        OutColoringMode::Distance3D => match distance {
-            Some(d) => compute_distance_3d(d, z_positive, iteration, iter_max),
             None => smooth_iteration(iteration, z_positive, iter_max, 2.0),
         },
     };
