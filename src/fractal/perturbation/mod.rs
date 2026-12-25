@@ -896,6 +896,9 @@ pub fn recompute_pixels_cpu(
     // Et si la référence s'est évadée bien avant le plafond, même l'étage
     // perturbation f64 est sauté (cf. `short_reference_skips_f64`).
     let skip_f64 = shallow_direct && short_reference_skips_f64(cache.orbit.z_ref_f64.len(), params.iteration_max);
+    if !skip_f64 {
+        delta::prewarm_bla_entry(params, &cache.orbit);
+    }
     let results: Vec<(usize, u32, Complex64, bool)> = indices
         .par_iter()
         .filter(|_| !skip_f64)
@@ -1520,7 +1523,7 @@ pub fn render_perturbation_with_cache(
     };
 
     // Pré-construit la table BLA partagée pendant que le pool rayon est libre :
-    // son build (parallélisé) serait sinon serial sous le lock au premier pixel.
+    // son build (parallélisé) serait sinon refait par chaque worker au premier pixel.
     // `cache.orbit` est l'orbite que `iterate_pixel` utilisera (branche
     // non-hybride, même ptr → hit cache). Sur les hybrides multi-phase, le pixel
     // loop consomme d'autres orbites → on saute (le build se fera comme avant).

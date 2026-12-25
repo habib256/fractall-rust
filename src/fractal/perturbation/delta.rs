@@ -1,7 +1,7 @@
 use num_complex::Complex64;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::fractal::bytecode::bla_dual::BlaTableUnified;
 use crate::fractal::bytecode::bla_dual_exp::BlaTableUnifiedExp;
@@ -58,8 +58,9 @@ pub(crate) fn atom_hp_enabled() -> bool {
 // 16 copies en RAM). Sur les deep zooms à longue orbite (dragon : 4 M nœuds,
 // build ~1.2 s contendu × 16) ça dominait la phase pixel et saturait la bande
 // passante mémoire. Désormais :
-//   - `GLOBAL_BLA` (Mutex) : le PREMIER worker construit sous le lock, les
-//     autres attendent puis clonent l'`Arc` (un seul build, une seule table).
+//   - `GLOBAL_BLA` (Mutex) : tables partagées, remplies par
+//     `prewarm_bla_entry` AVANT toute boucle pixel. Le build ne tourne JAMAIS
+//     sous ce verrou (cf. `get_or_build_bla_entry`).
 //   - `BLA_UNIFIED_CACHE` (thread-local) : cache l'`Arc` pour que l'accès
 //     par-pixel reste lock-free (pas de lock global dans la hot-loop).
 // Clé d'invalidation : identité de l'orbite (cf. `OrbitIdentity` : ptr + len +
@@ -75,7 +76,36 @@ thread_local! {
     static BLA_UNIFIED_CACHE: RefCell<Option<BlaEntryHandle>> = const { RefCell::new(None) };
 }
 
-static GLOBAL_BLA: Mutex<Option<Arc<BlaUnifiedCacheEntry>>> = Mutex::new(None);
+/// Dernière table construite (gardée en vie), et les précédentes tant qu'un
+/// rendu en cours les tient : deux rendus simultanés (vue principale et preview
+/// Julia) ne se reconstruisent pas mutuellement leur table.
+struct GlobalBla {
+    last: Option<Arc<BlaUnifiedCacheEntry>>,
+    alive: Vec<Weak<BlaUnifiedCacheEntry>>,
+}
+
+impl GlobalBla {
+    fn find(
+        &self,
+        orbit: &OrbitIdentity,
+        c_norm: f64,
+        params: &FractalParams,
+    ) -> Option<Arc<BlaUnifiedCacheEntry>> {
+        let hit = |e: &Arc<BlaUnifiedCacheEntry>| e.matches(orbit, c_norm, params);
+        self.last
+            .clone()
+            .filter(hit)
+            .or_else(|| self.alive.iter().filter_map(Weak::upgrade).find(hit))
+    }
+
+    fn insert(&mut self, entry: &Arc<BlaUnifiedCacheEntry>) {
+        self.alive.retain(|w| w.strong_count() > 0);
+        self.alive.push(Arc::downgrade(entry));
+        self.last = Some(Arc::clone(entry));
+    }
+}
+
+static GLOBAL_BLA: Mutex<GlobalBla> = Mutex::new(GlobalBla { last: None, alive: Vec::new() });
 
 struct BlaUnifiedCacheEntry {
     orbit: OrbitIdentity,
@@ -322,7 +352,7 @@ fn build_bla_entry(
         None
     };
     // Table Harmonic LA (G8.2 → routage wisdom G9.3). Construite ici (une fois
-    // par render, sous le lock global) quand harmonic est candidat ET que la
+    // par render, hors verrou) quand harmonic est candidat ET que la
     // décision de routage est prise : Forced (gate env legacy) → toujours ;
     // **Auto (défaut)** → probe `detect_period0` + politique wisdom (classe
     // « période courte », gagne 1.7-5.9× ; cf. `route_harmonic_auto`). La
@@ -470,12 +500,18 @@ fn get_or_build_bla_entry(
         return Some(handle);
     }
 
-    // 2. Cache global sous lock : le premier arrivé construit, les suivants
-    //    clonent. Le lock reste tenu pendant le build → un seul build.
-    let mut guard = GLOBAL_BLA.lock().unwrap_or_else(|p| p.into_inner());
-    let arc = match guard.as_ref() {
-        Some(e) if e.matches(&orbit, c_norm, params) => e.clone(),
-        _ => {
+    // 2. Cache global. ⚠️ Ne JAMAIS construire sous ce verrou : le build est
+    //    parallèle, un worker rayon qui l'attend vole un pixel du même rendu,
+    //    lequel redemande le verrou — tout le pool s'endort (blocage réel de la
+    //    sonde d'itérations, verrou `parallel_bla_requests_never_deadlock`).
+    //    Des workers arrivés ensemble sans préconstruction bâtissent chacun leur
+    //    table (la première rangée gagne) : d'où `prewarm_bla_entry` avant
+    //    chaque boucle pixel.
+    let global = || GLOBAL_BLA.lock().unwrap_or_else(|p| p.into_inner());
+    let cached = global().find(&orbit, c_norm, params);
+    let arc = match cached {
+        Some(e) => e,
+        None => {
             let compiled;
             let formula = match formula {
                 Some(f) => f,
@@ -485,11 +521,16 @@ fn get_or_build_bla_entry(
                 }
             };
             let built = build_bla_entry(params, ref_orbit, c_norm, orbit, formula)?;
-            *guard = Some(built.clone());
-            built
+            let mut guard = global();
+            match guard.find(&orbit, c_norm, params) {
+                Some(first) => first,
+                None => {
+                    guard.insert(&built);
+                    built
+                }
+            }
         }
     };
-    drop(guard);
 
     // 3. Peupler le thread-local pour les prochains pixels de ce worker.
     let handle: BlaEntryHandle = Rc::new(arc);
@@ -500,9 +541,8 @@ fn get_or_build_bla_entry(
 /// Pré-construit (et met en cache global) la table BLA du render AVANT la boucle
 /// pixel parallèle, pendant que tous les cœurs rayon sont libres. Le build est
 /// parallélisé (cf. `BlaTableUnified::build`) mais ce parallélisme n'a d'effet
-/// que si des cœurs sont disponibles : sous le lock global depuis un worker de la
-/// boucle pixel, les 15 autres sont parqués sur le lock → build serial. En
-/// pré-chauffant depuis le thread séquentiel de `render_perturbation_with_cache`,
+/// que si des cœurs sont disponibles, et des workers sans table la bâtiraient
+/// chacun de leur côté. En pré-chauffant depuis le thread séquentiel de `render_perturbation_with_cache`,
 /// le build utilise tout le pool. No-op si le path bytecode ne s'applique pas
 /// (le pixel loop construira comme avant). **Bit-identique** : même build, plus
 /// tôt. `ref_orbit` DOIT être l'orbite que la boucle pixel utilisera (même ptr
@@ -513,7 +553,7 @@ pub fn prewarm_bla_entry(params: &FractalParams, ref_orbit: &ReferenceOrbit) {
     }
     // G4 jalon 5b : la formule EFFECTIVE (hybride incluse) — le prewarm doit
     // couvrir le multi-phase, sinon les tables cyclées PAR PHASE (N × orbite
-    // pleine, cf. build_bla_entry) se construisent sous le lock global pendant
+    // pleine, cf. build_bla_entry) se construisent, une fois par worker, pendant
     // la phase pixel, workers parqués → build SERIAL = ~tout le temps pixel
     // ([M,M] e50 96² : pixels 3.3 s ≈ le build ; prewarmé, le build est
     // parallèle et hors du chemin critique).
@@ -708,11 +748,7 @@ pub(crate) fn harmonic_entry_active(params: &FractalParams, orbit: &ReferenceOrb
     GLOBAL_BLA
         .lock()
         .ok()
-        .and_then(|g| {
-            g.as_ref()
-                .filter(|e| e.matches(&identity, c_norm, params))
-                .map(|e| e.harmonic.is_some())
-        })
+        .and_then(|g| g.find(&identity, c_norm, params).map(|e| e.harmonic.is_some()))
         .unwrap_or(false)
 }
 
@@ -3299,6 +3335,46 @@ mod tests {
             &formula,
         )
         .expect("entrée BLA")
+    }
+
+    /// Table demandée par des workers rayon sans préconstruction : le build est
+    /// lui-même parallèle, un worker qui le tiendrait sous un verrou volerait un
+    /// pixel redemandant ce verrou et tout le pool s'endormirait (blocage de la
+    /// sonde d'itérations sur seahorse 1e7, ~5 % des lancements).
+    #[test]
+    fn parallel_bla_requests_never_deadlock() {
+        use rayon::prelude::*;
+        let mut params = default_params_for_type(FractalType::Mandelbrot, 64, 64);
+        params.center_x = -0.743643887037158704752191506114774;
+        params.center_y = 0.131825904205311970493132056385139;
+        params.span_x = 1e-7;
+        params.span_y = 1e-7;
+        params.iteration_max = 1000;
+        params.engine.algorithm_mode = crate::fractal::AlgorithmMode::Perturbation;
+        let mut cache = crate::fractal::perturbation::orbit::compute_reference_orbit_cached(
+            &params, None, None, None, false,
+        )
+        .expect("orbite référence");
+        // Orbite rallongée artificiellement au-delà du seuil de build parallèle.
+        let orbit = &mut std::sync::Arc::get_mut(&mut cache).expect("cache non partagé").orbit;
+        let z = orbit.z_ref_f64.clone();
+        orbit.z_ref_f64 = z.iter().copied().cycle().take(150_000).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+            for round in 0..40 {
+                // Nouvelle clé à chaque tour : personne n'a la table.
+                let c_norm = 1e-7 * (1.0 + round as f64);
+                let ok = pool.install(|| {
+                    (0..256).into_par_iter().all(|_| {
+                        super::get_or_build_bla_entry(&params, &cache.orbit, c_norm, None).is_some()
+                    })
+                });
+                assert!(ok);
+            }
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(40)).expect("pool rayon bloqué");
     }
 
     /// Verrou de la clé du cache BLA : l'ADRESSE de l'orbite ne suffit pas.

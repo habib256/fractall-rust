@@ -1610,6 +1610,15 @@ seule (une orbite libérée puis une autre réallouée au même endroit
 retrouverait la table de l'ancienne) ni l'oubli de `c_norm` (orbite
 réutilisée pour une vue plus large → rayons de merge sur-permissifs) ne sont
 acceptables : verrou `bla_cache_key_follows_orbit_content_and_view_radius`.
+⚠️ **Ne JAMAIS construire la table sous `GLOBAL_BLA`** (blocage fermé le
+2026-12-25) : le build est parallèle dès 65 536 points, le worker qui le tenait
+volait un pixel redemandant le verrou et tout le pool s'endormait — la
+correction du path standard (`recompute_pixels_cpu`, seule boucle sans
+préconstruction) figeait la CLI une fois sur 12 à 23 sur seahorse 1e7 à fort
+plafond, y compris avant la nuit du 24. Build hors verrou, `prewarm_bla_entry` avant
+TOUTE boucle pixel, tables des rendus en cours retrouvées par `Weak`. Verrou
+`parallel_bla_requests_never_deadlock`. Un score du harness qui n'avance plus
+sans consommer de CPU = chercher un blocage, pas relancer.
 Le chemin par pixel ne clone PAS l'`Arc` de l'entrée (poignée `Rc` par
 thread) et ne compile pas de `Formula` : sur les vues peu chères c'était
 jusqu'à 85 % du temps pixel. Règle générale tirée de cette nuit : **rien de
