@@ -150,6 +150,11 @@ struct Trace {
     /// L'orbite est-elle du côté retenu par [`OrbitSpec::keep_escaped`] ?
     kept: bool,
     escape_iter: u32,
+    /// Orbite exactement périodique, trajectoire abrégée
+    /// ([`Sampler::trace_compact`]) : ses `period` derniers points se répètent
+    /// encore, `missing` points en tout.
+    period: usize,
+    missing: usize,
 }
 
 /// Trajectoire en coordonnées **fraction de pixel** de la vue cible : `(0, 0)`
@@ -263,6 +268,12 @@ trait Sampler: Sync {
     /// Itère l'orbite de `c` et remplit `out` des points visités, en fraction
     /// de pixel de la vue cible.
     fn trace(&self, c: &Self::Point, spec: &OrbitSpec, out: &mut Trajectory) -> Trace;
+
+    /// [`Sampler::trace`] sans écrire les tours répétés d'une orbite
+    /// exactement périodique (`Trace::missing`).
+    fn trace_compact(&self, c: &Self::Point, spec: &OrbitSpec, out: &mut Trajectory) -> Trace {
+        self.trace(c, spec, out)
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -332,23 +343,32 @@ impl Sampler for F64Sampler {
     }
 
     fn trace(&self, c: &Complex64, spec: &OrbitSpec, out: &mut Trajectory) -> Trace {
+        self.run(c, spec, out, false)
+    }
+
+    fn trace_compact(&self, c: &Complex64, spec: &OrbitSpec, out: &mut Trajectory) -> Trace {
+        self.run(c, spec, out, self.transient == 0)
+    }
+}
+
+impl F64Sampler {
+    fn run(&self, c: &Complex64, spec: &OrbitSpec, out: &mut Trajectory, compact: bool) -> Trace {
         out.clear();
         let mut z = Complex64::new(0.0, 0.0);
         let mut escaped = false;
         let mut escape_iter = 0u32;
-        // Orbites qui ne s'échappent pas, quand seules celles qui s'échappent
-        // sont retenues (Buddhabrot, Nebulabrot) : elles coûtaient `iter_max`
-        // itérations ET autant de points empilés, pour être jetées — l'essentiel
-        // du temps d'un tirage uniforme (un `c` sur huit est dans l'ensemble,
-        // et chacun y pèse cent fois une orbite qui s'échappe). Dès que `z`
-        // reprend BIT POUR BIT une valeur déjà visitée (Brent, test tous les 8
-        // pas), l'orbite est exactement périodique : elle ne s'échappera
-        // jamais, on l'abandonne. Issue identique à l'itération complète
-        // (`kept == false`, trajectoire non lue par les appelants). Sans objet
-        // pour l'Anti-Buddhabrot, qui DÉPOSE ces orbites point par point.
-        let cut = self.cycle_cut && spec.keep_escaped;
+        let (mut period, mut missing) = (0usize, 0usize);
+        // Dès que `z` reprend BIT POUR BIT une valeur déjà visitée (Brent, test
+        // tous les 8 pas), l'orbite est exactement périodique : elle ne
+        // s'échappera jamais.
+        // - Orbites échappées seules retenues (Buddhabrot, Nebulabrot) : on
+        //   l'abandonne. Elle coûtait `iter_max` itérations et autant de points
+        //   pour être jetée — l'essentiel du temps d'un tirage uniforme.
+        // - Orbites prisonnières retenues (Anti-Buddhabrot) : le reste de la
+        //   trajectoire est la répétition du cycle, recopiée ou — `compact` —
+        //   seulement comptée.
         let mut checkpoint = [u64::MAX; 2];
-        let mut checkpoint_next = 8u32;
+        let (mut checkpoint_iter, mut checkpoint_next) = (0u32, 8u32);
 
         for iter in 0..spec.iter_max {
             if iter % 64 == 0 && self.cancel.load(Ordering::Relaxed) { out.clear(); return Trace::default(); }
@@ -367,22 +387,35 @@ impl Sampler for F64Sampler {
                 break;
             }
 
-            if cut && iter % 8 == 7 {
+            if self.cycle_cut && iter % 8 == 7 {
                 let bits = [z.re.to_bits(), z.im.to_bits()];
                 if bits == checkpoint {
+                    if !spec.keep_escaped {
+                        period = (iter - checkpoint_iter) as usize;
+                        missing = (spec.iter_max - iter - 1) as usize;
+                    }
                     break;
                 }
                 if iter >= checkpoint_next {
                     checkpoint = bits;
+                    checkpoint_iter = iter;
                     checkpoint_next = iter.saturating_mul(2);
                 }
             }
         }
 
+        if missing > 0 && !compact {
+            for k in out.len() - period..out.len() - period + missing {
+                out.push(out[k]);
+            }
+            missing = 0;
+        }
         if !spec.keep_escaped { out.drain(..(self.transient as usize).min(out.len())); }
         Trace {
             kept: escaped == spec.keep_escaped && (!escaped || escape_iter >= self.minimum_escape) && !out.is_empty(),
             escape_iter,
+            period,
+            missing,
         }
     }
 }
@@ -523,6 +556,7 @@ impl Sampler for MpcSampler {
         Trace {
             kept: escaped == spec.keep_escaped && (!escaped || escape_iter >= self.minimum_escape) && !out.is_empty(),
             escape_iter,
+            ..Trace::default()
         }
     }
 }
@@ -573,10 +607,28 @@ impl Density {
     /// Dépose `weight` sur chaque point de la trajectoire tombant dans la
     /// fenêtre, pour chaque canal sélectionné par `mask`.
     fn splat(&self, trajectory: &Trajectory, weight: u64, mask: u32, group: usize) {
+        self.splat_trace(trajectory, &Trace::default(), weight, mask, group);
+    }
+
+    /// [`Density::splat`] d'une trajectoire abrégée : les points du cycle
+    /// pèsent autant de fois que l'orbite y repasse. Renvoie `true` si un point
+    /// au moins tombe dans la fenêtre.
+    fn splat_trace(&self, trajectory: &Trajectory, trace: &Trace, weight: u64, mask: u32, group: usize) -> bool {
         if weight == 0 || mask == 0 {
-            return;
+            return false;
         }
-        for point in trajectory {
+        // Cumul local des 192 cases de diagnostic : partagées par tous les
+        // fils, elles étaient le point de contention de CHAQUE dépôt.
+        let mut coarse = [0u64; 192];
+        let mut hit = false;
+        let cycle = trajectory.len() - trace.period.min(trajectory.len());
+        for (i, point) in trajectory.iter().enumerate() {
+            let turns = match i.checked_sub(cycle) {
+                Some(k) if trace.missing > 0 => {
+                    1 + (trace.missing / trace.period + usize::from(k < trace.missing % trace.period)) as u64
+                }
+                _ => 1,
+            };
             if self.filter == DepositFilter::Bilinear {
                 let (x,y) = (point.0 - 0.5, point.1 - 0.5);
                 if !x.is_finite() || !y.is_finite() { continue; }
@@ -587,54 +639,58 @@ impl Density {
                 for (i, fraction) in fractions.into_iter().enumerate() {
                     let mass = if i == 3 { left } else { ((weight as f64 * fraction).floor() as u64).min(left) };
                     left -= mass;
-                    self.add(ix + (i%2) as f64, iy + (i/2) as f64, mass, mask, group);
+                    hit |= self.add(ix + (i%2) as f64, iy + (i/2) as f64, mass, turns, mask, &mut coarse);
                 }
-                continue;
+            } else {
+                hit |= self.add(point.0, point.1, weight, turns, mask, &mut coarse);
             }
-            // `floor`, pas une troncature : un point à gauche ou au-dessus de
-            // la fenêtre (coordonnée dans `]-1, 0[`) doit être REJETÉ, pas
-            // replié sur la première colonne ou la première ligne. Le path MPC
-            // arrondissait déjà correctement — c'est le path f64 qui salissait
-            // ses deux bords.
-            //
-            // Sans `floor` explicite pourtant : pour une largeur entière `w`,
-            // `floor(x) ∈ [0, w)` ⇔ `x ∈ [0, w)` (NaN rejeté des deux côtés),
-            // et sur `[0, w)` la conversion `as usize` (troncature) EST le
-            // `floor`. Même pixel, même rejet — mais sans SSE4.1 (binaires
-            // baseline x86-64 des releases) `f64::floor` est une fonction
-            // LOGICIELLE de compiler-builtins, ~8 % des instructions du
-            // Buddhabrot.
-            let (px, py) = (point.0, point.1);
-            if !(px >= 0.0 && px < self.width as f64 && py >= 0.0 && py < self.height as f64) {
-                continue;
+        }
+        for (cell, &mass) in self.groups[group].iter().zip(&coarse) {
+            if mass > 0 {
+                self.bump(cell, mass);
             }
-            self.add_group(px,py,weight,group);
-            let idx = py as usize * self.width + px as usize;
-            for (channel, plane) in self.channels.iter().enumerate() {
-                if mask & (1 << channel) != 0 {
-                    if plane[idx].try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(weight)).is_err() {
-                        self.overflow.store(true, Ordering::Relaxed);
-                    }
-                }
+        }
+        hit
+    }
+
+    /// Dépose `turns` fois `mass` dans la case de `(x, y)`. Un point à gauche
+    /// ou au-dessus de la fenêtre (coordonnée dans `]-1, 0[`) doit être REJETÉ,
+    /// pas replié sur la première colonne : pour une largeur entière `w`,
+    /// `floor(x) ∈ [0, w)` ⇔ `x ∈ [0, w)` (NaN rejeté des deux côtés), et sur
+    /// `[0, w)` la troncature `as usize` EST le `floor`, fonction LOGICIELLE
+    /// sans SSE4.1 (binaires baseline x86-64 des releases).
+    #[inline]
+    fn add(&self, x: f64, y: f64, mass: u64, turns: u64, mask: u32, coarse: &mut [u64; 192]) -> bool {
+        if !(x >= 0.0 && y >= 0.0 && x < self.width as f64 && y < self.height as f64) {
+            return false;
+        }
+        let Some(mass) = mass.checked_mul(turns) else {
+            self.overflow.store(true, Ordering::Relaxed);
+            return true;
+        };
+        let (px, py) = (x as usize, y as usize);
+        let cell = &mut coarse[(py * 12 / self.height).min(11) * 16 + (px * 16 / self.width).min(15)];
+        match cell.checked_add(mass) {
+            Some(sum) => *cell = sum,
+            None => self.overflow.store(true, Ordering::Relaxed),
+        }
+        for (channel, plane) in self.channels.iter().enumerate() {
+            if mask & (1 << channel) != 0 {
+                self.bump(&plane[py * self.width + px], mass);
             }
+        }
+        true
+    }
+
+    /// Addition atomique ; un débordement est signalé (l'accumulateur est alors
+    /// jeté par l'appelant).
+    #[inline]
+    fn bump(&self, cell: &AtomicU64, mass: u64) {
+        if cell.fetch_add(mass, Ordering::Relaxed).checked_add(mass).is_none() {
+            self.overflow.store(true, Ordering::Relaxed);
         }
     }
 
-    fn add(&self, x: f64, y: f64, mass: u64, mask: u32, group: usize) {
-        if !(x >= 0.0 && y >= 0.0 && x < self.width as f64 && y < self.height as f64) { return; }
-        self.add_group(x,y,mass,group);
-        let index = y as usize * self.width + x as usize;
-        for (c, plane) in self.channels.iter().enumerate() {
-            if mask & (1 << c) != 0 && plane[index].try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(mass)).is_err() {
-                self.overflow.store(true, Ordering::Relaxed);
-            }
-        }
-    }
-
-    fn add_group(&self,x:f64,y:f64,mass:u64,group:usize) {
-        let index=(y as usize*12/self.height).min(11)*16+(x as usize*16/self.width).min(15);
-        if self.groups[group][index].try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(mass)).is_err() {self.overflow.store(true,Ordering::Relaxed);}
-    }
     /// Masse par pixel, en unités « points d'orbite » : le régime uniforme y
     /// retrouve exactement ses comptes entiers.
     fn into_mass(self) -> Vec<Vec<f64>> {
@@ -948,9 +1004,9 @@ fn run_uniform<S: Sampler>(
 
         TRAJECTORY.with(|buf| {
             let mut trajectory = buf.borrow_mut();
-            let trace = sampler.trace(&c, spec, &mut trajectory);
+            let trace = sampler.trace_compact(&c, spec, &mut trajectory);
             if trace.kept {
-                density.splat(&trajectory, WEIGHT_SCALE, channel_mask(trace.escape_iter), 0);
+                density.splat_trace(&trajectory, &trace, WEIGHT_SCALE, channel_mask(trace.escape_iter), 0);
             }
         });
     });
