@@ -157,6 +157,18 @@ struct Trace {
     missing: usize,
 }
 
+impl Trace {
+    /// Nombre de passages de l'orbite au point `i` d'une trajectoire de `len`.
+    #[inline(always)]
+    fn turns(&self, i: usize, len: usize) -> u64 {
+        if self.missing == 0 || i + self.period < len {
+            return 1;
+        }
+        let k = i + self.period - len;
+        1 + (self.missing / self.period + usize::from(k < self.missing % self.period)) as u64
+    }
+}
+
 /// Trajectoire en coordonnées **fraction de pixel** de la vue cible : `(0, 0)`
 /// est le coin haut-gauche, `(width, height)` le coin bas-droit. Ce système
 /// garde toute la résolution près de la fenêtre, même quand celle-ci est à
@@ -188,13 +200,6 @@ struct Score {
 }
 
 impl Window {
-    fn contains(&self, point: &(f64, f64)) -> bool {
-        point.0 >= self.min_x
-            && point.0 <= self.max_x
-            && point.1 >= self.min_y
-            && point.1 <= self.max_y
-    }
-
     /// Distance d'un point à la fenêtre, en demi-largeurs de celle-ci : nulle à
     /// l'intérieur, 1 à une fenêtre de distance.
     fn distance(&self, point: &(f64, f64)) -> f64 {
@@ -204,7 +209,7 @@ impl Window {
         let center_y = (self.min_y + self.max_y) * 0.5;
         let dx = ((point.0 - center_x).abs() - half_x).max(0.0) / half_x.max(f64::MIN_POSITIVE);
         let dy = ((point.1 - center_y).abs() - half_y).max(0.0) / half_y.max(f64::MIN_POSITIVE);
-        dx.hypot(dy)
+        (dx * dx + dy * dy).sqrt()
     }
 
     /// Une cible strictement binaire (« l'orbite touche-t-elle la fenêtre ? »)
@@ -218,34 +223,86 @@ impl Window {
     /// noyau de proximité de plein poids échoue : la masse des points
     /// extérieurs domine, et la population converge vers des orbites qui
     /// frôlent la fenêtre sans jamais y entrer (mesuré : plus rien dès ×1000).
-    fn score(&self, trajectory: &Trajectory) -> Score {
+    ///
+    /// Sommes d'ENTIERS (portés par des f64, sous 2⁵³) : exactes, donc
+    /// indépendantes de l'ordre — un cycle compté (`trace.missing`) vaut au bit
+    /// près le même cycle itéré, et les points se somment par voies.
+    fn score(&self, trajectory: &Trajectory, trace: &Trace) -> Score {
+        let cycle = trajectory.len() - if trace.missing > 0 { trace.period } else { 0 };
+        let (head, tail) = trajectory.split_at(cycle);
+        let mut sum = self.score_points(head);
+        if trace.missing > 0 {
+            let (more, less) = tail.split_at(trace.missing % trace.period);
+            let turns = (1 + trace.missing / trace.period) as f64;
+            for (points, turns) in [(more, turns + 1.0), (less, turns)] {
+                let part = self.score_points(points);
+                sum = std::array::from_fn(|k| sum[k] + turns * part[k]);
+            }
+        }
+        let [mass, near, hits] = sum;
+        Score { soft: mass / Self::MASS + near / Self::NEAR, hits: hits as u32 }
+    }
+
+    /// Unités des deux sommes de [`Window::score_points`].
+    const MASS: f64 = (1u64 << 30) as f64;
+    const NEAR: f64 = (1u64 << 50) as f64;
+
+    /// `[masse, proximité, touches]` de points visités une fois.
+    #[inline]
+    fn score_points(&self, points: &[(f64, f64)]) -> [f64; 3] {
         /// Poids du terme de proximité, assez petit pour que la somme sur une
         /// orbite entière reste très en dessous d'une seule touche.
-        const PROXIMITY: f64 = 1.0e-6;
+        const PROXIMITY: f64 = 1.0e-6 * Window::NEAR;
+        /// `(v + ROUND) − ROUND` : entier le plus proche, sans SSE4.1.
+        const ROUND: f64 = 6755399441055744.0;
+        const LANES: usize = 8;
 
-        let mut score = Score::default();
-        for point in trajectory {
-            if !point.0.is_finite() || !point.1.is_finite() {
-                continue;
-            }
-            let mass = if self.filter == DepositFilter::Bilinear {
+        // Proximité d'un point du dehors ; hors plage ou NaN : une unité.
+        let near = |p: &(f64, f64)| {
+            let spread = 1.0 + self.distance(p);
+            let v = (PROXIMITY / (spread * spread) + ROUND) - ROUND;
+            if v > 1.0 { v } else { 1.0 }
+        };
+        if self.filter == DepositFilter::Bilinear {
+            let mut sum = [0.0; 3];
+            for point in points.iter().filter(|p| p.0.is_finite() && p.1.is_finite()) {
                 let (x,y) = (point.0 - 0.5, point.1 - 0.5);
                 let (ix,iy) = (x.floor(), y.floor());
                 let (fx,fy) = (x-ix,y-iy);
-                [(ix,iy,(1.0-fx)*(1.0-fy)), (ix+1.0,iy,fx*(1.0-fy)),
+                let mass: f64 = [(ix,iy,(1.0-fx)*(1.0-fy)), (ix+1.0,iy,fx*(1.0-fy)),
                  (ix,iy+1.0,(1.0-fx)*fy), (ix+1.0,iy+1.0,fx*fy)]
                     .iter().filter(|(x,y,_)| *x >= self.min_x && *x < self.max_x && *y >= self.min_y && *y < self.max_y)
-                    .map(|(_,_,w)| w).sum()
-            } else if self.contains(point) && point.0 < self.max_x && point.1 < self.max_y { 1.0 } else { 0.0 };
-            if mass > 0.0 {
-                score.soft += mass;
-                score.hits += 1;
-            } else {
-                let spread = 1.0 + self.distance(point);
-                score.soft += PROXIMITY / (spread * spread);
+                    .map(|(_,_,w)| w).sum();
+                if mass > 0.0 {
+                    sum[0] += ((mass * Self::MASS + ROUND) - ROUND).max(1.0);
+                    sum[2] += 1.0;
+                } else {
+                    sum[1] += near(point);
+                }
+            }
+            return sum;
+        }
+        let one = |p: &(f64, f64)| {
+            let inside = (p.0 >= self.min_x) & (p.0 < self.max_x) & (p.1 >= self.min_y) & (p.1 < self.max_y);
+            let n = near(p);
+            (if inside { 1.0 } else { 0.0 }, if inside { 0.0 } else { n })
+        };
+        let (mut hits, mut away) = ([0.0; LANES], [0.0; LANES]);
+        let mut chunks = points.chunks_exact(LANES);
+        for chunk in &mut chunks {
+            let v: [(f64, f64); LANES] = std::array::from_fn(|l| one(&chunk[l]));
+            for l in 0..LANES {
+                hits[l] += v[l].0;
+                away[l] += v[l].1;
             }
         }
-        score
+        let (mut hits, mut away) = (hits.iter().sum::<f64>(), away.iter().sum::<f64>());
+        for point in chunks.remainder() {
+            let (h, a) = one(point);
+            hits += h;
+            away += a;
+        }
+        [hits * Self::MASS, away, hits]
     }
 }
 
@@ -607,13 +664,13 @@ impl Density {
     /// Dépose `weight` sur chaque point de la trajectoire tombant dans la
     /// fenêtre, pour chaque canal sélectionné par `mask`.
     fn splat(&self, trajectory: &Trajectory, weight: u64, mask: u32, group: usize) {
-        self.splat_trace(trajectory, &Trace::default(), weight, mask, group);
+        self.splat_trace(trajectory, &Trace::default(), 1, weight, mask, group);
     }
 
     /// [`Density::splat`] d'une trajectoire abrégée : les points du cycle
-    /// pèsent autant de fois que l'orbite y repasse. Renvoie `true` si un point
+    /// pèsent autant de fois que l'orbite y repasse, le tout `repeat` fois. Renvoie `true` si un point
     /// au moins tombe dans la fenêtre.
-    fn splat_trace(&self, trajectory: &Trajectory, trace: &Trace, weight: u64, mask: u32, group: usize) -> bool {
+    fn splat_trace(&self, trajectory: &Trajectory, trace: &Trace, repeat: u64, weight: u64, mask: u32, group: usize) -> bool {
         if weight == 0 || mask == 0 {
             return false;
         }
@@ -621,14 +678,8 @@ impl Density {
         // fils, elles étaient le point de contention de CHAQUE dépôt.
         let mut coarse = [0u64; 192];
         let mut hit = false;
-        let cycle = trajectory.len() - trace.period.min(trajectory.len());
         for (i, point) in trajectory.iter().enumerate() {
-            let turns = match i.checked_sub(cycle) {
-                Some(k) if trace.missing > 0 => {
-                    1 + (trace.missing / trace.period + usize::from(k < trace.missing % trace.period)) as u64
-                }
-                _ => 1,
-            };
+            let turns = trace.turns(i, trajectory.len()) * repeat;
             if self.filter == DepositFilter::Bilinear {
                 let (x,y) = (point.0 - 0.5, point.1 - 0.5);
                 if !x.is_finite() || !y.is_finite() { continue; }
@@ -1006,7 +1057,7 @@ fn run_uniform<S: Sampler>(
             let mut trajectory = buf.borrow_mut();
             let trace = sampler.trace_compact(&c, spec, &mut trajectory);
             if trace.kept {
-                density.splat_trace(&trajectory, &trace, WEIGHT_SCALE, channel_mask(trace.escape_iter), 0);
+                density.splat_trace(&trajectory, &trace, 1, WEIGHT_SCALE, channel_mask(trace.escape_iter), 0);
             }
         });
     });
@@ -1019,7 +1070,7 @@ fn run_uniform<S: Sampler>(
 struct ChainState<P> {
     point: P,
     trajectory: Trajectory,
-    escape_iter: u32,
+    trace: Trace,
     /// Contribution à la fenêtre de l'étape courante.
     contribution: Score,
     /// Échelle de mutation, en fenêtres de l'étape courante. Adaptée au fil des
@@ -1072,7 +1123,7 @@ fn run_metropolis<S: Sampler>(
                     return;
                 }
                 if let Some(state) = state.as_mut() {
-                    state.contribution = window.score(&state.trajectory);
+                    state.contribution = window.score(&state.trajectory, &state.trace);
                 }
                 TRAJECTORY.with(|buf| {
                     step_chain(
@@ -1123,7 +1174,7 @@ fn run_metropolis<S: Sampler>(
                 return;
             }
             if let Some(state) = state.as_mut() {
-                state.contribution = final_window.score(&state.trajectory);
+                state.contribution = final_window.score(&state.trajectory, &state.trace);
             }
             TRAJECTORY.with(|buf| {
                 let mut trajectory = buf.borrow_mut();
@@ -1193,6 +1244,25 @@ fn resample<P: Clone>(states: &mut [Option<ChainState<P>>]) -> bool {
     true
 }
 
+/// Dépose `held` fois l'orbite d'un état de chaîne. Poids `1/f` : chaque pas
+/// dépose au plus une unité de masse au total, ce qui corrige le biais
+/// d'échantillonnage de la chaîne. Un état qui touche la fenêtre a `soft ≥ 1`
+/// (filtre ponctuel), donc un poids borné.
+fn deposit<P>(sink: DensitySink<'_>, state: Option<&ChainState<P>>, held: u64) {
+    let (Some((density, mask, group)), Some(state)) = (sink, state) else { return };
+    if held == 0 {
+        return;
+    }
+    let escape_iter = state.trace.escape_iter;
+    let mask = if density.channels.len() == 3 {
+        density.thresholds.iter().enumerate().fold(0, |m, (i, t)| m | if escape_iter <= *t { 1 << i } else { 0 })
+    } else {
+        mask(escape_iter)
+    };
+    let weight = (WEIGHT_SCALE as f64 / state.contribution.soft).round() as u64;
+    density.splat_trace(&state.trajectory, &state.trace, held, weight, mask, group);
+}
+
 /// Avance la chaîne de `steps` pas sur `window`. Quand `sink` est fourni,
 /// l'état courant est projeté à CHAQUE pas — accepté ou non : c'est l'état de
 /// la chaîne, pas la proposition, qui échantillonne la distribution cible.
@@ -1223,6 +1293,9 @@ fn step_chain<S: Sampler>(
     const SCALE_BOUNDS: (f64, f64) = (1.0e-12, 8.0);
 
     let mut stats = (0,0,0);
+    // Pas passés sur l'état courant, pas encore déposés : une proposition
+    // rejetée redépose la même orbite, autant le faire une seule fois.
+    let mut held = 0u64;
     for step in 0..steps {
         // Une chaîne profonde peut occuper plusieurs secondes en MPC : elle
         // doit rester interruptible sans attendre sa fin.
@@ -1236,9 +1309,9 @@ fn step_chain<S: Sampler>(
             _ => sampler.uniform_chain(rng),
         };
 
-        let trace = if sampler.in_domain(&candidate) {sampler.trace(&candidate, spec, proposal)} else {proposal.clear();Trace::default()};
+        let trace = if sampler.in_domain(&candidate) {sampler.trace_compact(&candidate, spec, proposal)} else {proposal.clear();Trace::default()};
         let contribution = if trace.kept {
-            window.score(proposal)
+            window.score(proposal, &trace)
         } else {
             Score::default()
         };
@@ -1259,16 +1332,17 @@ fn step_chain<S: Sampler>(
         stats.0 += 1;
         if accept {
             stats.1 += 1;
+            deposit(sink, current.as_ref(), std::mem::take(&mut held));
             if let Some(state) = current.as_mut() {
                 std::mem::swap(&mut state.trajectory, proposal);
                 state.point = candidate;
-                state.escape_iter = trace.escape_iter;
+                state.trace = trace;
                 state.contribution = contribution;
             } else {
                 *current = Some(ChainState {
                     point: candidate,
                     trajectory: std::mem::take(proposal),
-                    escape_iter: trace.escape_iter,
+                    trace,
                     contribution,
                     radius_scale: 1.0,
                 });
@@ -1289,23 +1363,12 @@ fn step_chain<S: Sampler>(
             }
         }
 
-        if let (Some((density, mask, group)), Some(state)) = (sink, current.as_ref()) {
-            if state.contribution.hits > 0 {
-                stats.2 += 1;
-                // Poids 1/f : chaque pas dépose au plus une unité de masse au
-                // total, ce qui corrige le biais d'échantillonnage de la
-                // chaîne. Un état qui touche la fenêtre a `soft ≥ 1`, donc un
-                // poids borné.
-                let weight = (WEIGHT_SCALE as f64 / state.contribution.soft).round() as u64;
-                density.splat(
-                    &state.trajectory,
-                    weight,
-                    if density.channels.len() == 3 { density.thresholds.iter().enumerate().fold(0, |m,(i,t)| m | if state.escape_iter <= *t { 1 << i } else { 0 }) } else { mask(state.escape_iter) },
-                    group,
-                );
-            }
+        if sink.is_some() && current.as_ref().is_some_and(|state| state.contribution.hits > 0) {
+            stats.2 += 1;
+            held += 1;
         }
     }
+    deposit(sink, current.as_ref(), held);
     stats
 }
 

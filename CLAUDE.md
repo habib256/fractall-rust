@@ -293,9 +293,12 @@ uniforme n'itère que jusqu'à la première répétition et dépose chaque point
 cycle avec son nombre de tours (`Trace::missing`, `splat_trace`). Avec un lot
 dont la taille suit la durée (`pace`, 50 à 200 ms : chaque lot fusionne une
 image entière) et les 192 cases de diagnostic cumulées par orbite : accueil
-720p 5,9 → 0,6 s, Buddhabrot 0,38 → 0,23, Nebulabrot 0,85 → 0,47, vue
-Metropolis ×6 10,3 → 5,3, sorties identiques à l'octet (verrou
-`repeated_cycles_deposit_like_full_orbits`).
+720p 5,9 → 0,6 s, Buddhabrot 0,38 → 0,23, Nebulabrot 0,85 → 0,47. Metropolis :
+mêmes cycles comptés, orbite d'un état déposée UNE fois avec le nombre de pas
+passés dessus (`deposit`), score par voies — Anti-Buddhabrot ×6 10,3 → 2,1 s,
+Nebulabrot ×8 4,7 → 1,7. ⚠️ Le score est une somme d'ENTIERS (portés par des
+f64) : une somme flottante dépendrait de l'ordre, et compter un cycle ne
+vaudrait plus l'itérer (verrou `repeated_cycles_deposit_like_full_orbits`).
 
 Verrous : `metropolis_estimates_the_same_field_as_uniform_sampling`
 (corrélation > 0,85 contre un tirage uniforme à gros budget),

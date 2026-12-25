@@ -594,16 +594,16 @@ impl DensitySession {
                 let Some(saved) = saved else { return Ok(None) };
                 let point = sampler.load_point(&saved.point)?;
                 let mut trajectory = Vec::new();
-                let trace = sampler.trace(&point, orbit, &mut trajectory);
+                let trace = sampler.trace_compact(&point, orbit, &mut trajectory);
                 Ok(Some(ChainState {
                     point,
                     contribution: if trace.kept {
-                        window.score(&trajectory)
+                        window.score(&trajectory, &trace)
                     } else {
                         Score::default()
                     },
                     trajectory,
-                    escape_iter: trace.escape_iter,
+                    trace,
                     radius_scale: saved.radius,
                 }))
             })
@@ -659,8 +659,8 @@ impl DensitySession {
                             };
                             // Bilinéaire : un voisin de poids nul ne compte pas.
                             let bilinear = window.filter == DepositFilter::Bilinear;
-                            let seen = bilinear && window.score(&path).hits > 0;
-                            let hit = density.splat_trace(&path, &trace, WEIGHT_SCALE, mask, id / 32);
+                            let seen = bilinear && window.score(&path, &trace).hits > 0;
+                            let hit = density.splat_trace(&path, &trace, 1, WEIGHT_SCALE, mask, id / 32);
                             stats.2 += u64::from(if bilinear { seen } else { hit });
                         }
                     }
@@ -992,7 +992,7 @@ mod tests {
         );
         let mut window = target_window(4, 4);
         window.filter = DepositFilter::Bilinear;
-        assert_eq!(window.score(&trajectory).soft, 0.25);
+        assert_eq!(window.score(&trajectory, &Trace::default()).soft, 0.25);
     }
     /// Compter les tours d'une orbite périodique ou les itérer : même masse,
     /// mêmes compteurs, quels que soient le filtre et le régime.
