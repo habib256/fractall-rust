@@ -40,11 +40,9 @@
 - ❌ **Impasse mesurée : noyau carré 36 chiffres** par paires de colonnes ou blocs
   4×4 : ≤ 10 % à 36 chiffres, plus lent en dessous. Une fonction déroulée par
   colonne donne 13 à 20 % au banc isolé (non intégrée : ~8 % sur Buffalo seul).
-- Ouvert, à décider : Burning Ship en perturbation (suivi en opt-in) 55 à 60 % de
-  pixels faux de 1e12 à 1e18 sur un bord ; par défaut depuis le 25 au soir (alors `…FAMILY=all`)
-  les ramène à 6 à 10 sur 5 760 depuis que les étages directs passent avant le
-  budget GMP, pour 0,4 → 2,2 s en 720p. Suivi et averti par défaut depuis
-  l'après-midi du 25 ; corriger par défaut ?
+- ✅ Burning Ship en perturbation : 55 à 60 % de pixels faux de 1e12 à 1e18 sur
+  un bord, corrigé par défaut depuis le 25 au soir (6 à 10 sur 5 760 restants ;
+  720p 0,5 → 2,2 à 2,5 s).
 - Ouvert : Julia en perturbation, 0 à 3 pixels faux sur 5 760 de 1e18 à 1e120
   (préimages d'un point fixe, juges 640 = 1280 b) — défaut ancien.
 - ✅ (après-midi du 25) Types hors bytecode en vue profonde : Newton, Nova et

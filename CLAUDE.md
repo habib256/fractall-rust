@@ -991,7 +991,7 @@ au-delà. Depuis le 2026-12-25 les étages DIRECTS (dd → td → virgule fixe) 
 ce budget, qui ne vaut plus que pour ce qu'ils refusent (verrou
 `family_correction_runs_direct_stages_before_the_gmp_budget`). Tricorn est suivi
 par défaut, Burning Ship aussi depuis le 2026-12-25 (bords 1e13 à 1e20 faux à
-55-60 % avant ; 720p 0,4 → 2 s ; `FRACTALL_RELIABILITY_FAMILY=0` coupe tout). **Sans suivi** :
+55-60 % avant ; 720p 0,5 → 2,2 à 2,5 s ; `FRACTALL_RELIABILITY_FAMILY=0` coupe tout). **Sans suivi** :
 DE, Julia et hybrides au tier exp.
 **Perturbation multi-phase suivie et corrigée (2026-12-25)** — hybrides et
 opcodes, mono-phase compris (`multi_phase_loop<O: StepObserver>`, production
