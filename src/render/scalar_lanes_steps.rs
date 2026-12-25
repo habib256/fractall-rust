@@ -3,7 +3,8 @@
 //! `e`, et renvoie `|z'|` par voie ; même propagation que les pas scalaires
 //! `*_dd_step` de `scalar_reliability`, en unités `N::U`.
 
-use super::{div, SinNum};
+use super::{div, Exit, SinNum};
+use crate::render::scalar_newton::{Bound, NEWTON_POLE, NOVA_CONV, NOVA_POLE};
 use crate::render::scalar_reliability::{E_MAX, MB_FLOOR, MB_SQRT_ERR};
 use crate::fractal::bytecode::direct_simd::V;
 
@@ -84,6 +85,105 @@ where
     N::Scalar: Send + Sync + 'static,
 {
     (x.sqr().sub_fast(y.sqr()), x.mul(y).scale(V::splat(2.0)))
+}
+
+/// Pas de Newton (`NOVA` faux : degré dans `kx`, pas de constante) ou de Nova
+/// (degré 3, `+ k`) : `z' = z − (z^d − 1)/(d·z^(d−1)) + k`, avec UNE division
+/// (`1/(d·|p|²)`, `p = z^(d−1)`). Borne et sorties : cf. `scalar_newton`, dont
+/// les constantes sont majorées ici (sommes relatives aux OPÉRANDES : le `− 1`
+/// du numérateur compte `(a^d + 1)·u/|q| ≤ u·(2a/d + |s|)`).
+#[inline(always)]
+pub(super) fn newton_step<N: SinNum<L>, const L: usize, const NOVA: bool>(
+    x: &mut N,
+    y: &mut N,
+    kx: &N,
+    ky: &N,
+    e: &mut [f64; L],
+    e_k: &[f64; L],
+    exit: &mut [Exit; L],
+) -> [f64; L]
+where
+    N::Scalar: Send + Sync + 'static,
+{
+    let u = N::U;
+    let one = N::from_hi(V::splat(1.0));
+    let d = if NOVA { 3 } else { kx.hi().0[0] as u32 };
+    let df = N::from_hi(V::splat(d as f64));
+    let mul = |a: (N, N), b: (N, N)| {
+        (a.0.mul(b.0).sub_fast(a.1.mul(b.1)), a.0.mul(b.1).add_fast(a.1.mul(b.0)))
+    };
+    // p = z^(d−1), du bit de poids fort au bit de poids faible.
+    let z = (*x, *y);
+    let m = d - 1;
+    let mut p = z;
+    for bit in (0..31 - m.leading_zeros()).rev() {
+        p = csqr::<N, L>(p.0, p.1);
+        if m >> bit & 1 == 1 {
+            p = mul(p, z);
+        }
+    }
+    let zd = mul(p, z);
+    let n = (zd.0.sub_fast(one), zd.1);
+    let pp = p.0.sqr().add_fast(p.1.sqr());
+    let inv = div::<N, L>(one, pp.mul(df));
+    let (sx, sy) = mul(n, (p.0, p.1.neg()));
+    let (sx, sy) = (sx.mul(inv), sy.mul(inv));
+    let (tx, ty) = (x.sub_fast(sx), y.sub_fast(sy));
+    let (nx, ny) = if NOVA { (tx.add_fast(*kx), ty.add_fast(*ky)) } else { (tx, ty) };
+    let a = abs_hi(x.hi(), y.hi());
+    let s = abs_hi(sx.hi(), sy.hi());
+    let t = abs_hi(tx.hi(), ty.hi());
+    let k_abs = abs_hi(kx.hi(), ky.hi());
+    let norm = abs_hi(nx.hi(), ny.hi());
+    // Convergence : signe de `G = |z' − z|² − ε²·max(1, |z'|²)`, formé en
+    // pleine précision — en vue profonde `G` varie d'un pixel à l'autre bien
+    // en dessous de l'arrondi f64 des deux modules.
+    let (dx, dy) = (nx.sub(*x), ny.sub(*y));
+    let diff2 = dx.sqr().add(dy.sqr());
+    let n2 = nx.sqr().add_fast(ny.sqr());
+    let eps = N::from_hi(V::splat(NOVA_CONV));
+    let big: [bool; L] = std::array::from_fn(|l| n2.hi().0[l] >= 1.0);
+    let lim2 = eps.sqr().mul(N::select(&big, n2, one));
+    let (gap, diff2, lim2) = (diff2.sub(lim2).approx(), diff2.hi(), lim2.hi());
+    let pph = pp.hi();
+    let b = Bound::new(d, 4.0 * u);
+    let pole = if NOVA { NOVA_POLE } else { NEWTON_POLE };
+    for l in 0..L {
+        let (a, s, el) = (a[l], s[l], e[l]);
+        let q = d as f64 * pph.0[l].sqrt();
+        let far = !(el * b.radius <= a);
+        // (`q` est lu sur les parties hautes : arrondi f64 compris.)
+        if far || !((q - pole).abs() > q * (b.pole_e * el / a + 1e-14)) {
+            e[l] = f64::INFINITY;
+            exit[l] = Exit::Unknown;
+            continue;
+        }
+        if q < pole {
+            exit[l] = Exit::Before;
+            continue;
+        }
+        let rs = 16.0 * u * a + 2.0 * b.step * s;
+        let prop = el * (b.d1 * (s + rs) * (1.0 + 1e-12) / a + b.second * el / (q * a * a));
+        let (kl, ek) = if NOVA { (k_abs[l], e_k[l]) } else { (0.0, 0.0) };
+        let en = (prop + rs + 2.0 * u * (a + s + t[l] + kl) + ek) * (1.0 + 1e-12);
+        e[l] = en;
+        if NOVA {
+            // Erreur de G : 2|z' − z|·w + w² (w : erreur de z' − z), celle du
+            // second membre, et les arrondis.
+            let w = (el + en) * (1.0 + 1e-12) + 4.0 * u * (a + norm[l]);
+            let (d2, l2) = (diff2.0[l], lim2.0[l]);
+            let err = w * (2.0 * d2.sqrt() * (1.0 + 1e-12) + w)
+                + 2.2 * NOVA_CONV * NOVA_CONV * en * (norm[l] + en)
+                + 16.0 * u * (d2 + l2);
+            if !(gap.0[l].abs() > err * (1.0 + 1e-12)) {
+                exit[l] = Exit::Unknown;
+            } else if gap.0[l] < 0.0 {
+                exit[l] = Exit::After;
+            }
+        }
+    }
+    (*x, *y) = (nx, ny);
+    norm
 }
 
 /// `|x + iy|` des parties hautes (|z| < R ≪ 1e150 : pas de débordement).

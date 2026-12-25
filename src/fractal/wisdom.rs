@@ -315,7 +315,13 @@ pub fn select_algorithm(params: &FractalParams, device: Device) -> Algorithm {
         let scalar_channels = params.channels.enable_orbit_traps
             || params.channels.enable_distance_estimation
             || !required_channels(params).none();
-        return if params.engine.use_gmp || (!scalar_channels && f64_pixel_grid_collapses(params)) {
+        return if params.engine.use_gmp || (!scalar_channels
+                && f64_pixel_grid_collapses(params)
+                // Suivi : f64 tracé → dd → td → qd → GMP, ~×50 moins cher
+                // que le GMP de chaque pixel.
+                && !(params.engine.precision_bits <= 256
+                    && crate::render::scalar_reliability::plan(params) == Some(true)))
+        {
             Algorithm::ReferenceGmp
         } else {
             Algorithm::StandardF64

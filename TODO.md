@@ -32,17 +32,35 @@
 - ✅ Vues profondes (pixel < 1e-13) de Celtic, Buffalo, Perp. BS : 85 à 100 % de
   pixels faux → 0 (vues structurées jugées : Celtic et Buffalo jusqu'à 1e60,
   Perp. BS jusqu'à 1e20) ; plans ≠ Mu ×10 à ×15 plus rapides au-delà de 1e16.
-- Ouvert : perturbation multi-phase non suivie. `sqr rot{30} add` 1e12 et 1e14 :
-  20 pixels faux sur 5 760 ; [M,BS] et [Celtic,PerpBS] 1e12 à 1e18 : 30 à 60 %.
+- ✅ (après-midi du 25) Perturbation multi-phase suivie et corrigée : hybrides et
+  opcodes 1e12 à 1e18, jusqu'à 55 % de pixels faux → 0. Reste le tier exp
+  (> 1e280), non suivi.
+- ✅ (après-midi du 25) Étages directs : descente de précision, file commune,
+  points par colonne/ligne, saut par échantillon (Buffalo profond −32 %).
+- ❌ **Impasse mesurée : noyau carré 36 chiffres** par paires de colonnes ou blocs
+  4×4 : ≤ 10 % à 36 chiffres, plus lent en dessous. Une fonction déroulée par
+  colonne donne 13 à 20 % au banc isolé (non intégrée : ~8 % sur Buffalo seul).
 - Ouvert, à décider : Burning Ship en perturbation (suivi en opt-in) 55 à 60 % de
   pixels faux de 1e12 à 1e18 sur un bord ; `FRACTALL_RELIABILITY_FAMILY=all`
   les ramène à 6 à 10 sur 5 760 depuis que les étages directs passent avant le
-  budget GMP, pour 0,4 → 3 s en 720p. Le mettre par défaut ?
+  budget GMP, pour 0,4 → 2,2 s en 720p. Suivi et averti par défaut depuis
+  l'après-midi du 25 ; corriger par défaut ?
 - Ouvert : Julia en perturbation, 0 à 3 pixels faux sur 5 760 de 1e18 à 1e120
   (préimages d'un point fixe, juges 640 = 1280 b) — défaut ancien.
-- Ouvert : types hors bytecode en vue très profonde. Leur dernier étage est le qd
-  (212 b), puis le GMP sous budget : Multibrot 2,5 1e16 5 % de pixels faux,
-  Barnsley Julia 1e14 à 1e20 5 à 14 %. Non mesuré au-delà de 1e20.
+- ✅ (après-midi du 25) Types hors bytecode en vue profonde : Newton, Nova et
+  Alpha Julia suivis, étages td / qd toujours tentés sous un pixel de 1e-13. Les
+  27 types escape-time jugés à 1e14, 1e18 et 1e24 sur un bord (600 it., GMP 384 =
+  768 b) : 0 pixel faux, sauf Burning Ship à 1e24 (50 %, une itération d'écart).
+- Ouvert : Burning Ship en perturbation, vue traversée par le cercle d'évasion.
+  `FRACTALL_RELIABILITY_FAMILY=all` n'y suffit pas : il faut aussi
+  `FRACTALL_F64_MARGIN=1` (test de détermination à l'évasion, coupé au tier f64
+  parce qu'il coûte +75 à +195 %).
+- Ouvert : Nova 1e9 en 720p 0,24 → 1,7 s, un tiers des pixels part au dd parce
+  que le seuil de convergence traverse la vue ; accueils Newton / Nova +4 à +6 ms
+  en 640×360.
+- Ouvert : Barnsley Mandelbrot 1e14 à 1e20 : 8 à 11 s en 720p, 20 % des pixels
+  dépassent le qd et finissent en GMP (256 b, puis la précision que leur compte
+  exige). Étages en virgule fixe à écrire.
 - Ouvert : les rayons BLA sont stockés au carré en f64 (r² sous-déborde pour
   r < ~1e-162, zooms > ~1e154) — effet non mesuré.
 

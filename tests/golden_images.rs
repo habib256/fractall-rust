@@ -313,7 +313,10 @@ const CASES: &[Case] = &[
     // stack BLA multi-phase change. Régénéré 2026-08-23 : K était calculée
     // puis perdue (clone local) — elle est désormais propagée via
     // `ReferenceOrbitCache::nucleus_transform` au mapping pixel→c (aiguille
-    // réorientée dans le frame du minibrot, revu visuellement).
+    // réorientée dans le frame du minibrot, revu visuellement). Régénéré le
+    // 2026-12-25 : perturbation multi-phase suivie et corrigée ; l'ancienne
+    // image avait 81 % de comptes faux (même vue sans noyau, juge GMP 1024 b :
+    // 13 184 pixels faux sur 16 000 → 561, ceux qui dépassent 980 bits).
     Case {
         name: "hybrid_mbs_nucleus_5e28",
         args: &[

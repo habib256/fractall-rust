@@ -41,7 +41,10 @@
 //! compilation, `f64::mul_add` est un appel de bibliothèque — ni inliné ni
 //! vectorisé, et logiciel sur un CPU sans FMA.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use num_complex::Complex64;
+use rayon::prelude::*;
 
 use super::direct_dd::{phases_supported, DirectDdResult, DD_UNIT, E_MAX, NORM_REL};
 use super::{Op, Phase};
@@ -610,11 +613,38 @@ pub fn iterate_lanes<N: LaneNum<L>, const L: usize>(
     iteration_max: u32,
     bailout: f64,
 ) -> Vec<DirectDdResult> {
+    let queue = AtomicUsize::new(0);
+    ordered(points.len(), [queue_lanes::<N, L>(phase, points, &queue, other, julia, iteration_max, bailout)])
+}
+
+/// Remet dans l'ordre des points les sorties des fils.
+fn ordered(n: usize, parts: impl IntoIterator<Item = Vec<(usize, DirectDdResult)>>) -> Vec<DirectDdResult> {
+    let none = DirectDdResult { iteration: 0, z: Complex64::new(0.0, 0.0), reliable: false };
+    let mut out = vec![none; n];
+    for (i, r) in parts.into_iter().flatten() {
+        out[i] = r;
+    }
+    out
+}
+
+/// [`iterate_lanes`] sur les points que rend `queue`, COMMUNE aux fils : une
+/// voie libérée reprend n'importe quel point restant. (Par paquets de 32, les
+/// voies tournaient à moitié vides en fin de paquet.)
+#[inline(always)]
+fn queue_lanes<N: LaneNum<L>, const L: usize>(
+    phase: &[Phase],
+    points: &[(N::Scalar, N::Scalar)],
+    queue: &AtomicUsize,
+    other: (N::Scalar, N::Scalar),
+    julia: bool,
+    iteration_max: u32,
+    bailout: f64,
+) -> Vec<(usize, DirectDdResult)> {
     let generic = |op: &Op| matches!(op, Op::Rot { .. } | Op::Store | Op::Mul);
     if phase.len() == 1 && !phase[0].ops.iter().any(generic) {
-        lanes_run::<N, L, false>(phase, points, other, julia, iteration_max, bailout)
+        lanes_run::<N, L, false>(phase, points, queue, other, julia, iteration_max, bailout)
     } else {
-        lanes_run::<N, L, true>(phase, points, other, julia, iteration_max, bailout)
+        lanes_run::<N, L, true>(phase, points, queue, other, julia, iteration_max, bailout)
     }
 }
 
@@ -625,11 +655,12 @@ pub fn iterate_lanes<N: LaneNum<L>, const L: usize>(
 fn lanes_run<N: LaneNum<L>, const L: usize, const GENERIC: bool>(
     phase: &[Phase],
     points: &[(N::Scalar, N::Scalar)],
+    queue: &AtomicUsize,
     other: (N::Scalar, N::Scalar),
     julia: bool,
     iteration_max: u32,
     bailout: f64,
-) -> Vec<DirectDdResult> {
+) -> Vec<(usize, DirectDdResult)> {
     const FREE: usize = usize::MAX;
     let start = |p: (N::Scalar, N::Scalar)| if julia { (p, other) } else { (other, p) };
     let res = |iter: u32, x: f64, y: f64, reliable: bool| DirectDdResult {
@@ -639,19 +670,19 @@ fn lanes_run<N: LaneNum<L>, const L: usize, const GENERIC: bool>(
     };
     let hi1 = |s: N::Scalar| N::splat(s).hi().0[0];
     if !phases_supported(phase) {
-        return points
-            .iter()
-            .map(|&p| {
-                let (z0, _) = start(p);
-                res(0, hi1(z0.0), hi1(z0.1), false)
+        let take = || Some(queue.fetch_add(1, Ordering::Relaxed)).filter(|&i| i < points.len());
+        return std::iter::from_fn(take)
+            .map(|i| {
+                let (z0, _) = start(points[i]);
+                (i, res(0, hi1(z0.0), hi1(z0.1), false))
             })
             .collect();
     }
     let b2 = bailout * bailout;
     let near_lo = (bailout - 2.0 * E_MAX).max(0.0);
     let near2 = near_lo * near_lo;
-    let mut out = vec![res(0, 0.0, 0.0, false); points.len()];
-    let mut next = 0usize;
+    let mut out = Vec::new();
+    let mut drained = false;
     let mut idx = [FREE; L];
     let mut x = N::splat(other.0);
     let mut y = N::splat(other.1);
@@ -673,10 +704,16 @@ fn lanes_run<N: LaneNum<L>, const L: usize, const GENERIC: bool>(
                     if it[l] < iteration_max {
                         break;
                     }
-                    out[idx[l]] = res(it[l], x.hi().0[l], y.hi().0[l], true);
+                    out.push((idx[l], res(it[l], x.hi().0[l], y.hi().0[l], true)));
                     idx[l] = FREE;
                 }
-                if (GENERIC && ph != 0) || next == points.len() {
+                // File vide : ne plus toucher au compteur partagé.
+                if (GENERIC && ph != 0) || drained {
+                    break;
+                }
+                let next = queue.fetch_add(1, Ordering::Relaxed);
+                if next >= points.len() {
+                    drained = true;
                     break;
                 }
                 let (z0, c) = start(points[next]);
@@ -686,8 +723,7 @@ fn lanes_run<N: LaneNum<L>, const L: usize, const GENERIC: bool>(
                 // d'arrondi du rayon n'est pas déterminé.
                 let n0 = zx * zx + zy * zy;
                 if n0 >= b2 || n0.sqrt() * (1.0 + NORM_REL) >= bailout {
-                    out[next] = res(0, zx, zy, n0 >= b2 && n0.sqrt() * (1.0 - NORM_REL) >= bailout);
-                    next += 1;
+                    out.push((next, res(0, zx, zy, n0 >= b2 && n0.sqrt() * (1.0 - NORM_REL) >= bailout)));
                     continue;
                 }
                 idx[l] = next;
@@ -698,11 +734,10 @@ fn lanes_run<N: LaneNum<L>, const L: usize, const GENERIC: bool>(
                 c_abs.0[l] = hi1(c.0).abs() + hi1(c.1).abs();
                 e.0[l] = 0.0;
                 it[l] = 0;
-                next += 1;
             }
         }
         if idx.iter().all(|&k| k == FREE) {
-            if next == points.len() {
+            if drained {
                 break;
             }
             ph = 0;
@@ -777,7 +812,7 @@ fn lanes_run<N: LaneNum<L>, const L: usize, const GENERIC: bool>(
                 None
             };
             if let Some(ok) = verdict {
-                out[idx[l]] = res(it[l], xh.0[l], yh.0[l], ok);
+                out.push((idx[l], res(it[l], xh.0[l], yh.0[l], ok)));
                 idx[l] = FREE;
             }
         }
@@ -789,109 +824,86 @@ fn lanes_run<N: LaneNum<L>, const L: usize, const GENERIC: bool>(
 pub const DD_LANES: usize = 8;
 /// Voies de l'étage quad-double direct.
 pub const QD_LANES: usize = 8;
-
-/// Étage double-double direct sur `points`, en voies : résultats identiques
-/// au bit près à [`super::direct_dd::iterate_direct_dd`] pixel par pixel.
-pub fn direct_dd_lanes(
-    phase: &[Phase],
-    points: &[(Dd, Dd)],
-    other: (Dd, Dd),
-    julia: bool,
-    iteration_max: u32,
-    bailout: f64,
-) -> Vec<DirectDdResult> {
-    #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
-    if eft::avx2_fma_dispatch() {
-        // SAFETY : la variante n'exige que `avx2` et `fma`, présents
-        // (`avx2_fma_dispatch` = détection `cpuid`, lue une fois).
-        return unsafe { direct_dd_lanes_avx2(phase, points, other, julia, iteration_max, bailout) };
-    }
-    iterate_lanes::<DdV<DD_LANES>, DD_LANES>(phase, points, other, julia, iteration_max, bailout)
-}
-
-/// [`direct_dd_lanes`] compilée avec `avx2,fma` (binaire baseline sur CPU
-/// récent) : `two_prod` y est `vfmadd` en ligne, les voies en `ymm`. Mêmes
-/// opérations IEEE (Rust ne contracte jamais `a·b + c` implicitement) :
-/// sortie identique au bit près (verrou `avx2_lanes_match_baseline_lanes`).
-#[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
-#[target_feature(enable = "avx2,fma")]
-fn direct_dd_lanes_avx2(
-    phase: &[Phase],
-    points: &[(Dd, Dd)],
-    other: (Dd, Dd),
-    julia: bool,
-    iteration_max: u32,
-    bailout: f64,
-) -> Vec<DirectDdResult> {
-    iterate_lanes::<DdV<DD_LANES, TP_FMA>, DD_LANES>(phase, points, other, julia, iteration_max, bailout)
-}
-
-/// Étage quad-double direct sur `points`, en voies : résultats identiques au
-/// bit près à [`super::direct_dd::iterate_direct_qd`] pixel par pixel.
-pub fn direct_qd_lanes(
-    phase: &[Phase],
-    points: &[(Qd, Qd)],
-    other: (Qd, Qd),
-    julia: bool,
-    iteration_max: u32,
-    bailout: f64,
-) -> Vec<DirectDdResult> {
-    #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
-    if eft::avx2_fma_dispatch() {
-        // SAFETY : cf. `direct_dd_lanes`.
-        return unsafe { direct_qd_lanes_avx2(phase, points, other, julia, iteration_max, bailout) };
-    }
-    iterate_lanes::<QdV<QD_LANES>, QD_LANES>(phase, points, other, julia, iteration_max, bailout)
-}
-
-/// [`direct_qd_lanes`] compilée avec `avx2,fma` (cf. [`direct_dd_lanes_avx2`]).
-#[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
-#[target_feature(enable = "avx2,fma")]
-fn direct_qd_lanes_avx2(
-    phase: &[Phase],
-    points: &[(Qd, Qd)],
-    other: (Qd, Qd),
-    julia: bool,
-    iteration_max: u32,
-    bailout: f64,
-) -> Vec<DirectDdResult> {
-    iterate_lanes::<QdV<QD_LANES, TP_FMA>, QD_LANES>(phase, points, other, julia, iteration_max, bailout)
-}
-
 /// Voies de l'étage triple-double direct.
 pub const TD_LANES: usize = 8;
 
-/// Étage triple-double direct sur `points`, en voies (~159 bits, entre le dd
-/// et le qd).
-pub fn direct_td_lanes(
-    phase: &[Phase],
-    points: &[(Td, Td)],
-    other: (Td, Td),
-    julia: bool,
-    iteration_max: u32,
-    bailout: f64,
-) -> Vec<DirectDdResult> {
-    #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
-    if eft::avx2_fma_dispatch() {
-        // SAFETY : cf. `direct_dd_lanes`.
-        return unsafe { direct_td_lanes_avx2(phase, points, other, julia, iteration_max, bailout) };
-    }
-    iterate_lanes::<TdV<TD_LANES>, TD_LANES>(phase, points, other, julia, iteration_max, bailout)
+/// Points d'entrée d'un étage : `$run` (un fil, file `queue`), sa copie
+/// compilée avec `avx2,fma` pour un binaire baseline sur CPU récent —
+/// `two_prod` y est `vfmadd` en ligne, les voies en `ymm`, mêmes opérations
+/// IEEE donc mêmes bits (verrou `avx2_lanes_match_baseline_lanes`) —, et `$par`
+/// sur tous les fils (voies indépendantes : sortie identique quel que soit leur
+/// nombre).
+macro_rules! direct_stage {
+    ($(#[$doc:meta])* $run:ident, $avx2:ident, $par:ident, $scalar:ty, $lanes:ident, $n:ident) => {
+        fn $run(
+            phase: &[Phase],
+            points: &[($scalar, $scalar)],
+            queue: &AtomicUsize,
+            other: ($scalar, $scalar),
+            julia: bool,
+            iteration_max: u32,
+            bailout: f64,
+        ) -> Vec<(usize, DirectDdResult)> {
+            #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
+            if eft::avx2_fma_dispatch() {
+                // SAFETY : la variante n'exige que `avx2` et `fma`, présents
+                // (`avx2_fma_dispatch` = détection `cpuid`, lue une fois).
+                return unsafe { $avx2(phase, points, queue, other, julia, iteration_max, bailout) };
+            }
+            queue_lanes::<$lanes<$n>, $n>(phase, points, queue, other, julia, iteration_max, bailout)
+        }
+
+        #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
+        #[target_feature(enable = "avx2,fma")]
+        fn $avx2(
+            phase: &[Phase],
+            points: &[($scalar, $scalar)],
+            queue: &AtomicUsize,
+            other: ($scalar, $scalar),
+            julia: bool,
+            iteration_max: u32,
+            bailout: f64,
+        ) -> Vec<(usize, DirectDdResult)> {
+            queue_lanes::<$lanes<$n, TP_FMA>, $n>(phase, points, queue, other, julia, iteration_max, bailout)
+        }
+
+        $(#[$doc])*
+        pub fn $par(
+            phase: &[Phase],
+            points: &[($scalar, $scalar)],
+            other: ($scalar, $scalar),
+            julia: bool,
+            iteration_max: u32,
+            bailout: f64,
+        ) -> Vec<DirectDdResult> {
+            let queue = AtomicUsize::new(0);
+            // Au moins un lot de voies par fil.
+            let threads = points.len().div_ceil($n).min(rayon::current_num_threads());
+            let parts: Vec<_> = (0..threads)
+                .into_par_iter()
+                .with_max_len(1)
+                .map(|_| $run(phase, points, &queue, other, julia, iteration_max, bailout))
+                .collect();
+            ordered(points.len(), parts)
+        }
+    };
 }
 
-/// [`direct_td_lanes`] compilée avec `avx2,fma` (cf. [`direct_dd_lanes_avx2`]).
-#[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
-#[target_feature(enable = "avx2,fma")]
-fn direct_td_lanes_avx2(
-    phase: &[Phase],
-    points: &[(Td, Td)],
-    other: (Td, Td),
-    julia: bool,
-    iteration_max: u32,
-    bailout: f64,
-) -> Vec<DirectDdResult> {
-    iterate_lanes::<TdV<TD_LANES, TP_FMA>, TD_LANES>(phase, points, other, julia, iteration_max, bailout)
-}
+direct_stage!(
+    /// Étage double-double direct sur `points`, en voies : résultats
+    /// identiques au bit près à [`super::direct_dd::iterate_direct_dd`].
+    direct_dd_run, direct_dd_run_avx2, direct_dd_lanes, Dd, DdV, DD_LANES
+);
+direct_stage!(
+    /// Étage quad-double direct sur `points`, en voies : résultats identiques
+    /// au bit près à [`super::direct_dd::iterate_direct_qd`].
+    direct_qd_run, direct_qd_run_avx2, direct_qd_lanes, Qd, QdV, QD_LANES
+);
+direct_stage!(
+    /// Étage triple-double direct sur `points`, en voies (~159 bits, entre le
+    /// dd et le qd).
+    direct_td_run, direct_td_run_avx2, direct_td_lanes, Td, TdV, TD_LANES
+);
 
 #[cfg(test)]
 mod tests {
@@ -1078,7 +1090,7 @@ mod tests {
             #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
             if avx {
                 // SAFETY : AVX2 + FMA détectés.
-                others.push(("avx2", unsafe { direct_dd_lanes_avx2(phase, &p, o, julia, n, 25.0) }));
+                others.push(("avx2", ordered(p.len(), [unsafe { direct_dd_run_avx2(phase, &p, &AtomicUsize::new(0), o, julia, n, 25.0) }])));
             }
             others.push(("dispatch", direct_dd_lanes(phase, &p, o, julia, n, 25.0)));
             for (name, got) in &others {
@@ -1094,7 +1106,7 @@ mod tests {
             #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
             if avx {
                 // SAFETY : AVX2 + FMA détectés.
-                others.push(("avx2", unsafe { direct_qd_lanes_avx2(phase, &q, oq, julia, n, 25.0) }));
+                others.push(("avx2", ordered(q.len(), [unsafe { direct_qd_run_avx2(phase, &q, &AtomicUsize::new(0), oq, julia, n, 25.0) }])));
             }
             others.push(("dispatch", direct_qd_lanes(phase, &q, oq, julia, n, 25.0)));
             for (name, got) in &others {
@@ -1114,7 +1126,7 @@ mod tests {
             #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
             if avx {
                 // SAFETY : AVX2 + FMA détectés.
-                others.push(("avx2", unsafe { direct_td_lanes_avx2(phase, &t, ot, julia, n, 25.0) }));
+                others.push(("avx2", ordered(t.len(), [unsafe { direct_td_run_avx2(phase, &t, &AtomicUsize::new(0), ot, julia, n, 25.0) }])));
             }
             others.push(("dispatch", direct_td_lanes(phase, &t, ot, julia, n, 25.0)));
             for (name, got) in &others {

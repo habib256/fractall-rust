@@ -110,6 +110,8 @@ use rayon::prelude::*;
 use rug::Float;
 
 use crate::fractal::bytecode::direct_dd::{dd_from_gmp, qd_from_gmp};
+use crate::fractal::perturbation::direct_points;
+use crate::render::scalar_newton;
 use crate::render::scalar_qd::{qd_stage, Cqd};
 use crate::render::scalar_lanes;
 use crate::render::dd_trig::{self, dd_add_fast, DdTrig};
@@ -153,6 +155,9 @@ fn plan_for(params: &FractalParams, mode: ReliabilityMode, scope_off: bool) -> O
             | FractalType::Phoenix
             | FractalType::Multibrot
             | FractalType::MultibrotJulia
+            | FractalType::AlphaMandelbrotJulia
+            | FractalType::Newton
+            | FractalType::Nova
     ) {
         return None;
     }
@@ -161,6 +166,11 @@ fn plan_for(params: &FractalParams, mode: ReliabilityMode, scope_off: bool) -> O
     // suivies.
     if matches!(params.fractal_type, FractalType::Multibrot | FractalType::MultibrotJulia)
         && tracked_half_power(params).is_none()
+    {
+        return None;
+    }
+    if matches!(params.fractal_type, FractalType::Newton | FractalType::Nova)
+        && scalar_newton::tracked_degree(params).is_none()
     {
         return None;
     }
@@ -193,10 +203,29 @@ pub fn iterate_tracked(params: &FractalParams, z_pixel: Complex64) -> (u32, Comp
         FractalType::AlphaMandelbrot => alpha_f64(
             params.seed,
             z_pixel,
+            0.0,
             pixel_error(params, z_pixel),
             params.iteration_max,
             params.bailout,
         ),
+        FractalType::AlphaMandelbrotJulia => alpha_f64(
+            z_pixel,
+            params.seed,
+            pixel_error(params, z_pixel),
+            0.0,
+            params.iteration_max,
+            params.bailout,
+        ),
+        FractalType::Newton => scalar_newton::newton_f64(
+            z_pixel,
+            scalar_newton::degree(params),
+            pixel_error(params, z_pixel),
+            params.iteration_max,
+            params.bailout,
+        ),
+        FractalType::Nova => {
+            scalar_newton::nova_f64(z_pixel, pixel_error(params, z_pixel), params.iteration_max, params.bailout)
+        }
         FractalType::Mandelbulb => mandelbulb_f64(
             params.seed,
             z_pixel,
@@ -421,9 +450,12 @@ pub(crate) fn start_undetermined(n2: f64, e0: f64, bailout: f64) -> bool {
 /// `Δz' = Δs·(1 + 2m + Δm) + δ·(2m + Δm) + Δc` — le facteur `|1 + 2m|`
 /// (et non `1 + 2|m|`) : la dérivée s'annule près de `m = −½`, et l'inégalité
 /// triangulaire y faisait exploser la borne (100 % de pixels signalés).
+///
+/// Julia : `z₀` = le pixel (erreur `e0`), `c` = la graine exacte.
 fn alpha_f64(
-    seed: Complex64,
+    z0: Complex64,
     c: Complex64,
+    e0: f64,
     e_c: f64,
     iteration_max: u32,
     bailout: f64,
@@ -437,12 +469,12 @@ fn alpha_f64(
     let k_g = 4.0 * SPLIT_X * SPLIT_Y;
     let k_m = 2.0 * SPLIT_X * SPLIT_Y;
     let dm_max = E_MAX_NL * (2.0 * bailout + E_MAX_NL) + 1.0;
-    let mut z = seed;
+    let mut z = z0;
     let mut n2 = z.norm_sqr();
     let mut i = 0u32;
     let mut cyc = crate::fractal::cycle::CycleCut::<2>::new();
-    let mut g = 0.0f64; // E²
-    let mut bad = false;
+    let mut g = e0 * e0; // E²
+    let mut bad = e0 > 0.0 && start_undetermined(n2, e0, bailout);
     while i < iteration_max && n2 < b2 {
         let z_sq = z * z;
         let m = z_sq + c;
@@ -1131,6 +1163,11 @@ fn dd_stage(params: &FractalParams, points: &[(Dd, Dd)]) -> Option<Vec<(u32, Com
         FractalType::AlphaMandelbrot => {
             Some(dd_lanes_par(&pts(), seed_c, false, n, r, alpha_dd_step))
         }
+        FractalType::AlphaMandelbrotJulia => {
+            // `alpha_dd_step` compte la graine comme arrondie : majorant.
+            let step = move |z: Cdd, e: f64, _: Cdd| alpha_dd_step(z, e, seed_c);
+            Some(dd_lanes_par(&pts(), seed_c, true, n, r, step))
+        }
         FractalType::Mandelbulb => Some(dd_lanes_par(&pts(), seed_c, false, n, r, mandelbulb_dd_step)),
         FractalType::MagnetJulia => {
             let s1 = Cdd { re: seed.0.sub(Dd::from_f64(1.0)), im: seed.1 };
@@ -1231,11 +1268,18 @@ pub fn correct(
     // chaîne s'applique : un plafonné f64 peut vraiment s'évader (128×80 :
     // un pixel faux sinon).
     let escaped_only: Vec<usize>;
+    let mut keep_capped = false;
     let flagged: &[usize] =
         if matches!(params.fractal_type, FractalType::Multibrot | FractalType::MultibrotJulia) {
             let cap = params.iteration_max;
             let capped = flagged.iter().filter(|&&i| iterations[i] >= cap).count();
             if rel::gmp_escalation_allowed(capped, iterations.len(), rel::reliability_gmp_max_fraction()) {
+                flagged
+            } else if crate::render::std_reliability::deep_view(params) {
+                // Vue profonde : le f64 est faux presque partout, un plafonné
+                // s'évade souvent. Les étages vectoriels essaient tout ; seul
+                // le GMP (sans budget ici) épargne les plafonnés.
+                keep_capped = true;
                 flagged
             } else {
                 escaped_only = flagged.iter().copied().filter(|&i| iterations[i] < cap).collect();
@@ -1256,19 +1300,8 @@ pub fn correct(
     let cx = parse_at(prec, &params.center_x_hp, params.center_x);
     let cy = parse_at(prec, &params.center_y_hp, params.center_y);
     let dc_ctx = DcGmpContext::new(params, prec);
-    let width = params.width.max(1) as usize;
     // Point exact de chaque pixel (centre HP + dc en GMP), arrondi en dd.
-    let points: Vec<(Dd, Dd)> = flagged
-        .par_iter()
-        .map(|&idx| {
-            let dc = dc_ctx.compute_dc(idx % width, idx / width);
-            let mut re = cx.clone();
-            re += dc.real();
-            let mut im = cy.clone();
-            im += dc.imag();
-            (dd_from_gmp(&re), dd_from_gmp(&im))
-        })
-        .collect();
+    let points: Vec<(Dd, Dd)> = direct_points(params, &cx, &cy, &dc_ctx, flagged, dd_from_gmp);
     // Tout type suivi a son étage dd ; sinon tout part au GMP.
     let res = dd_stage(params, &points)
         .unwrap_or_else(|| vec![(0, Complex64::new(0.0, 0.0), false); points.len()]);
@@ -1294,23 +1327,18 @@ pub fn correct(
     // remplace QUE du GMP : il ne tourne que si le GMP aurait tourné (même
     // plafond que `correct_std_pixels`, `GmpCapped`). Bord Barnsley
     // Mandelbrot (CHAOS, 97 % de pixels au-delà du dd, GMP hors budget) :
+    // (Vue profonde : le GMP y est sans budget, l'étage est toujours utile.)
     // sans ce garde le qd coûtait 0,8 → 2,5 s pour des pixels qui restent
     // ensuite en f64 et ne changeait rien de garanti.
-    if !rest.is_empty() && scalar_qd_enabled() && gmp_would_run(&rest, iterations) {
+    if !rest.is_empty() && scalar_qd_enabled()
+        && (crate::render::std_reliability::deep_view(params) || gmp_would_run(&rest, iterations)) {
         let qprec = prec.max(GMP_FLOOR_BITS);
         let qcx = parse_at(qprec, &params.center_x_hp, params.center_x);
         let qcy = parse_at(qprec, &params.center_y_hp, params.center_y);
         let qctx = DcGmpContext::new(params, qprec);
-        let mut qpoints: Vec<Cqd> = rest
-            .par_iter()
-            .map(|&idx| {
-                let dc = qctx.compute_dc(idx % width, idx / width);
-                let mut re = qcx.clone();
-                re += dc.real();
-                let mut im = qcy.clone();
-                im += dc.imag();
-                Cqd { re: qd_from_gmp(&re), im: qd_from_gmp(&im) }
-            })
+        let mut qpoints: Vec<Cqd> = direct_points(params, &qcx, &qcy, &qctx, &rest, qd_from_gmp)
+            .into_iter()
+            .map(|(re, im)| Cqd { re, im })
             .collect();
         // Étage triple-double d'abord (Sin, Magnet) : il règle la plupart des
         // pixels au-delà du dd à une fraction du prix du qd.
@@ -1366,6 +1394,9 @@ pub fn correct(
             t.elapsed().as_secs_f64() - t_dd - t_td
         );
     }
+    if keep_capped {
+        rest.retain(|&i| iterations[i] < params.iteration_max);
+    }
     if !rest.is_empty() {
         // Le GMP arbitre des pixels que le double-double (~106 b) n'a PAS su
         // déterminer : à la précision de la vue (128 b dès que
@@ -1381,6 +1412,7 @@ pub fn correct(
         } else {
             params
         };
+        let runs = crate::render::std_reliability::deep_view(params) || gmp_would_run(&rest, iterations);
         crate::render::std_reliability::correct_std_pixels(
             gmp_params,
             crate::render::std_reliability::StdCorrection::GmpCapped,
@@ -1389,6 +1421,81 @@ pub fn correct(
             iterations,
             zs,
         )?;
+        if runs {
+            raise_barnsley_precision(gmp_params, cancel, rest, iterations, zs)?;
+        }
+    }
+    Some(())
+}
+
+/// Précision la plus haute de [`raise_barnsley_precision`] : ~9 000 pas à
+/// |c| = 1,36. Au-delà, valeur GMP de meilleur effort, comme avant.
+const BARNSLEY_MAX_BITS: u32 = 4096;
+
+/// Barnsley : refait les pixels rendus par le GMP avec trop peu de bits.
+///
+/// La carte `z' = (z ∓ 1)·c` est affine par morceaux : une erreur y croît
+/// d'exactement |c| par pas. Un pixel sorti au pas `n` exige donc
+/// `n·log2|c|` bits, plus 80 de marge (arrondis cumulés, et tests
+/// `Re z ≥ 0` et d'évasion à moins de ~2⁻⁶⁰ du seuil) ; sinon il est refait
+/// au palier qui couvre `n`, jusqu'à ce que son PROPRE compte soit couvert.
+/// Le plafond est un budget de travail : un pixel de 50 000 pas voudrait
+/// 22 000 bits, soit près d'une seconde à lui seul.
+fn raise_barnsley_precision(
+    params: &FractalParams,
+    cancel: &AtomicBool,
+    mut pixels: Vec<usize>,
+    iterations: &mut [u32],
+    zs: &mut [Complex64],
+) -> Option<()> {
+    let julia = match params.fractal_type {
+        FractalType::BarnsleyJulia => true,
+        FractalType::BarnsleyMandelbrot => false,
+        _ => return Some(()),
+    };
+    // |c| : la graine, ou le pixel — constant à 1e-13 près en vue profonde,
+    // majoré par la vue entière sinon.
+    let c = if julia {
+        params.seed.norm()
+    } else {
+        Complex64::new(params.center_x, params.center_y).norm() + 0.5 * params.span_x.hypot(params.span_y)
+    };
+    let growth = c.max(1.0).log2() * (1.0 + 1e-12);
+    let need = |n: u32| 80.0 + n as f64 * growth;
+    let mut bits = compute_perturbation_precision_bits(params).max(GMP_FLOOR_BITS);
+    loop {
+        pixels.retain(|&i| need(iterations[i]) > bits as f64);
+        if pixels.is_empty() || bits >= BARNSLEY_MAX_BITS {
+            break;
+        }
+        bits = (bits * 2).min(BARNSLEY_MAX_BITS);
+        // Chaque pixel va droit au palier qui couvre son compte ; hors de
+        // portée du dernier, il n'y gagnerait rien de vérifiable.
+        let now: Vec<usize> =
+            pixels.iter().copied().filter(|&i| need(iterations[i]) <= bits as f64).collect();
+        if now.is_empty() {
+            continue;
+        }
+        let mut gp = params.clone();
+        gp.engine.precision_bits = bits;
+        crate::render::std_reliability::correct_std_pixels(
+            &gp,
+            crate::render::std_reliability::StdCorrection::GmpCapped,
+            cancel,
+            &now,
+            iterations,
+            zs,
+        )?;
+    }
+    if !pixels.is_empty() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            eprintln!(
+                "[RELIABILITY-SCALAR] {} Barnsley pixels need more than {} bits: best-effort GMP value kept",
+                pixels.len(),
+                BARNSLEY_MAX_BITS
+            )
+        });
     }
     Some(())
 }
@@ -1396,6 +1503,31 @@ pub fn correct(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Vue profonde à fort plafond : 5 à 7 % des pixels exigent plus de bits
+    /// que le GMP 256 b, qui rendait un compte faux présenté comme corrigé.
+    #[test]
+    fn deep_barnsley_escalates_gmp_precision() {
+        let mut p = default_params_for_type(FractalType::BarnsleyMandelbrot, 32, 20);
+        crate::fractal::ViewHp::from_center_and_zoom("0.6633428421339442565917456282", "-1.146879718010033321548770984", "1e14", 32, 20, 256)
+            .unwrap()
+            .write_to_params(&mut p);
+        p.iteration_max = 3000;
+        let got = crate::render::render_escape_time(&p).iterations;
+        let judge = |bits: u32| {
+            let mut q = p.clone();
+            q.engine.algorithm_mode = AlgorithmMode::ReferenceGmp;
+            q.engine.use_gmp = true;
+            q.engine.precision_bits = bits;
+            crate::render::render_escape_time(&q).iterations
+        };
+        let (low, a, b) = (judge(256), judge(1536), judge(2048));
+        let differ = |u: &[u32], v: &[u32]| u.iter().zip(v).filter(|(x, y)| x != y).count();
+        assert_eq!(differ(&a, &b), 0, "juge non convergé");
+        assert!(differ(&low, &a) > 10, "scène où 256 b suffisent : rien de prouvé");
+        assert_eq!(differ(&got, &a), 0);
+    }
+
     use crate::fractal::iterations::iterate_point;
     use crate::fractal::{default_params_for_type, AlgorithmMode};
 

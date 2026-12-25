@@ -54,7 +54,7 @@ mod num;
 pub(crate) use num::{div, SinNum};
 #[path = "scalar_lanes_steps.rs"]
 mod steps;
-use steps::{alpha_step, barnsley_step, magnet_step, mandelbulb_step, multibrot_step};
+use steps::{alpha_step, barnsley_step, newton_step, magnet_step, mandelbulb_step, multibrot_step};
 
 const SIN_MAX_ARG: f64 = 1e9;
 const HYP_MAX_ARG: f64 = 700.0;
@@ -443,16 +443,39 @@ where
         // ⚠️ Appel DIRECT, jamais un `impl Fn` : l'enveloppe `Fn::call` d'une
         // fonction passée en valeur est compilée à part, SANS les cibles de
         // `kind_lanes_avx2` — le pas y tournait en SSE2 (étages ×2-3).
+        let mut exit = [Exit::No; L];
+        let before = (x.hi(), y.hi());
         let norm = match KIND {
             SIN => sin_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
             MAGNET => magnet_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
             ALPHA => alpha_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
             BARNSLEY | BARNSLEY_M => barnsley_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
             MULTIBROT => multibrot_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
+            NEWTON => newton_step::<N, L, false>(&mut x, &mut y, &kx, &ky, &mut e, &e_k, &mut exit),
+            NOVA => newton_step::<N, L, true>(&mut x, &mut y, &kx, &ky, &mut e, &e_k, &mut exit),
             _ => mandelbulb_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
         };
         for l in 0..L {
             if idx[l] == FREE {
+                continue;
+            }
+            // Sorties de Newton / Nova dont le pas n'est pas compté.
+            let done = match exit[l] {
+                Exit::No => None,
+                Exit::Before => Some((before.0 .0[l], before.1 .0[l], true)),
+                Exit::After => Some((x.hi().0[l], y.hi().0[l], step_ok(norm[l], bailout, e[l]))),
+                Exit::Unknown => Some((x.hi().0[l], y.hi().0[l], false)),
+            };
+            if let Some((h, v, ok)) = done {
+                out.push((idx[l], (it[l], Complex64::new(h, v), ok)));
+                idx[l] = FREE;
+                continue;
+            }
+            if KIND == NOVA && norm[l] > bailout {
+                // L'évasion de Nova ne compte pas son pas.
+                let ok = step_ok(norm[l], bailout, e[l]);
+                out.push((idx[l], (it[l], Complex64::new(x.hi().0[l], y.hi().0[l]), ok)));
+                idx[l] = FREE;
                 continue;
             }
             it[l] += 1;
@@ -468,6 +491,18 @@ where
     out
 }
 
+/// Sortie d'un pas de Newton / Nova autre que l'évasion.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Exit {
+    No,
+    /// Pôle : la boucle s'arrête AVANT le pas.
+    Before,
+    /// Convergence (Nova) : `z'` rendu, pas non compté.
+    After,
+    /// Seuil à portée d'erreur.
+    Unknown,
+}
+
 /// Type traité en voies.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum LaneKind {
@@ -481,6 +516,9 @@ pub(crate) enum LaneKind {
     BarnsleyM,
     /// Puissance 2,5.
     Multibrot,
+    /// `k` = le degré.
+    Newton,
+    Nova,
 }
 
 /// [`LaneKind`] en constante de monomorphisation de [`drive`].
@@ -491,6 +529,8 @@ const MANDELBULB: u8 = 3;
 const BARNSLEY: u8 = 4;
 const BARNSLEY_M: u8 = 5;
 const MULTIBROT: u8 = 6;
+const NEWTON: u8 = 7;
+const NOVA: u8 = 8;
 
 /// [`drive`] sans aiguillage. ⚠️ UNE fonction par pas (jamais tous les pas
 /// inlinés dans une même copie : la compilation baseline en était 3× plus
@@ -557,6 +597,8 @@ where
         LaneKind::Barnsley => go!(BARNSLEY),
         LaneKind::BarnsleyM => go!(BARNSLEY_M),
         LaneKind::Multibrot => go!(MULTIBROT),
+        LaneKind::Newton => go!(NEWTON),
+        LaneKind::Nova => go!(NOVA),
     }
 }
 
@@ -592,6 +634,8 @@ where
         LaneKind::Barnsley => go!(BARNSLEY),
         LaneKind::BarnsleyM => go!(BARNSLEY_M),
         LaneKind::Multibrot => go!(MULTIBROT),
+        LaneKind::Newton => go!(NEWTON),
+        LaneKind::Nova => go!(NOVA),
     }
 }
 
@@ -617,6 +661,15 @@ pub(crate) fn kind_for(params: &FractalParams) -> Option<(LaneKind, bool, Comple
         FractalType::MagnetMandelbrot => (LaneKind::Magnet, false, Complex64::new(0.0, 0.0)),
         FractalType::MagnetJulia => (LaneKind::Magnet, true, params.seed),
         FractalType::AlphaMandelbrot => (LaneKind::Alpha, false, params.seed),
+        FractalType::AlphaMandelbrotJulia => (LaneKind::Alpha, true, params.seed),
+        FractalType::Newton => {
+            let d = crate::render::scalar_newton::tracked_degree(params)?;
+            (LaneKind::Newton, true, Complex64::new(d as f64, 0.0))
+        }
+        FractalType::Nova => {
+            crate::render::scalar_newton::tracked_degree(params)?;
+            (LaneKind::Nova, false, Complex64::new(1.0, 0.0))
+        }
         FractalType::Mandelbulb => (LaneKind::Mandelbulb, false, params.seed),
         FractalType::BarnsleyJulia => (LaneKind::Barnsley, true, params.seed),
         FractalType::BarnsleyMandelbrot => (LaneKind::BarnsleyM, true, params.seed),

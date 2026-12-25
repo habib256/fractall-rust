@@ -6,6 +6,7 @@ pub mod escape_time;
 pub mod output;
 pub mod planned;
 pub mod request;
+mod scalar_newton;
 pub mod scalar_phoenix;
 pub mod scalar_reliability;
 pub mod std_reliability;

@@ -41,6 +41,7 @@
 //! production instancie [`NoObserve`] (ZST, hooks vides) → code identique à
 //! l'avant-détecteur, bit-identique (verrous goldens).
 
+use super::interp_batch::PhaseShape;
 use num_complex::Complex64;
 
 use super::bla_dual::Mat2;
@@ -60,6 +61,11 @@ pub trait StepObserver: Copy {
     /// boucle garde déjà en cache de tête : le hook ne les recalcule pas.
     #[inline(always)]
     fn direct(&mut self, _z_norm_sqr: f64, _two_zm_delta: Complex64, _delta_norm_sqr: f64) {}
+
+    /// Pas direct d'une phase quelconque (hybrides, opcodes) : mêmes normes
+    /// que [`Self::direct`], `shape` = forme de la phase.
+    #[inline(always)]
+    fn phase(&mut self, _shape: &PhaseShape, _z_norm_sqr: f64, _delta_norm_sqr: f64) {}
 
     /// Saut BLA accepté de `l` itérations : `delta_new = A·δ_old + B·dc`.
     #[inline(always)]
@@ -151,6 +157,31 @@ fn spectral_norm(m: &Mat2) -> f64 {
 }
 
 impl StepObserver for ShadowTracker {
+    #[inline(always)]
+    fn phase(&mut self, shape: &PhaseShape, z_norm_sqr: f64, delta_norm_sqr: f64) {
+        // Module avant `Add` : κ·|z|^d (abs, neg et rotations le gardent) et
+        // |(z+e)^d − z^d| ≤ d·(|z|+|e|)^(d−1)·|e|. Arrondi : chaque produit
+        // de la forme delta pèse au plus γ fois son terme, et leur somme
+        // au plus κ·d·(|z| + 2|δ|)^(d−1)·|δ| (|Z| ≤ |z| + |δ|).
+        let z = z_norm_sqr.sqrt();
+        let d = delta_norm_sqr.sqrt();
+        let (ze, zd) = (z + self.err, z + 2.0 * d);
+        let (mut lip, mut mag) = (shape.scale * shape.degree as f64, d);
+        if shape.degree == 2 {
+            // Exact pour un carré : 2|z| + |e|.
+            lip = shape.scale * (z + ze);
+            mag *= 2.0 * zd;
+        } else {
+            for _ in 1..shape.degree {
+                lip *= ze;
+                mag *= zd;
+            }
+            mag *= shape.degree as f64;
+        }
+        let gamma = GAMMA * shape.products as f64;
+        self.err = self.err * lip + gamma * shape.scale * mag + GAMMA * self.dc_abs;
+    }
+
     #[inline(always)]
     fn direct(&mut self, z_norm_sqr: f64, two_zm_delta: Complex64, delta_norm_sqr: f64) {
         // Propagation : |(z+e)² − z²| ≤ |e|·(2|z| + |e|).

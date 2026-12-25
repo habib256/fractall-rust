@@ -50,8 +50,8 @@ fn check_ops<const N: usize>() {
         };
         let (a, b) = (gen(), gen());
         let (mut x, mut y, mut s, mut m) = (a, b, a, a);
-        sqr_step(&mut x, &mut y);
-        add_step(&mut s, &b);
+        sqr_step(&mut x, &mut y, 0);
+        add_step(&mut s, &b, 0);
         abs_step(&mut m);
         let h = head(&a);
         for l in 0..8 {
@@ -82,6 +82,54 @@ fn fixed_ops_match_gmp_within_bounds() {
     check_ops::<9>();
     check_ops::<18>();
     check_ops::<36>();
+}
+
+/// Mandelbrot-like, tous les points depuis le départ.
+fn job_of<'a, const N: usize>(
+    phase: &'a [Phase],
+    pts: &'a [([i64; N], [i64; N])],
+    point: PointOf<'a>,
+    zero: &'a ([i64; N], [i64; N]),
+    iteration_max: u32,
+    next: usize,
+) -> Job<'a> {
+    let other = (&zero.0[..], &zero.1[..]);
+    Job { phase, len: pts.len(), point, other, julia: false, iteration_max, bailout: 25.0, resume: None, next }
+}
+
+/// Un palier de la descente (`lo` premiers chiffres ignorés) fait le calcul
+/// d'un nombre plus court, au chiffre près.
+#[test]
+fn short_steps_equal_the_shorter_kernel() {
+    let mut state = 0x1234_5678_9ABC_DEFFu64;
+    let mut gen = |top: bool| -> Row {
+        std::array::from_fn(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            if top { state as i64 % 20 } else { (state % (1 << B)) as i64 - (1 << (B - 1)) }
+        })
+    };
+    const LO: usize = 16;
+    for _ in 0..200 {
+        let short: [[Row; 20]; 4] = std::array::from_fn(|_| std::array::from_fn(|i| gen(i == 19)));
+        let long = short.map(|a| -> [Row; 36] { std::array::from_fn(|i| if i < LO { [0; 8] } else { a[i - LO] }) });
+        let run = |[mut x, mut y, u, v]: [[Row; 20]; 4]| {
+            sqr_step(&mut x, &mut y, 0);
+            add_step(&mut x, &u, 0);
+            mul_step(&mut x, &mut y, &u, &v, 0);
+            (x, y)
+        };
+        let run_long = |[mut x, mut y, u, v]: [[Row; 36]; 4]| {
+            sqr_step(&mut x, &mut y, LO);
+            add_step(&mut x, &u, LO);
+            mul_step(&mut x, &mut y, &u, &v, LO);
+            (x, y)
+        };
+        let ((x, y), (lx, ly)) = (run(short), run_long(long));
+        assert_eq!((&x[..], &y[..]), (&lx[LO..], &ly[LO..]));
+
+    }
 }
 
 fn dig<const N: usize>(p: &(Float, Float)) -> ([i64; N], [i64; N]) {
@@ -173,7 +221,7 @@ fn avx2_fixed_lanes_match_portable_lanes() {
     if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
         return;
     }
-    fn check<const N: usize>(ft: FractalType) {
+    fn check<const N: usize>(ft: FractalType, next: usize) {
         let phase = compile_formula(ft, 2.0).unwrap().phases;
         let pts: Vec<_> = (0..200u32)
             .map(|k| {
@@ -183,19 +231,34 @@ fn avx2_fixed_lanes_match_portable_lanes() {
             })
             .collect();
         let zero = ([0; N], [0; N]);
+        let point = |k: usize| (&pts[k].0[..], &pts[k].1[..]);
         let sorted = |mut v: Vec<(usize, DirectDdResult)>| {
             v.sort_by_key(|r| r.0);
             v
         };
-        let a = sorted(drive::<N, Row>(&phase, &pts, &Queue::new(&NEVER), zero, false, 800, 25.0));
+        let job = job_of(&phase, &pts, &point, &zero, 800, next);
+        let (a, left_a) = drive::<N, Row>(&job, &Queue::new(&NEVER), 0);
+        let a = sorted(a);
         // SAFETY : `avx2` et `fma` viennent d'être détectés.
-        let b = sorted(unsafe { drive_avx2(&phase, &pts, &Queue::new(&NEVER), zero, false, 800, 25.0) });
-        assert_eq!(a, b, "{ft:?} N={N}");
+        let (b, left_b) = unsafe { drive_avx2::<N>(&job, &Queue::new(&NEVER), 0) };
+        assert_eq!(a, sorted(b), "{ft:?} N={N}");
+        // Orbites suspendues au palier : mêmes chiffres, puis même suite.
+        assert_eq!((&left_a.meta, &left_a.digits), (&left_b.meta, &left_b.digits), "{ft:?} N={N}");
+        assert!(next == 0 || left_a.meta.len() > 10, "{ft:?} N={N} : {} suspendues", left_a.meta.len());
+        if next > UNROLLED {
+            let job = Job { len: left_a.meta.len(), resume: Some(&left_a), next: 0, ..job };
+            let (a, _) = drive::<N, Row>(&job, &Queue::new(&NEVER), N - next);
+            // SAFETY : idem.
+            let (b, _) = unsafe { drive_avx2::<N>(&job, &Queue::new(&NEVER), N - next) };
+            assert_eq!(sorted(a), sorted(b), "{ft:?} N={N} palier {next}");
+        }
         assert!(a.iter().any(|r| r.1.reliable && r.1.iteration < 800));
     }
-    check::<9>(FractalType::Buffalo);
-    check::<18>(FractalType::Tricorn);
-    check::<36>(FractalType::BurningShip);
+    check::<9>(FractalType::Buffalo, 0);
+    check::<18>(FractalType::Tricorn, 0);
+    check::<18>(FractalType::Buffalo, 13);
+    check::<36>(FractalType::BurningShip, 0);
+    check::<36>(FractalType::Buffalo, 28);
 }
 
 /// Coût par itération (`--ignored --nocapture`).
@@ -209,7 +272,8 @@ fn bench_fixed() {
         let pts = vec![dig::<N>(&c); 8];
         let zero = ([0; N], [0; N]);
         let t = std::time::Instant::now();
-        let r = worker(phase, &pts, &Queue::new(&NEVER), zero, false, 300_000, 25.0);
+        let point = |k: usize| (&pts[k].0[..], &pts[k].1[..]);
+        let (r, _) = worker::<N>(&job_of(phase, &pts, &point, &zero, 300_000, 0), &Queue::new(&NEVER), 0);
         let its: u64 = r.iter().map(|r| r.1.iteration as u64).sum();
         println!("{} b : {:.1} ns/it", frac_bits(N), t.elapsed().as_secs_f64() * 1e9 / its as f64);
     }

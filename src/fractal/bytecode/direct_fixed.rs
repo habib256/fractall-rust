@@ -204,23 +204,24 @@ mod avx2 {
     }
 }
 
-/// Colonne `k` du carré de `a` (somme des `a[i]·a[k−i]`).
+/// Colonne `k` du carré de `a` (somme des `a[i]·a[k−i]`, `i` et `k−i` ≥ `lo`).
 #[inline(always)]
-fn sqr_col<const N: usize, V: Lanes>(k: usize, a: &[V; N]) -> V {
+fn sqr_col<const N: usize, V: Lanes>(k: usize, a: &[V; N], lo: usize) -> V {
     let mut acc = a[0].sub(a[0]);
-    for i in (k + 1).saturating_sub(N)..k.div_ceil(2) {
+    for i in (k + 1).saturating_sub(N).max(lo)..k.div_ceil(2) {
         acc = acc.add(a[i].mul(a[k - i]));
     }
     acc = acc.add(acc);
-    if k % 2 == 0 {
+    if k % 2 == 0 && k / 2 >= lo {
         acc = acc.add(a[k / 2].mul(a[k / 2]));
     }
     acc
 }
 
-/// `x ← x² − y²`, `y ← 2xy`.
+/// `x ← x² − y²`, `y ← 2xy`. Les `lo` premiers chiffres sont ignorés et
+/// laissés tels quels (nuls) : même calcul qu'à `N − lo` chiffres.
 #[inline(always)]
-fn sqr_step<const N: usize, V: Lanes>(x: &mut [V; N], y: &mut [V; N]) {
+fn sqr_step<const N: usize, V: Lanes>(x: &mut [V; N], y: &mut [V; N], lo: usize) {
     let (a, b) = (*x, *y);
     let s: [V; N] = std::array::from_fn(|i| a[i].add(b[i]));
     let zero = a[0].sub(a[0]);
@@ -228,9 +229,9 @@ fn sqr_step<const N: usize, V: Lanes>(x: &mut [V; N], y: &mut [V; N]) {
     // Colonne N − 1 + m du produit → chiffre m ; une colonne de garde.
     macro_rules! column {
         ($k:expr) => {
-            let (p, q) = (sqr_col($k, &a), sqr_col($k, &b));
+            let (p, q) = (sqr_col($k, &a, lo), sqr_col($k, &b, lo));
             let tr = p.sub(q).add(cr);
-            let ti = sqr_col($k, &s).sub(p.add(q)).add(ci);
+            let ti = sqr_col($k, &s, lo).sub(p.add(q)).add(ci);
             cr = tr.carry();
             ci = ti.carry();
             if $k + 1 >= N {
@@ -247,10 +248,11 @@ fn sqr_step<const N: usize, V: Lanes>(x: &mut [V; N], y: &mut [V; N]) {
     macro_rules! unrolled {
         ($($k:literal)*) => {$( if $k + 2 >= N && $k < 2 * N - 1 { column!($k); } )*};
     }
-    if V::UNROLL && N <= 18 {
+    if V::UNROLL && N <= UNROLLED {
+        debug_assert_eq!(lo, 0);
         unrolled!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34);
     } else {
-        for k in N - 2..2 * N - 1 {
+        for k in N - 2 + lo..2 * N - 1 {
             column!(k);
         }
     }
@@ -258,9 +260,9 @@ fn sqr_step<const N: usize, V: Lanes>(x: &mut [V; N], y: &mut [V; N]) {
 
 /// Colonne `k` du produit `a·b`.
 #[inline(always)]
-fn mul_col<const N: usize, V: Lanes>(k: usize, a: &[V; N], b: &[V; N]) -> V {
+fn mul_col<const N: usize, V: Lanes>(k: usize, a: &[V; N], b: &[V; N], lo: usize) -> V {
     let mut acc = a[0].sub(a[0]);
-    for i in (k + 1).saturating_sub(N)..N.min(k + 1) {
+    for i in (k + 1).saturating_sub(N).max(lo)..N.min(k + 1 - lo) {
         acc = acc.add(a[i].mul(b[k - i]));
     }
     acc
@@ -269,16 +271,16 @@ fn mul_col<const N: usize, V: Lanes>(k: usize, a: &[V; N], b: &[V; N]) -> V {
 /// `(x, y) ← (x, y)·(u, v)`, trois produits (Karatsuba). Mêmes colonnes et
 /// même borne d'arrondi que [`sqr_step`].
 #[inline(always)]
-fn mul_step<const N: usize, V: Lanes>(x: &mut [V; N], y: &mut [V; N], u: &[V; N], v: &[V; N]) {
+fn mul_step<const N: usize, V: Lanes>(x: &mut [V; N], y: &mut [V; N], u: &[V; N], v: &[V; N], lo: usize) {
     let (a, b) = (*x, *y);
     let s: [V; N] = std::array::from_fn(|i| a[i].add(b[i]));
     let t: [V; N] = std::array::from_fn(|i| u[i].add(v[i]));
     let zero = a[0].sub(a[0]);
     let (mut cr, mut ci) = (zero, zero);
-    for k in N - 2..2 * N - 1 {
-        let (p, q) = (mul_col(k, &a, u), mul_col(k, &b, v));
+    for k in N - 2 + lo..2 * N - 1 {
+        let (p, q) = (mul_col(k, &a, u, lo), mul_col(k, &b, v, lo));
         let tr = p.sub(q).add(cr);
-        let ti = mul_col(k, &s, &t).sub(p.add(q)).add(ci);
+        let ti = mul_col(k, &s, &t, lo).sub(p.add(q)).add(ci);
         cr = tr.carry();
         ci = ti.carry();
         if k + 1 >= N {
@@ -290,9 +292,9 @@ fn mul_step<const N: usize, V: Lanes>(x: &mut [V; N], y: &mut [V; N], u: &[V; N]
 
 /// `a ← a + c`, chiffres ramenés à |d| ≤ 2²⁷.
 #[inline(always)]
-fn add_step<const N: usize, V: Lanes>(a: &mut [V; N], c: &[V; N]) {
+fn add_step<const N: usize, V: Lanes>(a: &mut [V; N], c: &[V; N], lo: usize) {
     let mut cy = a[0].sub(a[0]);
-    for i in 0..N {
+    for i in lo..N {
         let t = a[i].add(c[i]).add(cy);
         cy = t.carry();
         a[i] = t.sub(cy.up());
@@ -326,6 +328,25 @@ fn abs_step<const N: usize, V: Lanes>(a: &mut [V; N]) {
     for d in a.iter_mut() {
         *d = d.neg_if(m);
     }
+}
+
+/// `|x + iy| > r` pour le vrai point (à `e` près) ? `None` : indéterminé.
+#[cold]
+#[inline(never)]
+fn side<const N: usize>(x: &[i64; N], y: &[i64; N], e: f64, r: f64) -> Option<bool> {
+    let prec = B * N as u32 + 64;
+    let square = |a: &[i64; N]| {
+        let mut v = rug::Float::with_val(prec, 0);
+        for d in a.iter().rev() {
+            v <<= B;
+            v += d;
+        }
+        v >>= frac_bits(N);
+        v.square()
+    };
+    let mut gap = (square(x) + square(y)).sqrt();
+    gap -= r;
+    (gap.clone().abs() > e * (1.0 + 1e-9) + ulp(N)).then_some(gap > 0)
 }
 
 /// Valeur f64 des trois chiffres de tête (erreur ≤ [`TAIL`] + 2⁻⁵² relatif).
@@ -384,19 +405,78 @@ impl<'a> Queue<'a> {
     }
 }
 
-/// Itère `phase` sur `points` (chiffres de [`digits`]) : même sémantique de
-/// compte et même garantie que `direct_dd::iterate_direct_dd`. `julia` : le
-/// point est le `z` de départ et `other` la constante ; sinon l'inverse.
-#[inline(always)]
-fn drive<const N: usize, V: Lanes>(
-    phase: &[Phase],
-    points: &[([i64; N], [i64; N])],
-    queue: &Queue,
-    other: ([i64; N], [i64; N]),
+/// Chiffres au plus d'un carré déroulé (cf. [`sqr_step`]).
+const UNROLLED: usize = 18;
+
+/// Descente de précision : nombres de chiffres successifs. L'erreur d'une
+/// orbite chaotique croît d'environ un bit par itération ; quand la borne a
+/// dépassé l'unité d'un nombre plus court, les chiffres du bas ne portent plus
+/// que du bruit et l'orbite finit sur moins de chiffres. Au-delà de
+/// [`UNROLLED`] un palier ne coûte pas de code (`lo` du noyau à 36 chiffres).
+const LADDER: [usize; 7] = [32, 28, 24, 20, 18, 13, 9];
+/// Un palier est pris quand la borne vaut au moins 2²⁴ unités du palier : les
+/// arrondis ajoutés (≤ 4·18 unités par pas) restent négligeables, même après
+/// une contraction passagère de l'erreur (z près de 0).
+const DROP_MARGIN: f64 = (1u32 << 24) as f64;
+
+/// Point d'un étage : partie réelle puis imaginaire, chiffre de poids faible
+/// en tête.
+type PointOf<'a> = &'a (dyn Fn(usize) -> (&'a [i64], &'a [i64]) + Sync);
+
+/// Orbites suspendues au passage d'un palier : chiffres de z (`width` par
+/// composante, `x` puis `y`), itération et borne d'erreur.
+struct Carry {
+    width: usize,
+    meta: Vec<(u32, u32, f64)>,
+    digits: Vec<i32>,
+}
+
+impl Carry {
+    fn new(width: usize) -> Self {
+        Carry { width, meta: Vec::new(), digits: Vec::new() }
+    }
+}
+
+/// Ce qu'un étage itère.
+#[derive(Clone, Copy)]
+struct Job<'a> {
+    phase: &'a [Phase],
+    /// Points à prendre, dans l'ordre de la file.
+    len: usize,
+    point: PointOf<'a>,
+    other: (&'a [i64], &'a [i64]),
     julia: bool,
     iteration_max: u32,
     bailout: f64,
-) -> Vec<(usize, DirectDdResult)> {
+    /// Orbites à poursuivre ; `None` : tous les points depuis le départ.
+    resume: Option<&'a Carry>,
+    /// Chiffres du palier suivant (0 : aucun).
+    next: usize,
+}
+
+/// Écrit la voie `l` avec les chiffres de poids fort de `v`, à partir du
+/// chiffre `lo` ; les chiffres en dessous sont mis à zéro.
+#[inline(always)]
+fn set_top<const N: usize, V: Lanes, T: Copy + Into<i64>>(a: &mut [V; N], l: usize, v: &[T], lo: usize) {
+    let mut d = [0i64; N];
+    for i in lo..N {
+        d[i] = v[v.len() - N + i].into();
+    }
+    set_lane(a, l, &d);
+}
+
+/// Itère les orbites de `job` à `N − lo` chiffres : même sémantique de compte
+/// et même garantie que `direct_dd::iterate_direct_dd`. `julia` : le point est
+/// le `z` de départ et `other` la constante ; sinon l'inverse. Rend aussi les
+/// orbites qui continuent au palier suivant.
+#[inline(always)]
+fn drive<const N: usize, V: Lanes>(job: &Job, queue: &Queue, lo: usize) -> (Vec<(usize, DirectDdResult)>, Carry) {
+    let &Job { phase, len, point, other, julia, iteration_max, bailout, resume, next: next_width } = job;
+    // Constante connue du compilateur pour les étages déroulés.
+    let lo = if N <= UNROLLED { 0 } else { lo };
+    let unit = ulp(N - lo);
+    let mut left = Carry::new(next_width);
+    let drop_at = if next_width == 0 { f64::INFINITY } else { DROP_MARGIN * ulp(next_width) };
     const FREE: usize = usize::MAX;
     const L: usize = LANES;
     let res = |iteration: u32, x: f64, y: f64, reliable: bool| DirectDdResult {
@@ -408,9 +488,9 @@ fn drive<const N: usize, V: Lanes>(
     let b2 = bailout * bailout;
     let near_lo = (bailout - 2.0 * E_MAX).max(0.0);
     let near2 = near_lo * near_lo;
-    let local = step_ulps(N) * ulp(N);
+    let local = step_ulps(N - lo) * unit;
     // Point de départ tronqué (Julia : le pixel).
-    let e0 = 2.0 * ulp(N);
+    let e0 = 2.0 * unit;
     let escaped = |n: f64, e: f64| n * (1.0 - NORM_REL) - TAIL - e >= bailout;
     let near = |n: f64, e: f64| n * (1.0 + NORM_REL) + TAIL + e >= bailout;
 
@@ -454,29 +534,42 @@ fn drive<const N: usize, V: Lanes>(
                     break;
                 }
                 let next = queue.pop();
-                let Some(&p) = points.get(next) else {
+                if next >= len {
                     drained = true;
                     break;
+                }
+                let (k, it0, err0) = match resume {
+                    Some(c) => (c.meta[next].0 as usize, c.meta[next].1, c.meta[next].2 + e0),
+                    None => (next, 0, e0),
                 };
-                let (z0, c) = if julia { (p, other) } else { (other, p) };
-                set_lane(&mut x, l, &z0.0);
-                set_lane(&mut y, l, &z0.1);
-                set_lane(&mut cx, l, &c.0);
-                set_lane(&mut cy, l, &c.1);
+                let p = point(k);
+                let c = if julia { other } else { p };
+                set_top(&mut cx, l, c.0, lo);
+                set_top(&mut cy, l, c.1, lo);
+                if let Some(r) = resume {
+                    let w = r.width;
+                    let z = &r.digits[2 * w * next..2 * w * (next + 1)];
+                    set_top(&mut x, l, &z[..w], lo);
+                    set_top(&mut y, l, &z[w..], lo);
+                } else {
+                    let z0 = if julia { p } else { other };
+                    set_top(&mut x, l, z0.0, lo);
+                    set_top(&mut y, l, z0.1, lo);
+                }
                 (xh[l], yh[l]) = (head(&x)[l], head(&y)[l]);
                 n2[l] = xh[l] * xh[l] + yh[l] * yh[l];
-                (e[l], it[l]) = (e0, 0);
+                (e[l], it[l]) = (err0, it0);
                 let n = n2[l].sqrt();
-                if near(n, e0) {
-                    out.push((next, res(0, xh[l], yh[l], n2[l] >= b2 && escaped(n, e0))));
+                if near(n, err0) {
+                    out.push((k, res(it0, xh[l], yh[l], n2[l] >= b2 && escaped(n, err0))));
                 } else {
-                    idx[l] = next;
+                    idx[l] = k;
                 }
             }
         }
         if idx.iter().all(|&k| k == FREE) {
             if drained {
-                return out;
+                return (out, left);
             }
             ph = 0;
             continue;
@@ -500,22 +593,22 @@ fn drive<const N: usize, V: Lanes>(
                         let (n, s) = (n2[l].sqrt() + TAIL, sn[l].sqrt() + TAIL);
                         e[l] = e[l] * (s + se[l]) + n * se[l] + local;
                     }
-                    mul_step(&mut x, &mut y, &sx, &sy);
+                    mul_step(&mut x, &mut y, &sx, &sy, lo);
                     fresh = false;
                 }
                 Op::Rot { cos_theta, sin_theta } => {
                     let k_abs = cos_theta.hypot(*sin_theta) * (1.0 + 1e-15);
                     for l in 0..L {
-                        e[l] = e[l] * k_abs + 2.0 * ulp(N) * (n2[l].sqrt() + TAIL) + local;
+                        e[l] = e[l] * k_abs + 2.0 * unit * (n2[l].sqrt() + TAIL) + local;
                     }
-                    mul_step(&mut x, &mut y, &rots[k].0, &rots[k].1);
+                    mul_step(&mut x, &mut y, &rots[k].0, &rots[k].1, lo);
                     fresh = false;
                 }
                 Op::Sqr => {
                     for l in 0..L {
                         e[l] = e[l] * (2.0 * (n2[l].sqrt() + TAIL) + e[l]) + local;
                     }
-                    sqr_step(&mut x, &mut y);
+                    sqr_step(&mut x, &mut y, lo);
                     fresh = false;
                 }
                 Op::AbsX => abs_step(&mut x),
@@ -523,8 +616,8 @@ fn drive<const N: usize, V: Lanes>(
                 Op::NegX => neg_step(&mut x),
                 Op::NegY => neg_step(&mut y),
                 Op::Add => {
-                    add_step(&mut x, &cx);
-                    add_step(&mut y, &cy);
+                    add_step(&mut x, &cx, lo);
+                    add_step(&mut y, &cy, lo);
                     for l in 0..L {
                         e[l] += local;
                         it[l] += 1;
@@ -533,28 +626,47 @@ fn drive<const N: usize, V: Lanes>(
             }
         }
         (xh, yh) = (head(&x), head(&y));
+        // Un palier ne se prend qu'entre deux cycles de phases.
+        let limit = if ph == 0 { drop_at.min(E_MAX) } else { E_MAX };
         let mut stop = 0u64;
         for l in 0..L {
             n2[l] = xh[l] * xh[l] + yh[l] * yh[l];
-            stop |= (!(n2[l] < near2) | !(e[l] < E_MAX)) as u64;
+            stop |= (!(n2[l] < near2) | !(e[l] < limit)) as u64;
         }
         if stop == 0 {
             continue;
         }
         for l in 0..L {
             let n = n2[l].sqrt();
-            let verdict = if n2[l] >= b2 {
-                Some(e[l] < E_MAX.max(0.01 * n) && escaped(n, e[l]))
-            } else if !(e[l] < E_MAX) || near(n, e[l]) {
+            let at = |a: &[V; N]| std::array::from_fn::<i64, N, _>(|i| a[i].store()[l]);
+            let verdict = if n2[l] >= b2 && escaped(n, e[l]) {
+                Some(e[l] < E_MAX.max(0.01 * n))
+            } else if !(e[l] < E_MAX) {
                 Some(false)
+            } else if near(n, e[l]) && idx[l] != FREE {
+                // La norme f64 ne tranche pas : norme exacte des chiffres
+                // (le cercle d'évasion traverse une vue profonde entière).
+                match side(&at(&x), &at(&y), e[l], bailout) {
+                    Some(true) => Some(true),
+                    Some(false) => None,
+                    None => Some(false),
+                }
             } else {
                 None
             };
-            let Some(ok) = verdict else { continue };
-            if idx[l] != FREE {
-                out.push((idx[l], res(it[l], xh[l], yh[l], ok)));
-                idx[l] = FREE;
+            match verdict {
+                Some(ok) if idx[l] != FREE => out.push((idx[l], res(it[l], xh[l], yh[l], ok))),
+                Some(_) => {}
+                // (Au plafond : la voie est rendue en tête de boucle.)
+                None if idx[l] != FREE && e[l] >= limit && it[l] < iteration_max => {
+                    left.meta.push((idx[l] as u32, it[l], e[l]));
+                    for a in [&x, &y] {
+                        left.digits.extend(a[N - next_width..].iter().map(|d| d.store()[l] as i32));
+                    }
+                }
+                None => continue,
             }
+            idx[l] = FREE;
             // Voie arrêtée : ramenée à 0, une orbite évadée déborderait.
             for a in [&mut x, &mut y, &mut cx, &mut cy] {
                 set_lane(a, l, &[0; N]);
@@ -565,10 +677,11 @@ fn drive<const N: usize, V: Lanes>(
 }
 
 /// Itère `points` sur tous les fils, qui tirent d'une file COMMUNE (par
-/// paquets fixes, un pixel long laissait sept voies vides). Entiers et voies
-/// indépendantes : sortie identique au bit près quels que soient le nombre de
-/// fils et le jeu d'instructions. Hors domaine ([`supported`]) : rien de
-/// garanti. `cancel` levé : plus aucun point n'est commencé.
+/// paquets fixes, un pixel long laissait sept voies vides), en descendant les
+/// paliers de [`LADDER`]. Entiers et voies indépendantes : sortie identique au
+/// bit près quels que soient le nombre de fils et le jeu d'instructions. Hors
+/// domaine ([`supported`]) : rien de garanti. `cancel` levé : plus aucun point
+/// n'est commencé.
 pub fn iterate<const N: usize>(
     phase: &[Phase],
     points: &[([i64; N], [i64; N])],
@@ -580,51 +693,109 @@ pub fn iterate<const N: usize>(
 ) -> Vec<DirectDdResult> {
     let none = DirectDdResult { iteration: 0, z: Complex64::new(0.0, 0.0), reliable: false };
     let mut out = vec![none; points.len()];
-    if points.is_empty() || !supported(phase, bailout) {
+    if points.is_empty() || points.len() > u32::MAX as usize || !supported(phase, bailout) {
         return out;
     }
-    let queue = Queue::new(cancel);
-    let parts: Vec<_> = (0..rayon::current_num_threads().clamp(1, points.len()))
-        .into_par_iter()
-        .with_max_len(1)
-        .map(|_| worker(phase, points, &queue, other, julia, iteration_max, bailout))
-        .collect();
-    for (k, r) in parts.into_iter().flatten() {
-        out[k] = r;
+    let mut width = N;
+    let mut resume: Option<Carry> = None;
+    // Un point refusé APRÈS un palier est refait sans descente.
+    let mut dropped = vec![false; if descent_enabled() { points.len() } else { 0 }];
+    loop {
+        let point = |k: usize| (&points[k].0[..], &points[k].1[..]);
+        let next = LADDER.into_iter().find(|&w| w < width && descent_enabled()).unwrap_or(0);
+        let job = Job {
+            phase,
+            len: resume.as_ref().map_or(points.len(), |c| c.meta.len()),
+            point: &point,
+            other: (&other.0, &other.1),
+            julia,
+            iteration_max,
+            bailout,
+            resume: resume.as_ref(),
+            next,
+        };
+        let (done, left) = run_level::<N>(&job, width, cancel);
+        for (k, r) in done {
+            out[k] = r;
+        }
+        if left.meta.is_empty() {
+            break;
+        }
+        for m in &left.meta {
+            dropped[m.0 as usize] = true;
+        }
+        (width, resume) = (next, Some(left));
+    }
+    // (Étage le plus long seulement : ailleurs l'étage suivant s'en charge, et
+    // presque tous ces refus sont de vrais refus.)
+    let last = N > UNROLLED;
+    let redo: Vec<usize> = (0..dropped.len()).filter(|&k| last && dropped[k] && !out[k].reliable).collect();
+    if !redo.is_empty() && !cancel.load(Ordering::Relaxed) {
+        let point = |k: usize| (&points[redo[k]].0[..], &points[redo[k]].1[..]);
+        let job = Job {
+            phase,
+            len: redo.len(),
+            point: &point,
+            other: (&other.0, &other.1),
+            julia,
+            iteration_max,
+            bailout,
+            resume: None,
+            next: 0,
+        };
+        for (k, r) in run_level::<N>(&job, N, cancel).0 {
+            out[redo[k]] = r;
+        }
     }
     out
 }
 
-fn worker<const N: usize>(
-    phase: &[Phase],
-    points: &[([i64; N], [i64; N])],
-    queue: &Queue,
-    other: ([i64; N], [i64; N]),
-    julia: bool,
-    iteration_max: u32,
-    bailout: f64,
-) -> Vec<(usize, DirectDdResult)> {
+/// `FRACTALL_FIXED_DESCENT=0` : chaque orbite garde toute la précision de son
+/// étage jusqu'au bout (lu une fois).
+fn descent_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("FRACTALL_FIXED_DESCENT").as_deref(), Ok("0") | Ok("off")))
+}
+
+/// Un palier de `width` chiffres sur tous les fils ; `N` : chiffres de l'étage
+/// (seul à être compilé en plus des paliers déroulés).
+fn run_level<const N: usize>(job: &Job, width: usize, cancel: &AtomicBool) -> (Vec<(usize, DirectDdResult)>, Carry) {
+    let queue = Queue::new(cancel);
+    let one = || match width {
+        w if w == N => worker::<N>(job, &queue, 0),
+        9 => worker::<9>(job, &queue, 0),
+        13 => worker::<13>(job, &queue, 0),
+        18 => worker::<18>(job, &queue, 0),
+        w => worker::<36>(job, &queue, 36 - w),
+    };
+    let parts: Vec<_> = (0..rayon::current_num_threads().clamp(1, job.len))
+        .into_par_iter()
+        .with_max_len(1)
+        .map(|_| one())
+        .collect();
+    let (mut done, mut left) = (Vec::with_capacity(job.len), Carry::new(job.next));
+    for (d, c) in parts {
+        done.extend(d);
+        left.meta.extend(c.meta);
+        left.digits.extend(c.digits);
+    }
+    (done, left)
+}
+
+fn worker<const N: usize>(job: &Job, queue: &Queue, lo: usize) -> (Vec<(usize, DirectDdResult)>, Carry) {
     #[cfg(target_arch = "x86_64")]
     if cfg!(all(target_feature = "avx2", target_feature = "fma")) || eft::avx2_fma_dispatch() {
         // SAFETY : `avx2` et `fma` présents (cible de compilation, sinon
         // détection `cpuid` lue une fois).
-        return unsafe { drive_avx2(phase, points, queue, other, julia, iteration_max, bailout) };
+        return unsafe { drive_avx2::<N>(job, queue, lo) };
     }
-    drive::<N, Row>(phase, points, queue, other, julia, iteration_max, bailout)
+    drive::<N, Row>(job, queue, lo)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-fn drive_avx2<const N: usize>(
-    phase: &[Phase],
-    points: &[([i64; N], [i64; N])],
-    queue: &Queue,
-    other: ([i64; N], [i64; N]),
-    julia: bool,
-    iteration_max: u32,
-    bailout: f64,
-) -> Vec<(usize, DirectDdResult)> {
-    drive::<N, avx2::Ymm>(phase, points, queue, other, julia, iteration_max, bailout)
+fn drive_avx2<const N: usize>(job: &Job, queue: &Queue, lo: usize) -> (Vec<(usize, DirectDdResult)>, Carry) {
+    drive::<N, avx2::Ymm>(job, queue, lo)
 }
 
 #[cfg(test)]

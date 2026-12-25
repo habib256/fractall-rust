@@ -7,6 +7,7 @@ use num_complex::Complex64;
 use super::{cmp, run, select, Kernel, M, St};
 use crate::fractal::bytecode::direct_simd::V;
 use crate::fractal::{FractalParams, FractalType};
+use crate::render::scalar_newton as nw;
 use crate::render::scalar_phoenix as ph;
 use crate::render::scalar_reliability::{
     self as sr, E_MAX, E_MAX_NL, MB_FLOOR, SPLIT_X, SPLIT_Y, U64,
@@ -140,16 +141,20 @@ impl<const L: usize> Kernel<L> for Magnet<'_> {
 
 /// `scalar_reliability::alpha_f64`. `p` = `c`, `e_c`, `|c|₁`.
 #[derive(Clone, Copy)]
-struct Alpha<'a>(Ctx<'a>);
+struct Alpha<'a>(Ctx<'a>, bool);
 
 impl<const L: usize> Kernel<L> for Alpha<'_> {
     const EACH: bool = false;
     #[inline(always)]
     fn load(&self, s: &mut St<L>, l: usize, c: Complex64) {
-        self.0.start(s, l, self.0.p.seed, 0.0, false);
+        let err = sr::pixel_error(self.0.p, c);
+        let (z0, c, e0, e_c) =
+            if self.1 { (c, self.0.p.seed, err, 0.0) } else { (self.0.p.seed, c, 0.0, err) };
+        self.0.start(s, l, z0, e0, e0 > 0.0);
+        s.e.0[l] = e0 * e0;
         s.p[0].0[l] = c.re;
         s.p[1].0[l] = c.im;
-        s.p[2].0[l] = sr::pixel_error(self.0.p, c);
+        s.p[2].0[l] = e_c;
         s.p[3].0[l] = c.re.abs() + c.im.abs();
     }
     #[inline(always)]
@@ -406,8 +411,11 @@ impl<const L: usize> Kernel<L> for Nova<'_> {
     fn load(&self, s: &mut St<L>, l: usize, c: Complex64) {
         s.zr.0[l] = 1.0;
         s.zi.0[l] = 0.0;
+        s.n2.0[l] = 1.0;
+        s.e.0[l] = 0.0;
         s.p[0].0[l] = c.re;
         s.p[1].0[l] = c.im;
+        s.p[2].0[l] = sr::pixel_error(self.0, c);
     }
     #[inline(always)]
     fn step(&self, s: &mut St<L>) -> (M<L>, M<L>) {
@@ -421,16 +429,43 @@ impl<const L: usize> Kernel<L> for Nova<'_> {
         let flat = lt(dd, k(1e-20));
         let sr_ = div(nr * dr + ni * di, dd);
         let si_ = div(ni * dr - nr * di, dd);
-        s.zr = (zr - sr_) + s.p[0];
-        s.zi = (zi - si_) + s.p[1];
+        let (tr, ti) = (zr - sr_, zi - si_);
+        s.zr = tr + s.p[0];
+        s.zi = ti + s.p[1];
         let diff = norm2(s.zr - zr, s.zi - zi);
         let n2 = norm2(s.zr, s.zi);
         let denom = select(lt(n2, one), one, n2);
         let converged = lt(div(diff, denom), k(1e-7 * 1e-7));
+        // Borne (`scalar_newton::nova_f64`, opération par opération ; `bad` y
+        // est collant, `e` n'est lue que tant qu'il est faux).
+        let b = nw::Bound::new(3, U64);
+        let (a, q, e, r) = (s.n2.sqrt(), three * s.n2, s.e, self.0.bailout);
+        let inv = div(one, a);
+        let sa = norm2(sr_, si_).sqrt();
+        let rs = k(2.0 * U64) * a + k(b.step) * sa;
+        let near = le(e * k(b.radius), a);
+        let pole = lt(q * (k(b.pole_e) * e * inv + k(b.pole_u)), (q - k(nw::NOVA_POLE)).abs());
+        let inv2 = inv * inv;
+        let prop = e * (k(b.d1) * (sa + rs) * inv + k(b.second / 3.0) * e * (inv2 * inv2));
+        let rnd = rs + k(U64) * ((tr.abs() + ti.abs()) + (s.zr.abs() + s.zi.abs())) + s.p[2];
+        let en = (prop + rnd) * k(1.0 + 64.0 * U64);
+        let esc = le((n2 - k(r * r)).abs(), en * k(2.0 * r + E_MAX_NL)).or(lt(en, k(E_MAX_NL)).not());
+        s.bad = s.bad.or(near.not()).or(pole.not()).or(esc);
+        // Convergence : indéterminée seulement si |z' − z| < 2·seuil ou si
+        // l'erreur atteint le quart du seuil (sinon |z' − z| − seuil ≥ seuil
+        // ≥ 1e-7 dépasse la marge) — deux racines épargnées presque partout.
+        let eps = nw::NOVA_CONV;
+        let close = lt(diff, k(4.0 * eps * eps) * denom).or(lt(k(0.25 * eps), e + en));
+        if close.and(s.bad.not()).any() {
+            let (df, lim) = (diff.sqrt(), k(eps) * denom.sqrt());
+            s.bad = s.bad.or(le((df - lim).abs(), (e + en) * k(1.0 + 1e-6) + k(8.0 * U64) * (df + lim)));
+        }
+        s.e = en;
+        s.n2 = n2;
         (converged.or(lt(k(self.0.bailout * self.0.bailout), n2)), flat)
     }
     fn scalar(&self, c: Complex64) -> (u32, Complex64, bool) {
-        untracked(self.0, c)
+        sr::iterate_tracked(self.0, c)
     }
 }
 
@@ -477,7 +512,8 @@ pub(super) fn dispatch(p: &FractalParams, points: &[Complex64], out: &mut [(u32,
     match p.fractal_type {
         FractalType::MagnetJulia => run(Magnet(c, true), points, p, out),
         FractalType::MagnetMandelbrot => run(Magnet(c, false), points, p, out),
-        FractalType::AlphaMandelbrot => run(Alpha(c), points, p, out),
+        FractalType::AlphaMandelbrot => run(Alpha(c, false), points, p, out),
+        FractalType::AlphaMandelbrotJulia => run(Alpha(c, true), points, p, out),
         FractalType::Mandelbulb => run(Bulb(c), points, p, out),
         FractalType::BarnsleyJulia => run(Barnsley(c, true), points, p, out),
         FractalType::BarnsleyMandelbrot => run(Barnsley(c, false), points, p, out),

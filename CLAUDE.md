@@ -235,6 +235,7 @@ src/
 │   ├── scalar_batch*.rs  # phase f64 de ces boucles PAR LOTS (8 pixels de front, bit-identique, tracée)
 │   ├── scalar_phoenix*.rs # Phoenix : borne ellipsoïdale, étage dd scalaire puis en voies
 │   ├── scalar_lanes*.rs  # étages dd/td/qd en voies vectorielles (nombres, pas, pilote)
+│   ├── scalar_newton.rs  # Newton et Nova f64 tracés (borne, sorties pôle / convergence)
 │   ├── scalar_qd.rs      # étage quad-double scalaire et arrondi du point en GMP
 │   ├── dd_trig.rs        # sin/cos/exp en double-double (étage dd du sinus)
 │   └── tiles.rs          # G10.5 file de tuiles priorité-centre + sink streaming
@@ -991,8 +992,18 @@ ce budget, qui ne vaut plus que pour ce qu'ils refusent (verrou
 `family_correction_runs_direct_stages_before_the_gmp_budget`). Tricorn est suivi
 par défaut ; Burning Ship reste en opt-in `FRACTALL_RELIABILITY_FAMILY=all`
 ⚠️ alors que ses bords y sont faux à 55-60 % (1e13 à 1e20, juge GMP 1024 b) :
-`all` les ramène à 6-10 pixels sur 5 760, 720p 0,4 → 3 s. **Sans suivi** :
-hybrides, DE, Julia au tier exp.
+`all` les ramène à 6-10 pixels sur 5 760, 720p 0,4 → 2 s ; par défaut elle est
+SUIVIE et avertit une fois par processus (`warn_family_left`). **Sans suivi** :
+DE, Julia et hybrides au tier exp.
+**Perturbation multi-phase suivie et corrigée (2026-12-25)** — hybrides et
+opcodes, mono-phase compris (`multi_phase_loop<O: StepObserver>`, production
+bit-identique, crochet `StepObserver::phase` : multiplicateur et arrondi tirés
+de `interp_batch::phase_shape`), corrigés par les étages directs qui cyclent les
+phases. [M,BS] 1e12 à 1e18 : 21 à 38 % de pixels faux → 0, [M,M,Buffalo] 50 % →
+0, sept autres formules → 0 (juges 640 = 1280 b) ; 720p [M,BS] 1e14 0,9 → 1,8 s.
+Interrupteur : `FRACTALL_RELIABILITY_FAMILY=0`. ⚠️ Un hybride ne passe jamais par
+`iterate_point_mpc` (z²+c) : son GMP est `iterate_formula_mpc`. Verrou
+`deep_hybrid_perturbation_matches_gmp`.
 ⚠️ **Le test d'évasion d'un étage dd/qd se fait sur une norme f64**
 (parties hautes, arrondie à ~2⁻⁵²·R) : sa marge doit couvrir cet arrondi
 (`direct_dd::NORM_REL` = 8·2⁻⁵³ relatif), pas seulement la borne ~2⁻¹⁰³·R —
@@ -1251,6 +1262,34 @@ par pas dans les copies AVX2 (`drive_avx2`) : tout inliner dans une seule
 triplait la compilation baseline. (3) Barnsley Mandelbrot : la borne en voies
 compte l'arrondi de `z ∓ 1` que l'étage scalaire oubliait (5 pixels
 « fiables » faux d'une itération sur 23 désormais refusés).
+**Newton, Nova et Alpha Mandelbrot Julia suivis (2026-12-25,
+`render/scalar_newton.rs`)** — aucun suivi avant : Alpha Julia 100 % de pixels
+faux à 1e18, Nova 50 % (une itération d'écart), Newton 3 % à 1e14 puis GMP de
+chaque pixel (720p > 25 s). Newton / Nova : même carte, la dérivée exacte se lit
+sur le pas déjà calculé (`F' = (d−1)·s/z`), et les trois sorties (évasion, pôle,
+convergence `|z'−z| < 1e-7`) sont jugées À CHAQUE pas contre leur erreur. Étages
+dd / td / qd en voies (`scalar_lanes_steps::newton_step`, degré dans `k`), GMP
+ensuite. Newton : degrés 2 à 64, pixel > 1e-45 (GMP au-delà). ⚠️ Le test de
+convergence de Nova se forme en pleine précision dans les voies : sur les normes
+f64 une vue profonde traversée par le seuil partait ENTIÈRE au GMP. Coût 720p :
+accueils +20 à +30 ms, Newton 1e14 > 25 → 0,7 s, Nova 1e2 0,15 → 0,32 s, 1e9
+0,24 → 1,7 s, 1e14 0,2 → 4,2 s.
+Verrous `tracked_newton_and_nova_are_bit_identical_to_production_loops`,
+`deep_newton_nova_and_alpha_julia_match_gmp`, `newton_basins_match_gmp` (racine
+atteinte : un pixel convergé vaut toujours le plafond, son compte ne juge rien).
+**Vues profondes des boucles scalaires (même jour)** — sous un pixel de 1e-13 les
+étages td / qd tournent TOUJOURS (le GMP qui suit y est sans budget : les sauter
+coûtait ×2 à ×6 — Multibrot 2,5 1e20 > 25 → 3,7 s, Mandelbrot Sin > 25 → 6 s) ;
+un Multibrot plafonné en f64 y est essayé aussi, seul le GMP l'épargne. Celtic
+Julia y est suivie (50 % de pixels faux dès 1e18 avant). Virgule fixe : quand la
+norme f64 ne tranche pas l'évasion, `direct_fixed::side` la forme en entiers
+(vue Buffalo 1e24 traversée par le cercle : 50 % de pixels faux → 0).
+**Barnsley : précision du GMP final relevée (même jour)** — la carte est affine
+par morceaux, l'erreur croît d'exactement |c| par pas : un pixel sorti au pas n
+exige `n·log2|c| + 80` bits. Le GMP 256 b, non vérifié, rendait 5 à 7 % de pixels
+faux à 3000 it. (1e14, 1e20) ; `scalar_reliability::raise_barnsley_precision` les
+refait par paliers ×2 jusqu'à 4096 b → 0. Verrou
+`deep_barnsley_escalates_gmp_precision`.
 **Multibrot DEMI-entier suivi (2026-12-04)** — types 23 et 29, `d = k + ½`
 avec k ≥ 2 SEULEMENT (défaut 2,5 ; d = 1,5 et puissances non demi-entières :
 non suivies, `tracked_half_power`). Boucle f64 tracée bit-identique à
@@ -1367,6 +1406,19 @@ passent par `trait Lanes`, intrinsèques AVX2 et version portable identiques au
 bit (verrou `avx2_fixed_lanes_match_portable_lanes`) ; (2) `[__m256i; 2]::map`
 n'est PAS fondu : un appel par registre, ×3 ; (3) file commune aux fils : une
 voie libre ne retape pas le compteur partagé une fois la file vide.
+**Descente de précision (même jour)** — l'erreur d'une orbite chaotique croît
+d'environ 1 bit par itération : dès que la borne vaut 2²⁴ unités du palier plus
+court (`LADDER`), l'orbite y finit avec moins de chiffres (mêmes entiers que le
+noyau court, verrou `short_steps_equal_the_shorter_kernel`). Étage 980 b −25 %,
+mêmes pixels garantis. Des paliers plus serrés n'apportent rien. (Contraire du
+dd → f64 mesuré perdant le 2026-12-04 : là, l'amplification est concentrée à la
+fin.) `FRACTALL_FIXED_DESCENT=0`.
+**Étages directs : file commune, points séparables, saut par échantillon** —
+dd / td / qd tirent leurs points d'une file commune aux fils ; `direct_points`
+convertit un x par colonne et un y par ligne ; `sampled_stage` passe d'abord 1
+pixel sur 64 et saute l'étage s'il garantirait trop peu d'itérations (≥ 8 192
+pixels). 720p : Buffalo 1e14 7,2 → 4,8 s, 1e20 7,6 → 5,2, Burning Ship 1e20
+(`all`) 2,9 → 2,2, Celtic 1,1 → 0,9, Perp. BS 0,7 → 0,56.
 **Même nuit, noyau par lots f64** : le test d'évasion ne jugeait que le pas de
 SORTIE ; un point resté juste sous le cercle au pas d'avant (vérité = compte
 − 1) passait pour fiable — verrou `near_miss_before_the_escape_step_is_flagged`.
@@ -1489,7 +1541,7 @@ Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
 | `FRACTALL_SCALAR_TD=0` | boucles Sin / Magnet / Alpha / Mandelbulb : pas d'étage triple-double, les pixels que le dd refuse vont droit au qd (coupé aussi par `FRACTALL_SCALAR_QD=0` et `FRACTALL_SIN_LANES=0`) |
 | `FRACTALL_SIN_LANES=0` | étages dd/qd de Sin, Magnet, Alpha, Mandelbulb, Barnsley, Multibrot 2,5 et Phoenix (dd) en boucle scalaire au lieu des voies vectorielles |
 | `FRACTALL_STD_BATCH=0` | path f64 standard : interpréteur scalaire au lieu du noyau par lots (bytecode ET boucles hors bytecode) |
-| `FRACTALL_RELIABILITY_STD=0\|all` | path f64 standard : `0` coupe le traqueur et la correction ; défaut Mandelbrot + Julia + Tricorn (correction par perturbation), variantes Julia à pliage, plans ≠ Mu, Multibrot entier, hybrides et opcodes (étages directs), et BS / Celtic / Buffalo / PerpBS / hybrides à pliage budgétés (≤ 12 % de signalés, pixels évadés seulement ; budget levé sous un pixel de 1e-13 pour Celtic / Buffalo / PerpBS) ; `all` lève ces budgets et ajoute Celtic Julia |
+| `FRACTALL_RELIABILITY_STD=0\|all` | path f64 standard : `0` coupe le traqueur et la correction ; défaut Mandelbrot + Julia + Tricorn (correction par perturbation), variantes Julia à pliage, plans ≠ Mu, Multibrot entier, hybrides et opcodes (étages directs), et BS / Celtic / Buffalo / PerpBS / hybrides à pliage budgétés (≤ 12 % de signalés, pixels évadés seulement ; budget levé sous un pixel de 1e-13 pour Celtic / Buffalo / PerpBS) ; `all` lève ces budgets et ajoute Celtic Julia en vue peu profonde (suivie d'office sous un pixel de 1e-13) |
 | `FRACTALL_STD_MARGIN=0` | path f64 standard : pas de test de détermination à l'évasion (emballement seul — moitié moins de pixels signalés, ~15× plus de pixels faux résiduels sur le volet `std:*`) |
 | `FRACTALL_STD_CYCLE=0` | path f64 standard (lots ET boucles scalaires) : pas de raccourci des cycles exacts — chaque point intérieur itère jusqu'au plafond |
 | `FRACTALL_ORBIT_PAR=0` | orbite de référence : itération GMP sur un seul cœur |
@@ -1505,7 +1557,7 @@ Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
 | `FRACTALL_RELIABILITY=off\|observe\|escalate` | détecteur de fiabilité (défaut `escalate`) |
 | `FRACTALL_RELIABILITY_EXP=0` | coupe le traqueur du tier exp |
 | `FRACTALL_RELIABILITY_DD=0` | coupe le traqueur du tier dd (⚠️ rend l'ε 2⁻⁸⁰ de la BLA dd non gardé) |
-| `FRACTALL_RELIABILITY_FAMILY=0\|all` | suivi de fiabilité hors Mandelbrot en perturbation : défaut Julia + Tricorn ; `all` ajoute Burning Ship ; `0` coupe |
+| `FRACTALL_RELIABILITY_FAMILY=0\|all` | suivi de fiabilité hors Mandelbrot en perturbation : défaut Julia + Tricorn + hybrides/opcodes corrigés, Burning Ship suivi avec avertissement ; `all` corrige aussi Burning Ship ; `0` coupe tout |
 | `FRACTALL_QD=0` | pas de tier quad-double : les pixels au-delà du dd vont droit au GMP |
 | `FRACTALL_QD_MAX_FRACTION=f` | plafond du tier qd (défaut 0,01 ; plancher 16 pixels ; ≥ 1 = illimité) |
 | `FRACTALL_DD_RETRY_NOBLA=0` | pas de second essai dd sans BLA avant le GMP |
@@ -1516,6 +1568,7 @@ Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
 | `FRACTALL_SHALLOW_SKIP_F64=0` | vue peu profonde à référence courte : garde l'étage de perturbation f64 tracée avant le dd direct |
 | `FRACTALL_DIRECT_TD=0` | coupe l'étage triple-double direct (les pixels que le dd direct refuse vont droit au qd direct ; mêmes comptes, étages au-delà du dd plus lents) |
 | `FRACTALL_DIRECT_FIXED=0` | coupe les étages directs en virgule fixe (224 / 476 / 980 b) : retour au qd puis au GMP 256 b non vérifié |
+| `FRACTALL_FIXED_DESCENT=0` | étages en virgule fixe : toute l'orbite à pleine largeur (mêmes pixels garantis, étage 980 b +33 %) |
 | `FRACTALL_DIRECT_QD=0` | coupe l'étage direct qui suit le td : 224 b en virgule fixe, qd en repli (les pixels que le dd puis le td directs refusent partent au GMP) |
 | `FRACTALL_DIRECT_DD=0` | correction des familles sans tier dd (Julia, Tricorn) et correction `GmpCapped` du path standard : pas d'étage double-double direct, les pixels signalés partent droit au GMP pur (sortie identique, ×5-8 plus lent sur un bord) |
 | `FRACTALL_DD_ESCAPE_SHALLOW=0\|f` | correction dd des vues PEU PROFONDES (pixel ≥ 1e-13) : `0` coupe le test d'évasion relatif (défaut 0,01·\|z\|), une valeur le remplace. Sans lui, bord parabolique à fort plafond (éléphants 1e7, 60 000 it.) : 1,2 % de pixels faux |
