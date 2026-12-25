@@ -7,6 +7,7 @@ pub mod bytecode;
 pub mod gmp;
 pub mod lyapunov;
 pub mod vectorial;
+pub(crate) mod vsin;
 pub mod buddhabrot;
 pub mod density;
 pub mod density_params;

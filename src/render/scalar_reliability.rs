@@ -714,7 +714,7 @@ fn magnet_f64(
 }
 
 /// Plancher de `|sin ẑ|₁` dans les bornes Sin (majorant : sûr).
-const SIN_FLOOR: f64 = 1e-60;
+pub(crate) const SIN_FLOOR: f64 = 1e-60;
 
 /// Mandelbrot Sin / Julia Sin f64 tracé : `z' = k·sin z` (opérations et
 /// raccourci de cycle de `iterations::mandelbrot_sin` — `k` = pixel, `z₀` =
@@ -727,8 +727,9 @@ const SIN_FLOOR: f64 = 1e-60;
 /// `|cos ẑ|` est la dérivée EXACTE (`|cos z|² = cos²x + sinh²y`, sans racine
 /// ni majorant) : il s'annule près de `Re z = ±π/2`, où un majorant `cosh y`
 /// emballerait la borne de tout l'intérieur. `cosh(|y| + E) ≤ cosh y·e^E`,
-/// `e^E ≤ 1,2841` sous [`E_MAX_NL`]. Arrondis : `csin` ≤ 8u par composante
-/// (sincos 1 ulp, `expm1` et ses deux roundings), produit complexe 2u·|k|₁.
+/// `e^E ≤ 1,2841` sous [`E_MAX_NL`]. Arrondis : `csin` ≤ 5u par composante
+/// (deux facteurs à 2 ulp, `vsin::ERR_ULP`, et leur produit), produit
+/// complexe 2u·|k|₁ ; comptés 10u.
 ///
 /// Borne LINÉAIRE `E` depuis le 2026-11-20 (une racine par pas, `|cos ẑ|`,
 /// à côté d'un `sincos` et d'un `expm1`) : au carré, le découpage

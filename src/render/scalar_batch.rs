@@ -13,9 +13,6 @@
 //! exacts (verrou `batch_matches_scalar_loops_bit_for_bit`). Les sorties
 //! rares (pôle de Magnet, racine hors plage) ne sont pas portées : le pixel
 //! est refait par la boucle scalaire de référence.
-//!
-//! Sin n'y est PAS : sa boucle est bornée par le débit de `sincos` + `expm1`
-//! (libm, non vectorisable sans changer les bits de `z`).
 
 use num_complex::Complex64;
 
@@ -286,6 +283,8 @@ pub(crate) fn supported(params: &FractalParams) -> bool {
         | FractalType::Phoenix
         | FractalType::Nova
         | FractalType::PickoverStalks => true,
+        // Sous le rayon d'évasion, toute voie est dans le domaine du sinus.
+        FractalType::MandelbrotSin | FractalType::JuliaSin => params.bailout <= crate::fractal::vsin::Y_MAX,
         // Seule la puissance 2,5 (défaut) : le noyau en déroule les produits.
         FractalType::Multibrot | FractalType::MultibrotJulia => sr::tracked_half_power(params) == Some(2),
         _ => false,

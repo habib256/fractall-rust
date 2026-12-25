@@ -74,7 +74,7 @@ fn iterate_via_bytecode(
         let n_phases = formula.phases.len();
         let mut orbit_data = if needs_orbit {
             let mut od = OrbitData::new(params.channels.orbit_trap_type);
-            od.add_point(z, 0);
+            od.start(z, is_julia);
             Some(od)
         } else {
             None
@@ -143,7 +143,7 @@ fn iterate_via_bytecode(
                 break;
             }
             if let Some(ref mut od) = orbit_data {
-                od.add_point(z, iter);
+                od.add_point(z);
             }
         }
 
@@ -288,7 +288,7 @@ fn mandelbrot(p: &FractalParams, z_pixel: Complex64) -> FractalResult {
 
     // Stocker le point initial si orbit traps activés
     if let Some(ref mut orbit) = orbit_data {
-        orbit.add_point(z, 0);
+        orbit.start(z, false);
     }
 
     while i < p.iteration_max && z.norm_sqr() < bailout_sqr {
@@ -320,7 +320,7 @@ fn mandelbrot(p: &FractalParams, z_pixel: Complex64) -> FractalResult {
 
         // Stocker le point dans l'orbite si orbit traps activés
         if let Some(ref mut orbit) = orbit_data {
-            orbit.add_point(z, i);
+            orbit.add_point(z);
         }
     }
     // S'assurer que z est valide avant de retourner
@@ -362,7 +362,7 @@ fn julia(p: &FractalParams, z_pixel: Complex64) -> FractalResult {
     };
 
     if let Some(ref mut orbit) = orbit_data {
-        orbit.add_point(z, 0);
+        orbit.start(z, true);
     }
 
     while i < p.iteration_max && z.norm_sqr() < bailout_sqr {
@@ -388,7 +388,7 @@ fn julia(p: &FractalParams, z_pixel: Complex64) -> FractalResult {
             }
         }
         if let Some(ref mut orbit) = orbit_data {
-            orbit.add_point(z, i);
+            orbit.add_point(z);
         }
     }
     if !z.re.is_finite() || !z.im.is_finite() {
@@ -409,42 +409,18 @@ fn julia(p: &FractalParams, z_pixel: Complex64) -> FractalResult {
     FractalResult { iteration: i, z, orbit: orbit_data, distance }
 }
 
-/// `sin(z)` complexe en UN `sincos` et UN `expm1`, au lieu des quatre appels
-/// libm de `Complex::sin` (`sin`/`cos` fusionnés, `sinh` et `cosh` qui
-/// calculent chacun leur exponentielle). Avec `t = e^|y| − 1` :
-/// `sinh|y| = (t + t/(t+1))/2` et `cosh y = 1 + (t/2)·t/(t+1)` — sommes de
-/// termes positifs, sans cancellation (précision ~1 ulp, comme la libm), mais
-/// pas les mêmes bits que `Complex::sin`. Domaine : |Im z| < ~709 (les boucles
-/// Sin l'appellent sous le rayon d'évasion).
+/// `sin(z)` complexe (cf. [`vsin`](super::vsin)) : pas les bits de
+/// `Complex::sin`, mais les mêmes pour un pixel seul et pour huit de front.
 #[inline(always)]
 fn csin(z: Complex64) -> Complex64 {
     let (s, c, sh, ch) = csin_parts(z);
     Complex64::new(s * ch, c * sh)
 }
 
-// Garder les deux résultats dans le même appel : après inlining, LLVM peut
-// émettre sin et cos séparément dans une boucle et sincos dans l'autre.
-// Sur macOS ARM64, leurs arrondis divergent et changent l'orbite.
-#[inline(never)]
-fn orbit_sin_cos(x: f64) -> (f64, f64) {
-    x.sin_cos()
-}
-
 /// (sin x, cos x, sinh y, cosh y), communs au rendu et à sa borne d'erreur.
 #[inline(always)]
 pub(crate) fn csin_parts(z: Complex64) -> (f64, f64, f64, f64) {
-    const TINY_HYPERBOLIC: f64 = 1.0 / (1u64 << 28) as f64;
-    let (s, c) = orbit_sin_cos(z.re);
-    let a = z.im.abs();
-    if a < TINY_HYPERBOLIC {
-        // À cette échelle, sinh(y) et cosh(y) s’arrondissent à y et 1.
-        return (s, c, z.im, 1.0);
-    }
-    let t = a.exp_m1();
-    let q = t / (t + 1.0);
-    let sh = 0.5 * (t + q);
-    let ch = 1.0 + 0.5 * t * q;
-    (s, c, sh.copysign(z.im), ch)
+    super::vsin::parts(z)
 }
 
 /// Racine carrée PRINCIPALE (même branche que `Complex::sqrt` et
@@ -757,7 +733,7 @@ fn burning_ship(p: &FractalParams, z_pixel: Complex64) -> FractalResult {
     };
 
     if let Some(ref mut orbit) = orbit_data {
-        orbit.add_point(z, 0);
+        orbit.start(z, false);
     }
 
     while i < p.iteration_max && z.norm_sqr() < bailout_sqr {
@@ -774,7 +750,7 @@ fn burning_ship(p: &FractalParams, z_pixel: Complex64) -> FractalResult {
         }
         i += 1;
         if let Some(ref mut orbit) = orbit_data {
-            orbit.add_point(z, i);
+            orbit.add_point(z);
         }
     }
     if !z.re.is_finite() || !z.im.is_finite() {

@@ -10,7 +10,7 @@ use crate::fractal::{FractalParams, FractalType};
 use crate::render::scalar_newton as nw;
 use crate::render::scalar_phoenix as ph;
 use crate::render::scalar_reliability::{
-    self as sr, E_MAX, E_MAX_NL, MB_FLOOR, SPLIT_X, SPLIT_Y, U64,
+    self as sr, E_MAX, E_MAX_NL, MB_FLOOR, SIN_FLOOR, SPLIT_X, SPLIT_Y, U64,
 };
 
 #[inline(always)]
@@ -133,6 +133,47 @@ impl<const L: usize> Kernel<L> for Magnet<'_> {
             .or(lt(k(1e-10), den).not())
             .or(sq_unreliable(s.n2, self.0.b2, self.0.two_r_emax_sq, e * e));
         (self.0.stop(s.n2), pole)
+    }
+    fn scalar(&self, c: Complex64) -> (u32, Complex64, bool) {
+        self.0.tracked(c)
+    }
+}
+
+/// `scalar_reliability::sin_f64`. `p` = `k`, `(|k| + e_k)` et le coefficient
+/// des arrondis, marges comprises.
+#[derive(Clone, Copy)]
+struct Sin<'a>(Ctx<'a>, bool);
+
+impl<const L: usize> Kernel<L> for Sin<'_> {
+    const EACH: bool = true;
+    #[inline(always)]
+    fn load(&self, s: &mut St<L>, l: usize, c: Complex64) {
+        let err = sr::pixel_error(self.0.p, c);
+        let (z0, k, e0, e_k) =
+            if self.1 { (c, self.0.p.seed, err, 0.0) } else { (self.0.p.seed, c, 0.0, err) };
+        self.0.start(s, l, z0, e0, true);
+        s.p[0].0[l] = k.re;
+        s.p[1].0[l] = k.im;
+        s.p[2].0[l] = (k.norm() + e_k) * (1.0 + 1e-12);
+        s.p[3].0[l] = (e_k + 10.0 * U64 * (k.re.abs() + k.im.abs())) * (1.0 + 1e-12);
+    }
+    #[inline(always)]
+    fn step(&self, st: &mut St<L>) -> (M<L>, M<L>) {
+        let [kr, ki, kk, a_coef, _] = st.p;
+        let (s, c, sh, ch) = crate::fractal::vsin::parts_lanes(st.zr.0, st.zi.0);
+        let (s, c, sh, ch) = (V(s), V(c), V(sh), V(ch));
+        let (wr, wi) = (s * ch, c * sh);
+        st.zr = kr * wr - ki * wi;
+        st.zi = kr * wi + ki * wr;
+        st.n2 = norm2(st.zr, st.zi);
+        let e = st.e;
+        let cos_abs = k(1.0 + 16.0 * U64) * (c * c + sh * sh).sqrt();
+        let w1 = s.abs() * ch + c.abs() * sh.abs();
+        let add = a_coef * w1.zip(k(SIN_FLOOR), f64::max);
+        let e = (kk * e * (cos_abs + k(0.5 * 1.29) * ch * e) + add) * k(1.0 + 16.0 * U64);
+        st.e = e;
+        st.bad = st.bad.or(sq_unreliable(st.n2, self.0.b2, self.0.two_r_emax_sq, e * e));
+        (self.0.stop(st.n2), M::NONE)
     }
     fn scalar(&self, c: Complex64) -> (u32, Complex64, bool) {
         self.0.tracked(c)
@@ -514,6 +555,8 @@ pub(super) fn dispatch(p: &FractalParams, points: &[Complex64], out: &mut [(u32,
         FractalType::MagnetMandelbrot => run(Magnet(c, false), points, p, out),
         FractalType::AlphaMandelbrot => run(Alpha(c, false), points, p, out),
         FractalType::AlphaMandelbrotJulia => run(Alpha(c, true), points, p, out),
+        FractalType::MandelbrotSin => run(Sin(c, false), points, p, out),
+        FractalType::JuliaSin => run(Sin(c, true), points, p, out),
         FractalType::Mandelbulb => run(Bulb(c), points, p, out),
         FractalType::BarnsleyJulia => run(Barnsley(c, true), points, p, out),
         FractalType::BarnsleyMandelbrot => run(Barnsley(c, false), points, p, out),

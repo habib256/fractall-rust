@@ -187,6 +187,7 @@ src/
 │   ├── definitions.rs   # constantes par type + LyapunovPreset
 │   ├── iterations.rs    # escape-time f64 + dispatch bytecode unifié
 │   ├── cycle.rs         # raccourci des cycles EXACTS (points intérieurs, boucles scalaires)
+│   ├── vsin.rs          # sin/cos/sinh/cosh f64 sans branchement, 1 ou 8 voies (types Sin)
 │   ├── jitter.rs        # AA : radical_inverse + triangle + burtle_hash décorr. par pixel (port F3)
 │   ├── xaos.rs          # G10.4 réutilisation pixels inter-frame (XaoS)
 │   ├── gmp.rs           # précision arbitraire (rug / mpc)
@@ -238,6 +239,7 @@ src/
 │   ├── scalar_newton.rs  # Newton et Nova f64 tracés (borne, sorties pôle / convergence)
 │   ├── scalar_qd.rs      # étage quad-double scalaire et arrondi du point en GMP
 │   ├── dd_trig.rs        # sin/cos/exp en double-double (étage dd du sinus)
+│   ├── channels.rs / channel_replay.rs # canaux distance et pièges d'orbite, par rejeu après le rendu
 │   └── tiles.rs          # G10.5 file de tuiles priorité-centre + sink streaming
 ├── gpu/                  # wgpu Vulkan/Metal/DX12
 │   ├── mod.rs              # GpuRenderer + pipeline bytecode
@@ -284,6 +286,19 @@ Invariants du régime MH, tous payés par un bug mesuré :
   proximité de plein poids attire les orbites qui FRÔLENT la fenêtre) ;
 - accumulation en **virgule fixe** (`AtomicU64`) : déterminisme indépendant des
   threads.
+
+**Cycles exacts comptés, pas itérés (2026-12-25)** — l'Anti-Buddhabrot dépose
+des orbites prisonnières, presque toutes attirées par un cycle exact : le tirage
+uniforme n'itère que jusqu'à la première répétition et dépose chaque point du
+cycle avec son nombre de tours (`Trace::missing`, `splat_trace`). Avec un lot
+dont la taille suit la durée (`pace`, 50 à 200 ms : chaque lot fusionne une
+image entière) et les 192 cases de diagnostic cumulées par orbite : accueil
+720p 5,9 → 0,6 s, Buddhabrot 0,38 → 0,23, Nebulabrot 0,85 → 0,47. Metropolis :
+mêmes cycles comptés, orbite d'un état déposée UNE fois avec le nombre de pas
+passés dessus (`deposit`), score par voies — Anti-Buddhabrot ×6 10,3 → 2,1 s,
+Nebulabrot ×8 4,7 → 1,7. ⚠️ Le score est une somme d'ENTIERS (portés par des
+f64) : une somme flottante dépendrait de l'ordre, et compter un cycle ne
+vaudrait plus l'itérer (verrou `repeated_cycles_deposit_like_full_orbits`).
 
 Verrous : `metropolis_estimates_the_same_field_as_uniform_sampling`
 (corrélation > 0,85 contre un tirage uniforme à gros budget),
@@ -1032,8 +1047,36 @@ itérations). Mesuré (axe `truth`, volet `std:*`, 18 scènes 256×160) :
 perturbation. ⚠️ Un pixel corrigé est mal conditionné : son z final (pas son
 compte) dépend de la référence — deux vues dont les centres diffèrent au
 17e chiffre (chaîne HP vs f64) ne sont plus égales au bit près sur `zs`.
-Non suivis : canaux annexes (chemin scalaire), graine non nulle, types sans
-bytecode.
+Non suivis : détection d'intérieur (chemin scalaire), graine non nulle, types
+sans bytecode.
+**Canaux distance / pièges d'orbite : passe de REJEU (`render/channels.rs`,
+2026-12-25)** — demander un canal coupait le noyau par lots, le suivi ET la
+correction : jusqu'à 11 % de comptes faux, et un refus en vue profonde ou en
+`--algorithm gmp`. Le rendu est désormais celui de production, sans canal ;
+puis `channels::fill` rejoue les pixels ÉVADÉS, dont le compte est connu, avec
+la dérivée et le piège (`channel_replay.rs`, 8 voies). Échelle : f64 →
+perturbation (BLA pour la distance conforme, pas à pas sinon) → dd → qd → GMP.
+Preuve qu'un rejeu a suivi la bonne orbite : le z final du rendu (`SameZ`), ou
+l'évasion au pas exact (`SameCount`, étages plus précis que le rendu : le z
+d'un pixel corrigé n'est garanti qu'à ~1 %). 0 compte changé sur 12 types ;
+bord Mandelbrot 720p distance 3,3 → 1,8 s, pièges 9,7 → 2,3 s. Reste sur
+l'ancien chemin scalaire : intérieur, orbites brutes, `--no-bytecode`.
+⚠️ (1) z₀ = 0 n'est PAS un point de piège (il l'était : distance 0 partout) ;
+(2) formules à pliage : la distance lit les DEUX colonnes du jacobien ;
+(3) les couleurs Distance* lisent la distance en fraction de la HAUTEUR de
+vue, conservée au redimensionnement (`view_scale`), sinon elles saturent dès ×10⁴ ; Distance3D = teintes de
+Distance × éclairage du relief (`relief_light`, voisins du pixel). Verrous
+`channels_never_change_the_render`, `replayed_channels_match_the_scalar_loop`,
+`distance_matches_the_gradient_of_the_smooth_count`,
+`deep_channels_match_direct_iteration`, `distance_modes_look_the_same_at_every_zoom`.
+**Sinus maison vectorisé (`fractal/vsin.rs`, 2026-12-25)** — sin / cos / sinh /
+cosh sans branchement (réductions et polynômes de fdlibm, ≤ 1,1 ulp contre
+MPFR), une voie ou huit, mêmes bits partout : `csin` ne dépend plus de la libm
+du système, et Sin passe par les lots f64 de `scalar_batch`. Bord 640×360 :
+Julia Sin 1,63 → 0,47 s, Mandelbrot Sin 5,4 → 2,8 s, comptes inchangés.
+⚠️ Jamais de `mul_add` dans ce fichier (bits différents selon le CPU) ;
+domaine |x| ≤ 1e5, |y| ≤ 700, libm au-delà. Verrous `parts_match_mpfr`,
+`lanes_match_one_point_bit_for_bit`.
 **Plans ≠ Mu et Multibrot entier suivis (2026-12-25)** — 3 à 14 % de pixels
 faux sans avertissement sur leurs bords ×1e5, 0 après (juge GMP 1024 b).
 Plans : `std_reliability::plane_error` (arrondi du pixel porté par la dérivée,
@@ -1227,9 +1270,8 @@ le noyau en valeur (`impl Fn`) ni le cacher dans une closure un peu grosse :
 l'enveloppe `Fn::call` est compilée à part SANS AVX2/FMA — sortie juste,
 étages 3× plus lents, invisible en natif (binaire x86-64 baseline : 1,70 →
 0,90 s une fois l'appel direct, = natif). Contrôle : compter les `ymm` par
-symbole (`objdump -dC`, `CARGO_PROFILE_RELEASE_STRIP=false`). Reste : la
-phase f64 tracée (~la moitié du bord Sin), bornée par le DÉBIT de `sincos` +
-`expm1` (entrelacer les pixels n'y gagne rien, mesuré — cf. TODO). **Alpha
+symbole (`objdump -dC`, `CARGO_PROFILE_RELEASE_STRIP=false`). La
+phase f64 tracée passe par lots depuis le 2026-12-25 (`vsin.rs`). **Alpha
 Mandelbrot et Mandelbulb** passent par les mêmes voies
 (`scalar_lanes_steps.rs`, dd / td / qd) : bord 640×400 en release x86-64
 2,08 → 1,23 s et 1,71 → 0,86 s, natif −2 à −6 % (⚠️ un banc à un fil y
@@ -1612,9 +1654,7 @@ JAMAIS former `fl(x²) − fl(y²)` (double arrondi) si l'on veut les bits de
 **Types à racine / sinus / division (2026-11-19)** — f64 : Multibrot
 DEMI-entier (défaut 2,5) par `z^k·√z` algébrique (même branche que `powf`,
 signe de ±0 sur l'axe réel négatif compris) : ×2,1-2,6 ; sinus complexe
-`csin` par un `sincos` + un `expm1`, raccourci |Im z| < 2⁻²⁸ (sans lui
-l'accueil Mandelbrot Sin, dont l'intérieur est sur l'axe réel, perdait
-25 %) : ×1,1-1,3 ; Nova a le raccourci des cycles exacts. Juges GMP de ces
+`csin` : cf. `vsin.rs` ; Nova a le raccourci des cycles exacts. Juges GMP de ces
 types (`gmp.rs::MpfrOps`, tampons MPFR réutilisés + `MpcCycle` + puissances
 entières par multiplications) : Magnet M accueil 32 → 1,2 s, Multibrot
 Julia bord 135 → 2,2 s, Mandelbrot Sin accueil > 150 → 8 s — des scènes de
@@ -1625,9 +1665,8 @@ l'intérieur de Mandelbrot Sin tend vers 0 sans l'atteindre, le raccourci de
 cycle ne mord jamais et `mpfr_sinh_cosh` travaille à p + log2(1/|t|) bits
 (~600 µs/itération) — d'où le raccourci du sinus d'argument minuscule.
 ⚠️ Le `ns/px·it` de Pickover n'a pas de sens (sa sortie « itération » est
-une valeur de piège). Reste : ces boucles sont bornées par la LATENCE
-(sqrt → div, sincos/expm1) — le levier est un traitement par voies comme
-`interp_batch`.
+une valeur de piège). Ces boucles étaient bornées par la LATENCE : elles
+passent toutes par lots (`render/scalar_batch.rs`).
 
 **Itération GMP de l'orbite** (`orbit.rs::fast_sqr_scratch`, Mandelbrot
 mono-phase) : `re' = (re+im)(re−im) + cr`, `im' = 2·re·im + ci` en 2

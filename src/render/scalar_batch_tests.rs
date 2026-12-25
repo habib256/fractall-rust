@@ -3,7 +3,9 @@ use crate::fractal::cycle::FORCE_OFF;
 use crate::fractal::default_params_for_type;
 use crate::fractal::iterations::iterate_point;
 
-const TYPES: [FractalType; 12] = [
+const TYPES: [FractalType; 14] = [
+    FractalType::MandelbrotSin,
+    FractalType::JuliaSin,
     FractalType::AlphaMandelbrotJulia,
     FractalType::MagnetMandelbrot,
     FractalType::MagnetJulia,
@@ -28,6 +30,8 @@ fn views(ft: FractalType) -> Vec<(FractalParams, Vec<Complex64>)> {
         FractalType::Mandelbulb => (-0.7341842651367188, -0.23336334228515626, 7e-4),
         FractalType::BarnsleyJulia => (-0.50238037109375, -1.9626342773437502, 2e-3),
         FractalType::BarnsleyMandelbrot => (-0.1156768798828125, -1.3585296630859376, 1.5e-3),
+        FractalType::MandelbrotSin => (-1.9899086401850268, -0.5337651978513115, 1.5e-3),
+        FractalType::JuliaSin => (4.7936899621426774e-05, -0.00012437648618453408, 1e-3),
         FractalType::Phoenix => (0.151763916015625, -0.415435791015625, 1e-3),
         _ => (0.0, 0.0, 0.2),
     };

@@ -214,6 +214,19 @@ pub fn render_request(
         _ => {}
     }
 
+    // Canaux annexes : le rendu de production sans eux (lots, suivi,
+    // correction, perturbation), puis leur passe de rejeu. Le flux de tuiles
+    // est muet : une tuile sans canal s'afficherait dans un autre mode.
+    if let Some((plain, algorithm)) = deferred_channels(params, compact_orbits) {
+        let quiet = tiles.map(|t| TileOpts { priority: t.priority, progress: t.progress, sink: None });
+        let mut request = RenderRequest::new(&plain, cancel);
+        request.xaos = xaos;
+        request.tiles = quiet.as_ref();
+        let mut out = render_request(request, orbit_cache)?;
+        super::channels::fill(params, &mut out, xaos.is_some(), algorithm, cancel, orbit_cache)?;
+        return Some(out);
+    }
+
     if params.fractal_type == FractalType::Newton
         || wisdom::perturbation_family(params.fractal_type)
     {
@@ -255,6 +268,25 @@ pub fn render_request(
         return render_escape_time_gmp_cancellable_with_reuse(params, cancel, reuse, xaos, tiles);
     }
     render_escape_time_f64_cancellable_with_reuse(params, cancel, reuse, xaos, tiles, compact_orbits, None)
+}
+
+/// Rendu sans canal et son algorithme, si les canaux demandés se calculent
+/// après coup (`render::channels`).
+fn deferred_channels(params: &FractalParams, compact: bool) -> Option<(FractalParams, wisdom::Algorithm)> {
+    if !params.channels.enable_orbit_traps && !params.channels.enable_distance_estimation {
+        return None;
+    }
+    let mut plain = params.clone();
+    plain.channels.enable_orbit_traps = false;
+    plain.channels.enable_distance_estimation = false;
+    let algorithm = if params.fractal_type == FractalType::Newton || wisdom::perturbation_family(params.fractal_type) {
+        crate::render::CpuRenderPlan::for_params(&plain).wisdom().algorithm
+    } else if params.engine.use_gmp {
+        wisdom::Algorithm::ReferenceGmp
+    } else {
+        wisdom::Algorithm::StandardF64
+    };
+    super::channels::can_defer(params, compact, algorithm).then_some((plain, algorithm))
 }
 
 /// Calcule le niveau de zoom à partir des paramètres.

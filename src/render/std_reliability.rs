@@ -516,16 +516,16 @@ const STD_GMP_ITER_BUDGET: f64 = 0.05;
 
 /// Point exact d'un pixel : centre HP + dc GMP (K compris), à la précision
 /// de la perturbation. Partagé par l'étage double-double et le GMP pur.
-struct GmpPointContext {
-    prec: u32,
+pub(crate) struct GmpPointContext {
+    pub prec: u32,
     gmp_params: MpcParams,
-    cx: Float,
-    cy: Float,
-    dc_ctx: DcGmpContext,
+    pub cx: Float,
+    pub cy: Float,
+    pub dc_ctx: DcGmpContext,
 }
 
 impl GmpPointContext {
-    fn new(params: &FractalParams) -> Self {
+    pub(crate) fn new(params: &FractalParams) -> Self {
         // Plancher 256 b : cet étage ARBITRE ce que le dd (~106 b) et le qd
         // (~212 b) directs n'ont pas garanti. Avec un `precision_bits`
         // utilisateur abaissé la formule retombe à 128 b sur une vue peu

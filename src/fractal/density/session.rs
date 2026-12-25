@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 const POPULATION: usize = 128;
 const BATCH: u64 = 1024;
+/// Cells merged per task.
+const MERGE_GRAIN: usize = 16_384;
 
 pub fn is_density(t: FractalType) -> bool {
     matches!(
@@ -183,6 +185,10 @@ pub struct DensitySession {
     stages: usize,
     chains: Vec<Option<SavedChain>>,
     rngs: Vec<ChainRng>,
+    /// f64 batch size, paced by the previous batch (0 = start small). Each
+    /// batch clears and merges a full frame; the result never depends on it.
+    #[serde(skip)]
+    pace: u64,
 }
 
 // A GUI save may override presentation and budget while the worker keeps
@@ -390,6 +396,7 @@ impl DensitySession {
             use_mpc,
             metropolis,
             resume_target: None,
+            pace: 0,
             phase: 0,
             stages: (geometry
                 .cover_x
@@ -490,15 +497,17 @@ impl DensitySession {
             let mut sampler = F64Sampler::new(&self.params);
             sampler.cancel = cancel.clone();
             let geometry = AnnealGeometry::new(&self.params, None);
-            self.batch(
-                &sampler,
-                &geometry,
-                &orbit,
-                budget.min(
-                    (self.params.width as u64 * self.params.height as u64 / 4).clamp(BATCH, 65_536),
-                ),
-                cancel,
-            )
+            let first = (self.params.width as u64 * self.params.height as u64 / 4).clamp(BATCH, 65_536);
+            let pace = self.pace.max(first);
+            let started = std::time::Instant::now();
+            let done = self.batch(&sampler, &geometry, &orbit, budget.min(pace), cancel)?;
+            // Aim at 50 to 200 ms: previews and cancellation stay responsive.
+            self.pace = match started.elapsed().as_millis() {
+                0..50 => pace.saturating_mul(2),
+                200.. => (pace / 2).max(first),
+                _ => pace,
+            };
+            Ok(done)
         }
     }
     pub fn accumulate(
@@ -549,23 +558,6 @@ impl DensitySession {
         budget: u64,
         cancel: &Arc<AtomicBool>,
     ) -> Result<bool, String> {
-        let local_bytes = 33usize.saturating_mul(
-            self.params.width as usize
-                * self.params.height as usize
-                * self.output.channels.len()
-                * 8
-                + 4 * 192 * 8,
-        );
-        if !self.use_mpc
-            && !self.metropolis
-            && self.params.density.filter == DepositFilter::Point
-            && self.params.fractal_type == FractalType::AntiBuddhabrot
-            && geometry.cover_x == 1.0
-            && geometry.cover_y == 1.0
-            && local_bytes <= 256 * 1024 * 1024
-        {
-            return self.uniform_local(sampler, orbit, budget, cancel);
-        }
         let warmup = self.metropolis && self.phase <= self.stages;
         let mut window = if warmup && self.phase < self.stages {
             geometry.window(
@@ -602,16 +594,16 @@ impl DensitySession {
                 let Some(saved) = saved else { return Ok(None) };
                 let point = sampler.load_point(&saved.point)?;
                 let mut trajectory = Vec::new();
-                let trace = sampler.trace(&point, orbit, &mut trajectory);
+                let trace = sampler.trace_compact(&point, orbit, &mut trajectory);
                 Ok(Some(ChainState {
                     point,
                     contribution: if trace.kept {
-                        window.score(&trajectory)
+                        window.score(&trajectory, &trace)
                     } else {
                         Score::default()
                     },
                     trajectory,
-                    escape_iter: trace.escape_iter,
+                    trace,
                     radius_scale: saved.radius,
                 }))
             })
@@ -655,7 +647,7 @@ impl DensitySession {
                             break;
                         }
                         let c = sampler.uniform_chain(rng);
-                        let trace = sampler.trace(&c, orbit, &mut path);
+                        let trace = sampler.trace_compact(&c, orbit, &mut path);
                         stats.0 += 1;
                         if trace.kept {
                             let mask = if density.channels.len() == 3 {
@@ -665,10 +657,11 @@ impl DensitySession {
                             } else {
                                 1
                             };
-                            if window.score(&path).hits > 0 {
-                                stats.2 += 1;
-                            }
-                            density.splat(&path, WEIGHT_SCALE, mask, id / 32);
+                            // Bilinéaire : un voisin de poids nul ne compte pas.
+                            let bilinear = window.filter == DepositFilter::Bilinear;
+                            let seen = bilinear && window.score(&path, &trace).hits > 0;
+                            let hit = density.splat_trace(&path, &trace, 1, WEIGHT_SCALE, mask, id / 32);
+                            stats.2 += u64::from(if bilinear { seen } else { hit });
                         }
                     }
                     stats
@@ -690,9 +683,9 @@ impl DensitySession {
                 .chain(&self.output.groups)
                 .zip(density.channels.iter().chain(&density.groups))
             {
-                for (a, b) in dst.iter().zip(src) {
-                    a.checked_add(b.load(Ordering::Relaxed))
-                        .ok_or("density accumulator overflow")?;
+                let fits = |(a, b): (&u64, &AtomicU64)| a.checked_add(b.load(Ordering::Relaxed)).is_some();
+                if !dst.par_iter().zip(src).with_min_len(MERGE_GRAIN).all(fits) {
+                    return Err("density accumulator overflow".into());
                 }
             }
         }
@@ -743,9 +736,10 @@ impl DensitySession {
                 .chain(&mut self.output.groups)
                 .zip(density.channels.into_iter().chain(density.groups))
             {
-                for (a, b) in dst.iter_mut().zip(src) {
-                    *a += b.into_inner();
-                }
+                dst.par_iter_mut()
+                    .zip(&src)
+                    .with_min_len(MERGE_GRAIN)
+                    .for_each(|(a, b)| *a += b.load(Ordering::Relaxed));
             }
         }
         self.output.counters = counters;
@@ -754,131 +748,6 @@ impl DensitySession {
         }
         Ok(true)
     }
-    // Measured optimization for the high-contention global uniform Anti-Buddhabrot scene.
-    // Fixed logical blocks; integer merge is exact and independent of Rayon threads.
-    // Other views/filters and >256 MiB scratch requirements retain the atomic path.
-    fn uniform_local<S: PersistSampler>(
-        &mut self,
-        sampler: &S,
-        orbit: &OrbitSpec,
-        budget: u64,
-        cancel: &Arc<AtomicBool>,
-    ) -> Result<bool, String> {
-        let (w, h) = (self.params.width as usize, self.params.height as usize);
-        let channels = self.output.channels.len();
-        let start = self.output.counters.proposals;
-        let mut rngs = self.rngs.clone();
-        let thresholds = self.params.density.nebula_thresholds;
-        let blocks: Vec<_> = rngs
-            .par_chunks_mut(4)
-            .enumerate()
-            .map(|(block, rngs)| {
-                let mut bins = vec![vec![0u64; w * h]; channels];
-                let mut groups = vec![vec![0u64; 192]; 4];
-                let mut useful = 0u64;
-                TRAJECTORY.with(|buffer| {
-                    let mut path = buffer.borrow_mut();
-                    for (lane, rng) in rngs.iter_mut().enumerate() {
-                        let id = block * 4 + lane;
-                        for _ in 0..chain_samples(start, budget, id) {
-                            if cancel.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let c = sampler.uniform_chain(rng);
-                            let trace = sampler.trace(&c, orbit, &mut path);
-                            if !trace.kept {
-                                continue;
-                            }
-                            let mask = if channels == 1 {
-                                1
-                            } else {
-                                thresholds.iter().enumerate().fold(0, |m, (i, cap)| {
-                                    m | if trace.escape_iter <= *cap { 1 << i } else { 0 }
-                                })
-                            };
-                            let mut hit = false;
-                            for &(x, y) in path.iter() {
-                                if !(x >= 0.0 && x < w as f64 && y >= 0.0 && y < h as f64) {
-                                    continue;
-                                }
-                                hit = true;
-                                let index = y as usize * w + x as usize;
-                                for (c, b) in bins.iter_mut().enumerate() {
-                                    if mask & (1 << c) != 0 {
-                                        b[index] += WEIGHT_SCALE;
-                                    }
-                                }
-                                groups[id / 32][(y as usize * 12 / h).min(11) * 16
-                                    + (x as usize * 16 / w).min(15)] += WEIGHT_SCALE;
-                            }
-                            useful += u64::from(hit);
-                        }
-                    }
-                });
-                (bins, groups, useful)
-            })
-            .collect();
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(false);
-        }
-        let mut merged = vec![vec![0u64; w * h]; channels];
-        let mut group_sum = vec![vec![0u64; 192]; 4];
-        let mut useful = 0u64;
-        for (bins, groups, count) in blocks {
-            useful += count;
-            for (dst, src) in merged
-                .iter_mut()
-                .chain(&mut group_sum)
-                .zip(bins.into_iter().chain(groups))
-            {
-                for (a, b) in dst.iter_mut().zip(src) {
-                    *a = a.checked_add(b).ok_or("density accumulator overflow")?;
-                }
-            }
-        }
-        for (dst, src) in self
-            .output
-            .channels
-            .iter()
-            .chain(&self.output.groups)
-            .zip(merged.iter().chain(&group_sum))
-        {
-            for (a, b) in dst.iter().zip(src) {
-                a.checked_add(*b).ok_or("density accumulator overflow")?;
-            }
-        }
-        let proposals = self
-            .output
-            .counters
-            .proposals
-            .checked_add(budget)
-            .ok_or("density counter overflow")?;
-        let useful = self
-            .output
-            .counters
-            .useful
-            .checked_add(useful)
-            .ok_or("density counter overflow")?;
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(false);
-        }
-        for (dst, src) in self
-            .output
-            .channels
-            .iter_mut()
-            .chain(&mut self.output.groups)
-            .zip(merged.into_iter().chain(group_sum))
-        {
-            for (a, b) in dst.iter_mut().zip(src) {
-                *a += b;
-            }
-        }
-        self.rngs = rngs;
-        self.output.counters.proposals = proposals;
-        self.output.counters.useful = useful;
-        Ok(true)
-    }
-
     pub fn validate(&self) -> Result<(), String> {
         self.validate_snapshot(&self.params)
     }
@@ -1123,30 +992,33 @@ mod tests {
         );
         let mut window = target_window(4, 4);
         window.filter = DepositFilter::Bilinear;
-        assert_eq!(window.score(&trajectory).soft, 0.25);
+        assert_eq!(window.score(&trajectory, &Trace::default()).soft, 0.25);
     }
+    /// Compter les tours d'une orbite périodique ou les itérer : même masse,
+    /// mêmes compteurs, quels que soient le filtre et le régime.
     #[test]
-    fn local_blocks_match_atomic_deposition_exactly() {
+    fn repeated_cycles_deposit_like_full_orbits() {
         let cancel = Arc::new(AtomicBool::new(false));
-        for t in [FractalType::Nebulabrot, FractalType::AntiBuddhabrot] {
-            let p = params(t, DensityRegime::Uniform);
-            let mut local = DensitySession::new(&p, false).unwrap();
-            let mut atomic = local.clone();
-            let sampler = F64Sampler::new(&p);
-            let orbit = spec(&p);
-            let atomic_geometry = AnnealGeometry {
-                cover_x: 2.0,
-                cover_y: 2.0,
-            };
-            for budget in [777, 2048, 1271] {
-                local
-                    .uniform_local(&sampler, &orbit, budget, &cancel)
-                    .unwrap();
-                atomic
-                    .batch(&sampler, &atomic_geometry, &orbit, budget, &cancel)
-                    .unwrap();
+        for regime in [DensityRegime::Uniform, DensityRegime::Metropolis] {
+            for (filter, transient) in [(DepositFilter::Point, 0), (DepositFilter::Bilinear, 0), (DepositFilter::Point, 700)] {
+                let mut p = params(FractalType::AntiBuddhabrot, regime);
+                p.iteration_max = 1003;
+                (p.density.filter, p.density.transient) = (filter, transient);
+                let orbit = spec(&p);
+                let geometry = AnnealGeometry::new(&p, None);
+                let run = |cycle_cut: bool| {
+                    let mut session = DensitySession::new(&p, false).unwrap();
+                    let mut sampler = F64Sampler::new(&p);
+                    sampler.cycle_cut = cycle_cut;
+                    while session.output.counters.proposals < 4096 {
+                        assert!(session.batch(&sampler, &geometry, &orbit, 1024, &cancel).unwrap());
+                    }
+                    session.output
+                };
+                let full = run(false);
+                assert!(full.channels[0].iter().any(|&n| n > 0));
+                assert_eq!(run(true), full, "{regime:?} {filter:?} {transient}");
             }
-            assert_eq!(local.output, atomic.output);
         }
     }
 

@@ -111,7 +111,7 @@ impl<const L: usize> V<L> {
     }
     /// `-x` sur les voies où `sign < 0`, `x` ailleurs (sans branchement).
     #[inline(always)]
-    fn neg_where_negative(self, sign: Self) -> Self {
+    pub(crate) fn neg_where_negative(self, sign: Self) -> Self {
         let mut r = [0.0; L];
         for_each_lane::<L>(|l| {
             r[l] = if sign.0[l] < 0.0 { -self.0[l] } else { self.0[l] };
@@ -237,6 +237,56 @@ pub trait LaneNum<const L: usize>: Copy {
     fn twice(self) -> Self;
     fn neg(self) -> Self;
     fn abs(self) -> Self;
+}
+
+/// f64 simple : les opérations de l'interpréteur par lots, au bit près.
+impl<const L: usize> LaneNum<L> for V<L> {
+    type Scalar = f64;
+    const UNIT: f64 = 4.0 * f64::EPSILON;
+    #[inline(always)]
+    fn splat(s: f64) -> Self {
+        V([s; L])
+    }
+    #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        V([v; L])
+    }
+    #[inline(always)]
+    fn set_lane(&mut self, l: usize, s: f64) {
+        self.0[l] = s;
+    }
+    #[inline(always)]
+    fn hi(&self) -> V<L> {
+        *self
+    }
+    #[inline(always)]
+    fn add(self, o: Self) -> Self {
+        self + o
+    }
+    #[inline(always)]
+    fn sub(self, o: Self) -> Self {
+        self - o
+    }
+    #[inline(always)]
+    fn mul(self, o: Self) -> Self {
+        self * o
+    }
+    #[inline(always)]
+    fn sqr(self) -> Self {
+        self * self
+    }
+    #[inline(always)]
+    fn twice(self) -> Self {
+        self + self
+    }
+    #[inline(always)]
+    fn neg(self) -> Self {
+        -self
+    }
+    #[inline(always)]
+    fn abs(self) -> Self {
+        self.map(f64::abs)
+    }
 }
 
 /// Double-double en voies : mêmes opérations que `perturbation::dd`.

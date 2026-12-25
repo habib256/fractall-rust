@@ -640,7 +640,7 @@ fn iterate_pixel_unified_single_phase(
 
     // Point initial pour orbit traps.
     if let Some(ref mut od) = orbit_data {
-        od.add_point(ref_orbit.z_ref_f64[0] + delta, 0);
+        od.start(ref_orbit.z_ref_f64[0] + delta, options.is_julia);
     }
 
     while c.keep_iterating(iteration_max)
@@ -776,7 +776,7 @@ fn iterate_pixel_unified_single_phase(
             } else {
                 ref_orbit.z_ref_f64[ref_len - 1]
             };
-            od.add_point(z_m_new + delta, c.n());
+            od.add_point(z_m_new + delta);
         }
 
         // Rebase F3 (ddelta inchangé par rebase : δ_new = Z+δ, d(Z+δ)/d(dc) = d(δ)/d(dc)).

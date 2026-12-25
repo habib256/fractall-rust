@@ -28,6 +28,11 @@ fn palette_color(
     orbit: Option<&OrbitData>,
     distance: Option<f64>,
 ) -> (u8, u8, u8) {
+    // Distance au bord en fraction de VUE, pas en unités du plan : les courbes de
+    // couleur couvrent quatre décades et saturaient dès ×10⁴ (les trois modes
+    // Distance ne montraient plus que les itérations). Inchangé à la
+    // hauteur par défaut (3).
+    let distance = distance.map(|d| d * view_scale(params));
     color_for_pixel_with_lut(
         iter,
         z,
@@ -42,6 +47,37 @@ fn palette_color(
         params.channels.enable_interior_detection,
         lut,
     )
+}
+
+/// Facteur unités du plan → tiers de hauteur de vue (1 au cadrage par défaut).
+/// La HAUTEUR : c'est elle qu'un redimensionnement conserve. Au-delà de 1e308
+/// le span f64 est nul et les distances aussi : pas d'échelle.
+fn view_scale(params: &FractalParams) -> f64 {
+    let scale = 3.0 / params.span_y;
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
+/// Lumière (0,35 à 1,25) reçue par le pixel `idx`, éclairé d'en haut à gauche :
+/// le relief monte avec la distance au bord puis s'aplatit, de sorte que chaque
+/// filament est une vallée. `scale` met les distances en tiers de vue, `step`
+/// est la taille d'un pixel dans cette unité.
+fn relief_light(distances: &[f64], scale: f64, idx: usize, w: usize, h: usize, step: f64) -> f64 {
+    /// Distance où la pente est divisée par quatre.
+    const FLAT: f64 = 0.15;
+    let (x, y) = (idx % w, idx / w);
+    let height = |x: usize, y: usize| {
+        let d = distances[y * w + x] * scale;
+        if d.is_finite() && d > 0.0 { d * FLAT / (d + FLAT) } else { 0.0 }
+    };
+    let (x0, x1) = (x.saturating_sub(1), (x + 1).min(w - 1));
+    let (y0, y1) = (y.saturating_sub(1), (y + 1).min(h - 1));
+    let slope = |a: f64, b: f64, n: usize| if n > 0 { (b - a) / (n as f64 * step) } else { 0.0 };
+    let sx = slope(height(x0, y), height(x1, y), x1 - x0);
+    let sy = slope(height(x, y0), height(x, y1), y1 - y0);
+    // Normale (−sx, −sy, 1) ; lumière (−1, −1, 1,4), ligne 0 en haut.
+    const L: [f64; 2] = [0.502, 0.703];
+    let lambert = ((sx + sy) * L[0] + L[1]) / (1.0 + sx * sx + sy * sy).sqrt();
+    0.35 + 0.9 * lambert.max(0.0)
 }
 
 fn curve_colors(params: &FractalParams, lut: Option<&PaletteLut>) -> [(u8, u8, u8); 2] {
@@ -115,6 +151,9 @@ pub fn colorize_buffers(
         });
     }
 
+    let relief = params.color.out_coloring_mode == crate::fractal::OutColoringMode::Distance3D
+        && distances.len() == w * h;
+    let distances_in_view = view_scale(params);
     colorize_rows(w, h, iterations, zs, |idx, iter, z| {
         if is_nebulabrot {
             color_for_nebulabrot_pixel(iter, z)
@@ -123,7 +162,13 @@ pub fn colorize_buffers(
         } else {
             let orbit = orbits.get(idx).and_then(|o| o.as_ref());
             let distance = distances.get(idx).copied().filter(|d| d.is_finite());
-            palette_color(params, lut.as_deref(), iter, z, orbit, distance)
+            let rgb = palette_color(params, lut.as_deref(), iter, z, orbit, distance);
+            if !relief || distance.is_none() || iter >= params.iteration_max {
+                return rgb;
+            }
+            let light = relief_light(distances, distances_in_view, idx, w, h, 3.0 / h as f64);
+            let shade = |c: u8| (f64::from(c) * light).round().min(255.0) as u8;
+            (shade(rgb.0), shade(rgb.1), shade(rgb.2))
         }
     })
 }
@@ -664,7 +709,7 @@ mod tests {
         ];
         let distances = [0.02, 0.2, f64::NAN, 0.04];
         let mut orbit = OrbitData::new(OrbitTrapType::Point);
-        orbit.add_point(Complex64::new(0.3, 0.8), 1);
+        orbit.add_point(Complex64::new(0.3, 0.8));
         let orbits = [Some(orbit)];
         for kind in [FractalType::VonKoch, FractalType::Dragon] {
             let mut params = default_params_for_type(kind, 48, 32);
@@ -797,6 +842,48 @@ mod tests {
     /// lui la colorisation retombe SILENCIEUSEMENT sur Smooth — c'est ce que
     /// faisait le CLI (et `--from-map`, et le pipeline vidéo) alors que le
     /// dispatcher produisait bien les distances.
+    #[test]
+    fn distance_modes_look_the_same_at_every_zoom() {
+        use crate::fractal::OutColoringMode::*;
+        let (iterations, zs) = (vec![10u32; 6], vec![Complex64::new(3.0, 4.0); 6]);
+        let shape = [3.0, 0.8, 0.1, 1e-2, 1e-3, 1e-4];
+        for mode in [Distance, DistanceAO, Distance3D] {
+            let image = |zoom: f64| {
+                let mut p = crate::fractal::default_params_for_type(FractalType::Mandelbrot, 6, 1);
+                p.color.out_coloring_mode = mode;
+                (p.span_x, p.span_y) = (4.0 / zoom, 4.0 / zoom / 6.0);
+                let distances = shape.map(|d| d / zoom);
+                colorize_buffers(&p, &iterations, &zs, &distances, &[], 6, 1)
+            };
+            let home = image(1.0);
+            assert!(home.chunks(3).any(|c| c != &home[..3]), "{mode:?} : image unie");
+            for k in [20, 60, 200] {
+                assert_eq!(image(2f64.powi(k)), home, "{mode:?} 2^{k}");
+            }
+            // Fenêtre élargie : la hauteur de vue est conservée, les teintes aussi.
+            let mut p = crate::fractal::default_params_for_type(FractalType::Mandelbrot, 6, 1);
+            p.color.out_coloring_mode = mode;
+            (p.span_x, p.span_y) = (9.0, 4.0 / 6.0);
+            assert_eq!(colorize_buffers(&p, &iterations, &zs, &shape, &[], 6, 1), home);
+        }
+    }
+
+    /// Une bosse éclairée d'en haut à gauche : versant nord-ouest clair, versant
+    /// sud-est sombre, sommet entre les deux ; tuile ou bord, jamais hors plage.
+    #[test]
+    fn relief_is_lit_from_the_top_left() {
+        let (w, h) = (9usize, 9usize);
+        let bump: Vec<f64> = (0..w * h)
+            .map(|i| 0.5 - 0.05 * ((i % w) as f64 - 4.0).hypot((i / w) as f64 - 4.0))
+            .collect();
+        let light = |x: usize, y: usize| relief_light(&bump, 1.0, y * w + x, w, h, 0.05);
+        assert!(light(2, 2) > light(4, 4) && light(4, 4) > light(6, 6));
+        for i in 0..w * h {
+            assert!((0.35..=1.25).contains(&relief_light(&bump, 1.0, i, w, h, 1e-12)));
+        }
+        assert!(relief_light(&[f64::INFINITY], 1.0, 0, 1, 1, 0.1).is_finite());
+    }
+
     #[test]
     fn distance_channel_changes_distance_mode_output() {
         let (w, h) = (16u32, 8u32);
