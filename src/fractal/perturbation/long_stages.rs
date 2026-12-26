@@ -119,14 +119,41 @@ struct Need {
 /// pixel, passage GMP final compris.
 fn cheapest_plan(map: Map, needs: &[Need], widths: &[usize]) -> (Vec<usize>, f64) {
     let mut best = (Vec::new(), f64::INFINITY);
-    for mask in (0..1u32 << widths.len()).filter(|m| m.count_ones() <= MAX_PASSES) {
-        let plan: Vec<usize> = (0..widths.len()).filter(|k| mask >> k & 1 == 1).map(|k| widths[k]).collect();
+    for plan in all_plans(widths) {
         let cost: f64 = needs.iter().map(|p| pixel_cost(map, p, &plan)).sum();
         if cost < best.1 {
             best = (plan, cost);
         }
     }
     (best.0, best.1 / needs.len().max(1) as f64)
+}
+
+fn all_plans(widths: &[usize]) -> impl Iterator<Item = Vec<usize>> + '_ {
+    let masks = (0..1u32 << widths.len()).filter(|m| m.count_ones() <= MAX_PASSES);
+    masks.map(|mask| (0..widths.len()).filter(|k| mask >> k & 1 == 1).map(|k| widths[k]).collect())
+}
+
+/// Quand tout ne tient pas dans `budget` (par pixel de l'échantillon, au total) :
+/// la suite qui garantit le plus de pixels, la moins chère à égalité.
+fn widest_reach(map: Map, needs: &[Need], widths: &[usize], budget: f64) -> Vec<usize> {
+    let mut best = (Vec::new(), 0, f64::INFINITY);
+    for mut plan in all_plans(widths) {
+        let (mut spent, mut kept, mut run) = (0.0, 0, 0);
+        for &w in &plan {
+            let missing = needs.iter().filter(|p| run == 0 || p.digits > plan[run - 1] as f64);
+            let cost: f64 = missing.map(|p| orbit_cost(map, p.n, p.digits, w as f64)).sum();
+            if spent + cost > budget {
+                break;
+            }
+            (spent, run) = (spent + cost, run + 1);
+            kept = needs.iter().filter(|p| p.digits <= w as f64).count();
+        }
+        if kept > best.1 || (kept == best.1 && spent < best.2) {
+            plan.truncate(run);
+            best = (plan, kept, spent);
+        }
+    }
+    best.0
 }
 
 fn pixel_cost(map: Map, p: &Need, plan: &[usize]) -> f64 {
@@ -265,13 +292,16 @@ pub(crate) fn long_stages(params: &FractalParams, map: Map, flagged: Vec<usize>,
     if rest.is_empty() {
         return (fixed, rest);
     }
-    let (plan, mean) = cheapest_plan(map, &needs, &widths);
+    let (mut plan, mean) = cheapest_plan(map, &needs, &widths);
     let total = mean * rest.len() as f64;
     work::report(total);
     // Budget : les largeurs qui tiennent, dans l'ordre — donc les pixels les
     // moins chers d'abord.
     let mut left = work::frame_budget();
     let scale = rest.len() as f64 / needs.len() as f64;
+    if total > left {
+        plan = widest_reach(map, &needs, &widths, left / scale);
+    }
     if perf_enabled() {
         eprintln!(
             "[DIRECT-LONG] px={} bits/iter={:.3} plan={plan:?} work={:.3e} budget={left:.1e}",

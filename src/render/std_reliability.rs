@@ -179,7 +179,7 @@ pub fn correct_std_pixels(
     iterations: &mut [u32],
     zs: &mut [Complex64],
 ) -> Option<usize> {
-    correct_std_pixels_cached(params, correction, cancel, flagged, iterations, zs, None)
+    correct_std_pixels_cached(params, correction, cancel, flagged, iterations, zs, None, None)
 }
 
 /// [`correct_std_pixels`] avec le cache d'orbite du dispatcher : la référence
@@ -197,6 +197,8 @@ pub fn correct_std_pixels_cached(
     iterations: &mut [u32],
     zs: &mut [Complex64],
     orbit_cache: Option<&mut Option<Arc<ReferenceOrbitCache>>>,
+    // Reçoit les pixels laissés à leur valeur d'entrée.
+    left_out: Option<&mut Vec<usize>>,
 ) -> Option<usize> {
     if flagged.is_empty() {
         return Some(0);
@@ -276,6 +278,11 @@ pub fn correct_std_pixels_cached(
         return None;
     }
     let n = fixed.len();
+    if let Some(left_out) = left_out {
+        let mut done = vec![false; n_pixels];
+        fixed.iter().for_each(|f| done[f.0] = true);
+        left_out.extend(flagged.iter().filter(|&&i| !done[i]));
+    }
     for (idx, it, z) in fixed {
         iterations[idx] = it;
         zs[idx] = z;

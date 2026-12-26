@@ -171,3 +171,30 @@ fn pixels_exactly_on_a_branch_axis_match_gmp() {
         assert!(!r[0].reliable, "{ty:?} : signe deviné");
     }
 }
+
+/// Hors budget, la suite choisie garantit autant de pixels que possible.
+#[test]
+fn over_budget_plans_keep_the_most_pixels() {
+    let map = Map::Phases(&[]);
+    let needs: Vec<Need> = (1..=60).map(|k| Need { n: 60.0 * k as f64, digits: 3.0 * k as f64 }).collect();
+    let (full, mean) = cheapest_plan(map, &needs, &WIDTHS);
+    let spend = |plan: &[usize], budget: f64| {
+        let (mut left, mut kept, mut from) = (budget, 0, 0.0);
+        for &w in plan {
+            let cost: f64 =
+                needs.iter().filter(|p| p.digits > from).map(|p| orbit_cost(map, p.n, p.digits, w as f64)).sum();
+            if cost > left {
+                break;
+            }
+            (left, from) = (left - cost, w as f64);
+            kept = needs.iter().filter(|p| p.digits <= from).count();
+        }
+        kept
+    };
+    for share in [0.05, 0.2, 0.5, 0.8] {
+        let budget = share * mean * needs.len() as f64;
+        let plan = widest_reach(map, &needs, &WIDTHS, budget);
+        let (kept, before) = (spend(&plan, budget), spend(&full, budget));
+        assert!(kept >= before && kept > 0, "{share}: {plan:?} {kept} {before}");
+    }
+}

@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -391,6 +392,43 @@ fn std_batch_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("FRACTALL_STD_BATCH").as_deref() != Ok("0"))
 }
 
+/// Résultats f64 d'un pixel sur [`Coarse::STEP`]², à la place de tous : presque
+/// tous sont faux, la correction les referait.
+struct Coarse {
+    wide: usize,
+    pixels: Vec<(u32, Complex64)>,
+}
+
+impl Coarse {
+    const STEP: usize = 16;
+    /// Part de pixels signalés à partir de laquelle l'étage f64 est sauté. Les
+    /// étages qui suivent coûtent jusqu'à dix fois plus par pixel.
+    const USELESS: f64 = 0.9;
+
+    /// `None` : l'étage f64 sert. `iterate` : compte, `z`, « non fiable ».
+    fn instead_of_f64(
+        width: usize,
+        height: usize,
+        iterate: impl Fn(&[(usize, usize)]) -> Vec<(u32, Complex64, bool)> + Sync,
+    ) -> Option<Self> {
+        if width * height < 128 * Self::STEP * Self::STEP {
+            return None;
+        }
+        let (wide, high) = (width.div_ceil(Self::STEP), height.div_ceil(Self::STEP));
+        let mid = |k: usize, n: usize| (k * Self::STEP + Self::STEP / 2).min(n - 1);
+        let cells: Vec<_> = (0..wide * high).map(|k| (mid(k % wide, width), mid(k / wide, height))).collect();
+        let all: Vec<_> = cells.par_chunks(64).flat_map_iter(&iterate).collect();
+        let wrong = all.iter().filter(|r| r.2).count();
+        (wrong as f64 >= Self::USELESS * all.len() as f64)
+            .then(|| Coarse { wide, pixels: all.into_iter().map(|r| (r.0, r.1)).collect() })
+    }
+
+    /// Valeur provisoire du pixel : celle de son carreau.
+    fn at(&self, i: usize, j: usize) -> (u32, Complex64) {
+        self.pixels[j / Self::STEP * self.wide + i / Self::STEP]
+    }
+}
+
 /// Itère un lot de points par le noyau en voies : compte, `z`, « non fiable ».
 fn iterate_lot(
     params: &FractalParams,
@@ -488,11 +526,43 @@ fn render_escape_time_f64_cancellable_with_reuse(
     let interior_map = interior::Map::of(params)
         .filter(|_| batch_phase.is_some() && params.iteration_max >= interior::MIN_ITERATIONS && interior::enabled());
 
+    // Point f64 d'un pixel (plan compris) et erreur de la transformation de plan.
+    let point_of = |i: usize, j: usize| {
+        // AA par pixel (décorrélé) : prioritaire sur l'offset uniforme.
+        let (jx, jy) = match aa_jit {
+            Some((k, scale)) => crate::fractal::jitter::pixel_offset(img_w, i, j, k, scale),
+            None => (aa_dx, aa_dy),
+        };
+        let dx = ((i as f64 + 0.5 + jx) / params.width as f64 - 0.5) * params.span_x;
+        let dy = ((j as f64 + 0.5 + jy) / params.height as f64 - 0.5) * params.span_y;
+        let (dx, dy) = match rot {
+            Some((a, b, c, d)) => (a * dx + b * dy, c * dx + d * dy),
+            None => (dx, dy),
+        };
+        let at = Complex64::new(params.center_x + dx, params.center_y + dy);
+        let err = if tracks_plane { crate::render::std_reliability::plane_error(params.plane_transform, at) } else { 0.0 };
+        (params.plane_transform.transform(at), err)
+    };
+    // Itère des pixels par lots ; les erreurs de plan ne sont lues que suivies.
+    let iterate_cells = |cells: &[(usize, usize)]| {
+        let (points, errors): (Vec<_>, Vec<_>) = cells.iter().map(|&(i, j)| point_of(i, j)).unzip();
+        let errors = if tracks_plane { &errors[..] } else { &[] };
+        match batch_phase.as_ref() {
+            Some(phase) => iterate_lot(params, phase, is_julia, tracking.is_some(), &points, errors, params.iteration_max),
+            None => crate::render::scalar_batch::iterate(params, &points, errors),
+        }
+    };
+    let corrected_directly = scalar_track == Some(true)
+        || matches!(tracking, Some((crate::render::std_reliability::StdCorrection::GmpCapped, true)));
+    let sink = tiles.and_then(|t| t.sink);
+    let coarse = (batched && corrected_directly && xaos.is_none() && reuse.is_none() && sink.is_none())
+        .then(|| Coarse::instead_of_f64(width, height, iterate_cells))
+        .flatten();
+
     // G10.5 : file de tuiles priorité-centre (curseur en GUI). Les buffers
     // sont découpés en segments disjoints par tuile ; l'ordre d'exécution ne
     // change pas les valeurs (pixels indépendants).
     let priority = tiles.map(|t| t.priority).unwrap_or((0.5, 0.5));
-    let sink = tiles.and_then(|t| t.sink);
     let grid = TileGrid::new(width, height, priority);
     let it_g = grid.split(&mut iterations);
     let zs_g = grid.split(&mut zs);
@@ -512,6 +582,17 @@ fn render_escape_time_f64_cancellable_with_reuse(
         tiles::run_prioritized(&grid.order, &slots, cancel.as_ref(), &|id, tile_bufs| {
             let (mut it_rows, mut z_rows, mut orb_rows, mut dist_rows) = tile_bufs;
             let (x0, y0, tw, th) = grid.rect(id);
+            if let Some(coarse) = &coarse {
+                for dj in 0..th {
+                    for di in 0..tw {
+                        (it_rows[dj][di], z_rows[dj][di]) = coarse.at(x0 + di, y0 + dj);
+                    }
+                }
+                if let Some(report) = tiles.and_then(|t| t.progress) {
+                    report(tw * th);
+                }
+                return;
+            }
             // Points de la tuile à itérer par lot + leur case (ligne, colonne).
             let mut batch_points: Vec<Complex64> = Vec::new();
             let mut batch_cells: Vec<(u32, u32)> = Vec::new();
@@ -524,8 +605,6 @@ fn render_escape_time_f64_cancellable_with_reuse(
             }
             for dj in 0..th {
                 let j = y0 + dj;
-                let y_ratio = (j as f64 + 0.5 + aa_dy) / params.height as f64;
-                let dy = (y_ratio - 0.5) * params.span_y;
                 let iter_row = &mut it_rows[dj];
                 let z_row = &mut z_rows[dj];
                 let mut orbit_row = orb_rows.get_mut(dj);
@@ -557,28 +636,10 @@ fn render_escape_time_f64_cancellable_with_reuse(
                             }
                         }
                     }
-                    // AA par pixel : recompute dx ET dy avec l'offset décorrélé du
-                    // pixel (jy dépend de i aussi → ne peut être sorti de la boucle).
-                    let (dx, dy) = if let Some((k, scale)) = aa_jit {
-                        let (jx, jy) = crate::fractal::jitter::pixel_offset(img_w, i, j, k, scale);
-                        let xr = (i as f64 + 0.5 + jx) / params.width as f64;
-                        let yr = (j as f64 + 0.5 + jy) / params.height as f64;
-                        ((xr - 0.5) * params.span_x, (yr - 0.5) * params.span_y)
-                    } else {
-                        let x_ratio = (i as f64 + 0.5 + aa_dx) / params.width as f64;
-                        ((x_ratio - 0.5) * params.span_x, dy)
-                    };
-                    let (dx_r, dy_r) = match rot {
-                        Some((a, b, c, d)) => (a * dx + b * dy, c * dx + d * dy),
-                        None => (dx, dy),
-                    };
-                    let z_pixel = Complex64::new(params.center_x + dx_r, params.center_y + dy_r);
-                    let mut plane_err = 0.0;
+                    let (z_pixel, plane_err) = point_of(i, j);
                     if tracks_plane {
-                        plane_err = crate::render::std_reliability::plane_error(params.plane_transform, z_pixel);
                         batch_err.push(plane_err);
                     }
-                    let z_pixel = params.plane_transform.transform(z_pixel);
                     if batched {
                         batch_points.push(z_pixel);
                         batch_cells.push((dj as u32, di as u32));
@@ -679,6 +740,10 @@ fn render_escape_time_f64_cancellable_with_reuse(
     if !completed {
         None
     } else {
+        if coarse.is_some() {
+            *flagged_all.lock().unwrap_or_else(|e| e.into_inner()) = (0..n).collect();
+        }
+        let mut left_out = Vec::new();
         if let Some(escalate) = scalar_track {
             let mut flagged = std::mem::take(&mut *flagged_all.lock().unwrap_or_else(|e| e.into_inner()));
             flagged.sort_unstable();
@@ -689,6 +754,7 @@ fn render_escape_time_f64_cancellable_with_reuse(
                     &flagged,
                     &mut iterations,
                     &mut zs,
+                    coarse.is_some().then_some(&mut left_out),
                 )?;
             } else if perf_enabled() {
                 eprintln!(
@@ -710,6 +776,7 @@ fn render_escape_time_f64_cancellable_with_reuse(
                     &mut iterations,
                     &mut zs,
                     orbit_cache,
+                    coarse.is_some().then_some(&mut left_out),
                 )?;
             } else if perf_enabled() {
                 eprintln!(
@@ -718,6 +785,14 @@ fn render_escape_time_f64_cancellable_with_reuse(
                     100.0 * flagged.len() as f64 / n.max(1) as f64
                 );
             }
+        }
+        // Pixels qu'aucun étage n'a garantis : leur valeur f64, due après tout.
+        let late: Vec<_> = left_out
+            .par_chunks(256)
+            .map(|px| iterate_cells(&px.iter().map(|&i| (i % width, i / width)).collect::<Vec<_>>()))
+            .collect();
+        for (&i, (it, z, _)) in left_out.iter().zip(late.iter().flatten()) {
+            (iterations[i], zs[i]) = (*it, *z);
         }
         if perf_enabled() {
             let dt = t_render.elapsed();
@@ -1203,6 +1278,23 @@ mod tests {
         for mode in [OutColoringMode::OrbitTraps, OutColoringMode::Wings] {
             p.color.out_coloring_mode = mode;
             assert_eq!(colorize_output(&p, &full).unwrap(), colorize_output(&p, &reduced).unwrap());
+        }
+    }
+
+    /// Bord où le f64 est faux presque partout : l'étage sauté ne change aucun
+    /// compte (un flux de tuiles, lui, le garde).
+    #[test]
+    fn skipping_the_f64_stage_changes_no_count() {
+        use crate::fractal::{default_params_for_type, FractalType};
+        for (ft, x, y) in [(FractalType::BurningShip, -0.857635498046875, -0.591802978515625), (FractalType::Multibrot, -0.484954833984375, -0.594500732421875)] {
+            let mut p = default_params_for_type(ft, 256, 144);
+            (p.center_x, p.center_y, p.span_x, p.span_y) = (x, y, 4e-9, 2.25e-9);
+            p.iteration_max = 1200;
+            let sink = |_: TileUpdate| {};
+            let opts = TileOpts { progress: None, priority: (0.5, 0.5), sink: Some(&sink) };
+            let (skipped, kept) = (render_with_tiles(&p, None), render_with_tiles(&p, Some(&opts)));
+            assert!(skipped.iterations.iter().filter(|&&n| n < 1200).count() > 1000, "{ft:?}");
+            assert_eq!(skipped.iterations, kept.iterations, "{ft:?}");
         }
     }
 

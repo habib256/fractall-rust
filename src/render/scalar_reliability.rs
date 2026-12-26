@@ -1421,6 +1421,8 @@ pub fn correct(
     flagged: &[usize],
     iterations: &mut [u32],
     zs: &mut [Complex64],
+    // Reçoit les pixels laissés à leur valeur d'entrée.
+    left_out: Option<&mut Vec<usize>>,
 ) -> Option<()> {
     if flagged.is_empty() {
         return Some(());
@@ -1490,6 +1492,9 @@ pub fn correct(
                 100.0 * rest.len() as f64 / iterations.len().max(1) as f64,
                 params.fractal_type
             );
+            if let Some(left_out) = left_out {
+                left_out.extend(rest);
+            }
             return Some(());
         }
     }
@@ -1573,13 +1578,15 @@ pub fn correct(
         } else {
             params
         };
-        crate::render::std_reliability::correct_std_pixels(
+        crate::render::std_reliability::correct_std_pixels_cached(
             gmp_params,
             crate::render::std_reliability::StdCorrection::GmpCapped,
             cancel,
             &rest,
             iterations,
             zs,
+            None,
+            left_out,
         )?;
     }
     Some(())
@@ -2959,7 +2966,7 @@ mod tests {
         p.engine.precision_bits = 64;
         let n = (w * h) as usize;
         let (mut it, mut zs) = (vec![0u32; n], vec![Complex64::new(0.0, 0.0); n]);
-        correct(&p, &AtomicBool::new(false), &[161], &mut it, &mut zs).unwrap();
+        correct(&p, &AtomicBool::new(false), &[161], &mut it, &mut zs, None).unwrap();
         assert_eq!(it[161], 1492, "pixel au-delà du dd mal arbitré par le GMP");
     }
 
