@@ -177,10 +177,22 @@ const FIRST_ON_GPU: usize = 9;
 /// Premier étage (224 bits) sur la carte graphique, À LA PLACE des étages courts
 /// du processeur (double-double et suivants) : elle y va vingt fois plus vite.
 /// `None` : pas de carte, vue trop profonde, ou trop peu de travail.
-pub(crate) fn first_on_gpu(params: &FractalParams, map: Map, flagged: &[usize], cancel: &AtomicBool) -> Option<Out> {
+/// `counts` : comptes f64 de l'image, pour estimer ce travail.
+pub(crate) fn first_on_gpu(
+    params: &FractalParams,
+    map: Map,
+    flagged: &[usize],
+    counts: Option<&[u32]>,
+    cancel: &AtomicBool,
+) -> Option<Out> {
     let w = FIRST_ON_GPU;
     let fits = direct_stage_fits(params, fx::frac_bits(w) as f64) && map.supported(params.bailout);
-    if !fits || !gpu::worth(map, w, most_work(params, map, w, flagged.len())) {
+    // Les comptes f64 sont faux un à un, justes en moyenne.
+    let work = match counts {
+        Some(n) => flagged.iter().map(|&i| n[i] as f64).sum::<f64>() * step_cost(map, w as f64),
+        None => most_work(params, map, w, flagged.len()),
+    };
+    if !fits || !gpu::worth(map, w, work) {
         return None;
     }
     let ctx = Job::new(params, map);

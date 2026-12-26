@@ -46,7 +46,7 @@ use crate::fractal::bytecode::Phase;
 use crate::fractal::gmp::{complex_from_xy, complex_to_complex64, iterate_formula_mpc, iterate_point_mpc, MpcParams};
 use crate::fractal::perturbation::{
     compute_perturbation_precision_bits, direct_dd_phases, direct_fixed_applies, direct_point, direct_stage_fits, direct_stages,
-    effective_pixel_size, perf_enabled, recompute_pixels_cpu, DcGmpContext, SHALLOW_DD_PIXEL,
+    effective_pixel_size, perf_enabled, recompute_pixels_with, DcGmpContext, SHALLOW_DD_PIXEL,
 };
 use crate::fractal::perturbation::ReferenceOrbitCache;
 use crate::fractal::{FractalParams, FractalType, PlaneTransform};
@@ -231,7 +231,7 @@ pub fn correct_std_pixels_cached(
                     if hit { "hit" } else { "miss" }
                 );
             }
-            recompute_pixels_cpu(&orbit_params, &cache, flagged)
+            recompute_pixels_with(&orbit_params, &cache, flagged, Some(iterations))
         }
         StdCorrection::GmpCapped => {
             let ctx = GmpPointContext::new(params);
@@ -248,7 +248,7 @@ pub fn correct_std_pixels_cached(
                 Some(phase) => {
                     fixed_point = direct_fixed_applies(params, &phase);
                     no_stage &= !fixed_point && !direct_stage_fits(params, 212.0);
-                    direct_stages(params, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, flagged, Some((iterations, zs)), cancel)
+                    direct_stages(params, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, flagged, Some((iterations, zs)), Some(iterations), cancel)
                 }
                 None => (Vec::new(), flagged.to_vec()),
             };

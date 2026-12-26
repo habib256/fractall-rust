@@ -1441,7 +1441,7 @@ pub fn correct(
     };
     // La carte graphique d'abord, si elle sert ce type et ce travail : 224 bits en
     // virgule fixe à la place du double-double.
-    let on_gpu = fixed_map(params).and_then(|map| first_on_gpu(params, map, flagged, cancel));
+    let on_gpu = fixed_map(params).and_then(|map| first_on_gpu(params, map, flagged, Some(&iterations[..]), cancel));
     let (done, mut rest) = on_gpu.unwrap_or_else(|| {
         // Point exact de chaque pixel (centre HP + dc en GMP), arrondi en dd.
         let points: Vec<(Dd, Dd)> = direct_points(params, &cx, &cy, &dc_ctx, flagged, dd_from_gmp);

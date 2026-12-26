@@ -543,6 +543,8 @@ pub(crate) fn direct_stages(
     dc_ctx: &DcGmpContext,
     flagged: &[usize],
     current: Option<(&[u32], &[Complex64])>,
+    // Comptes f64 de l'image, s'ils sont connus : estiment le travail.
+    counts: Option<&[u32]>,
     cancel: &AtomicBool,
 ) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
     use crate::fractal::bytecode::{direct_dd, trapping::Rule};
@@ -553,7 +555,7 @@ pub(crate) fn direct_stages(
     let flagged = &flagged[..];
     if direct_dd::direct_qd_enabled() && direct_fixed_applies(params, phase) {
         let map = crate::fractal::bytecode::direct_fixed::Map::Phases(phase);
-        if let Some((mut fixed, rest)) = long_stages::first_on_gpu(params, map, flagged, cancel) {
+        if let Some((mut fixed, rest)) = long_stages::first_on_gpu(params, map, flagged, counts, cancel) {
             let (more, rest) = long_stages::long_stages(params, map, rest, cancel);
             fixed.extend(more);
             fixed.extend(bounded);
@@ -627,7 +629,7 @@ fn settle_circle_pixels(
     let cx = parse(&params.center_x_hp, params.center_x);
     let cy = parse(&params.center_y_hp, params.center_y);
     let dc_ctx = DcGmpContext::new(params, prec);
-    let (fixed, _) = direct_stages(params, &phase, &cx, &cy, &dc_ctx, &at, None, cancel);
+    let (fixed, _) = direct_stages(params, &phase, &cx, &cy, &dc_ctx, &at, None, None, cancel);
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
@@ -883,6 +885,16 @@ pub fn recompute_pixels_cpu(
     cache: &ReferenceOrbitCache,
     indices: &[usize],
 ) -> Vec<(usize, u32, Complex64)> {
+    recompute_pixels_with(params, cache, indices, None)
+}
+
+/// [`recompute_pixels_cpu`] ; `counts` : comptes f64 de l'image, s'ils existent.
+pub(crate) fn recompute_pixels_with(
+    params: &FractalParams,
+    cache: &ReferenceOrbitCache,
+    indices: &[usize],
+    counts: Option<&[u32]>,
+) -> Vec<(usize, u32, Complex64)> {
     // Mêmes plafonds que le rendu plein cadre (sinon les pixels corrigés
     // sortent à `max_perturb_iterations` = 1024, cf. `with_uncapped_perturb_limits`).
     let params = &with_uncapped_perturb_limits(params);
@@ -1030,7 +1042,7 @@ pub fn recompute_pixels_cpu(
         // itération que le GMP ; un pixel qu'ils ne garantissent pas garde le
         // chemin GMP (cf. `bytecode::direct_dd`).
         if let Some(phase) = direct_dd_phase(params, shallow_direct) {
-            let (fixed, rest) = direct_stages(params, &phase, &cx, &cy, &dc_ctx, &escalate, None, &NEVER_CANCELLED);
+            let (fixed, rest) = direct_stages(params, &phase, &cx, &cy, &dc_ctx, &escalate, None, counts, &NEVER_CANCELLED);
             out.extend(fixed);
             escalate = rest;
         }
@@ -2206,7 +2218,7 @@ pub fn render_perturbation_with_cache(
                     let cy = parse(&params.center_y_hp, params.center_y);
                     let dc_ctx = DcGmpContext::new(params, prec);
                     let (fixed, rest) =
-                        direct_stages(params, &phase, &cx, &cy, &dc_ctx, &unreliable_indices, Some((&iterations, &zs)), cancel);
+                        direct_stages(params, &phase, &cx, &cy, &dc_ctx, &unreliable_indices, Some((&iterations, &zs)), Some(&iterations), cancel);
                     if cancel.load(Ordering::Relaxed) {
                         return None;
                     }

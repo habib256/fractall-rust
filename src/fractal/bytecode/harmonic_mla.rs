@@ -1013,7 +1013,9 @@ fn iterate_pixel_harmonic_mla_impl<O: HarmonicObserver>(
                     // Réf épuisée (centre escape-time) : même contrat que le
                     // path BLA — flag + break, le caller route `glitched` →
                     // GMP/pixel.
-                    ref_exhausted_flag = true;
+                    // Un pixel au plafond pile sur le dernier point a fini (même
+                    // garde que `pixel_loop` : sinon frame dd entière pour rien).
+                    ref_exhausted_flag = i < iteration_max;
                     z_abs = z_after + dz;
                     break 'render;
                 }

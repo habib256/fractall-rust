@@ -1100,7 +1100,7 @@ mod tests {
 
     /// Rendu de sonde au plafond `4·cap` avec la carte de reprise des pixels
     /// évadés sous `cap` == rendu complet au plafond `4·cap`, au bit près
-    /// (itérations ET z final), et seuls les pixels plafonnés sont calculés.
+    /// (itérations, et z final des évadés), et seuls les pixels plafonnés sont calculés.
     fn assert_incremental_round_is_exact(params: &FractalParams, cap: u32) {
         let cancel = Arc::new(AtomicBool::new(false));
         let (w, h) = probe_dimensions(params.width, params.height, 1024);
@@ -1123,7 +1123,9 @@ mod tests {
             .zs
             .iter()
             .zip(&fresh.zs)
-            .all(|(a, b)| a.re.to_bits() == b.re.to_bits() && a.im.to_bits() == b.im.to_bits());
+            .zip(&fresh.iterations)
+            // Au plafond, un point prouvé intérieur rend un point de son cycle.
+            .all(|((a, b), &n)| n == high.iteration_max || (a.re.to_bits(), a.im.to_bits()) == (b.re.to_bits(), b.im.to_bits()));
         assert!(zs_equal, "z final");
     }
 

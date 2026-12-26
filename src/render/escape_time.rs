@@ -391,6 +391,30 @@ fn std_batch_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("FRACTALL_STD_BATCH").as_deref() != Ok("0"))
 }
 
+/// Itère un lot de points par le noyau en voies : compte, `z`, « non fiable ».
+fn iterate_lot(
+    params: &FractalParams,
+    phase: &[crate::fractal::bytecode::Phase],
+    is_julia: bool,
+    tracked: bool,
+    points: &[Complex64],
+    errors: &[f64],
+    cap: u32,
+) -> Vec<(u32, Complex64, bool)> {
+    use crate::fractal::bytecode::interp_batch as lanes;
+    let n = points.len();
+    let (mut it, mut z, mut bad) = (vec![0u32; n], vec![Complex64::new(0.0, 0.0); n], vec![false; n]);
+    let (seed, bailout) = (params.seed, params.bailout);
+    if tracked {
+        lanes::iterate_bytecode_f64_batch_tracked(
+            phase, points, seed, is_julia, cap, bailout, &mut it, &mut z, &mut bad, errors,
+        );
+    } else {
+        lanes::iterate_bytecode_f64_batch(phase, points, seed, is_julia, cap, bailout, &mut it, &mut z);
+    }
+    it.into_iter().zip(z).zip(bad).map(|((it, z), bad)| (it, z, bad)).collect()
+}
+
 fn render_escape_time_f64_cancellable_with_reuse(
     params: &FractalParams,
     cancel: &Arc<AtomicBool>,
@@ -459,6 +483,10 @@ fn render_escape_time_f64_cancellable_with_reuse(
     // formule compilée une fois aussi.
     let scalar_formula = standard_formula(params);
     let is_julia = crate::fractal::bytecode::Formula::is_julia_for(params.fractal_type);
+    // Points intérieurs : prouvés par blocs au lieu d'être itérés.
+    use crate::fractal::bytecode::interior;
+    let interior_map = interior::Map::of(params)
+        .filter(|_| batch_phase.is_some() && params.iteration_max >= interior::MIN_ITERATIONS && interior::enabled());
 
     // G10.5 : file de tuiles priorité-centre (curseur en GUI). Les buffers
     // sont découpés en segments disjoints par tuile ; l'ordre d'exécution ne
@@ -608,49 +636,23 @@ fn render_escape_time_f64_cancellable_with_reuse(
                     .extend(scalar_flagged);
             }
             if let Some(phase) = batch_phase.as_ref() {
-                let mut batch_iter = vec![0u32; batch_points.len()];
-                let mut batch_z = vec![Complex64::new(0.0, 0.0); batch_points.len()];
-                if tracking.is_some() {
-                    let mut unreliable = vec![false; batch_points.len()];
-                    crate::fractal::bytecode::interp_batch::iterate_bytecode_f64_batch_tracked(
-                        phase,
-                        &batch_points,
-                        params.seed,
-                        is_julia,
-                        params.iteration_max,
-                        params.bailout,
-                        &mut batch_iter,
-                        &mut batch_z,
-                        &mut unreliable,
-                        &batch_err,
-                    );
-                    let flagged: Vec<usize> = batch_cells
-                        .iter()
-                        .zip(&unreliable)
-                        .filter(|(_, &u)| u)
-                        .map(|(&(dj, di), _)| (y0 + dj as usize) * width + x0 + di as usize)
-                        .collect();
-                    if !flagged.is_empty() {
-                        flagged_all
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .extend(flagged);
+                let run = |points: &[Complex64], errors: &[f64], cap: u32| {
+                    iterate_lot(params, phase, is_julia, tracking.is_some(), points, errors, cap)
+                };
+                let results = match interior_map {
+                    Some(map) => interior::settle(map, &batch_points, &batch_cells, &batch_err, params.iteration_max, run),
+                    None => run(&batch_points, &batch_err, params.iteration_max),
+                };
+                let mut flagged = Vec::new();
+                for (&(dj, di), (it, z, unreliable)) in batch_cells.iter().zip(results) {
+                    it_rows[dj as usize][di as usize] = it;
+                    z_rows[dj as usize][di as usize] = z;
+                    if unreliable {
+                        flagged.push((y0 + dj as usize) * width + x0 + di as usize);
                     }
-                } else {
-                    crate::fractal::bytecode::interp_batch::iterate_bytecode_f64_batch(
-                        phase,
-                        &batch_points,
-                        params.seed,
-                        is_julia,
-                        params.iteration_max,
-                        params.bailout,
-                        &mut batch_iter,
-                        &mut batch_z,
-                    );
                 }
-                for (k, &(dj, di)) in batch_cells.iter().enumerate() {
-                    it_rows[dj as usize][di as usize] = batch_iter[k];
-                    z_rows[dj as usize][di as usize] = batch_z[k];
+                if !flagged.is_empty() {
+                    flagged_all.lock().unwrap_or_else(|e| e.into_inner()).extend(flagged);
                 }
             }
             if let Some(report) = tiles.and_then(|t| t.progress) {

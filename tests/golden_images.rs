@@ -381,6 +381,18 @@ const CASES: &[Case] = &[
             "--type", "3", "--width", "640", "--height", "438",
             "--center-x-hp=-0.5622000453758329685166664054580872759302643586355318252834150515100478622742054",
             "--center-y-hp=-0.6428513501859345446359399567738260824595364535984125281199143802544005459298801",
+            "--zoom=2.6556311116408318e10", "--iterations", "2500", "--dd-tier",
+        ],
+        envs: NO_ENV,
+    },
+    // Même vue sans tier dd : la référence intérieure ne doit pas faire croire
+    // à des pixels épuisés (image entière refaite en dd jusqu'au 2026-12-26).
+    Case {
+        name: "mandelbrot_interior_ref_640_auto",
+        args: &[
+            "--type", "3", "--width", "640", "--height", "438",
+            "--center-x-hp=-0.5622000453758329685166664054580872759302643586355318252834150515100478622742054",
+            "--center-y-hp=-0.6428513501859345446359399567738260824595364535984125281199143802544005459298801",
             "--zoom=2.6556311116408318e10", "--iterations", "2500",
         ],
         envs: NO_ENV,

@@ -22,6 +22,7 @@ pub mod direct_fixed;
 pub mod direct_simd;
 pub mod harmonic_mla;
 pub mod interp;
+pub(crate) mod interior;
 pub mod interp_batch;
 pub mod interp_gmp;
 pub mod pixel_loop;
