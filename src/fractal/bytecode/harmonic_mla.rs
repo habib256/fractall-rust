@@ -53,7 +53,7 @@ use std::sync::OnceLock;
 use num_complex::Complex64;
 
 use super::pixel_loop::UnifiedPixelResult;
-use super::reliability::{NoObserve, ShadowTracker, StepObserver};
+use super::reliability::{NoObserve, ShadowTracker, StepCount, StepObserver};
 use crate::fractal::perturbation::compress::chebyshev_norm;
 use crate::fractal::perturbation::orbit::ReferenceOrbit;
 
@@ -734,6 +734,31 @@ impl HarmonicObserver for NoObserve {
     fn la_jump(&mut self, _: Complex64, _: Complex64, _: Complex64, _: u32) {}
     #[inline(always)]
     fn rebase(&mut self, _: Complex64, _: Complex64) {}
+}
+
+impl HarmonicObserver for StepCount {
+    #[inline(always)]
+    fn direct(&mut self, _: f64, _: Complex64, _: f64) {
+        self.direct += 1;
+    }
+    #[inline(always)]
+    fn la_jump(&mut self, _: Complex64, _: Complex64, _: Complex64, _: u32) {
+        self.jumps += 1;
+    }
+    #[inline(always)]
+    fn rebase(&mut self, _: Complex64, _: Complex64) {}
+}
+
+/// Pas d'un pixel par cette boucle, ajoutés à `count`.
+pub(crate) fn count_steps(
+    ref_orbit: &ReferenceOrbit,
+    table: &HarmonicMlaTable,
+    dc: Complex64,
+    iteration_max: u32,
+    bailout: f64,
+    count: &mut StepCount,
+) {
+    iterate_pixel_harmonic_mla_impl(ref_orbit, table, dc, iteration_max, bailout, 0, count);
 }
 
 impl HarmonicObserver for ShadowTracker {

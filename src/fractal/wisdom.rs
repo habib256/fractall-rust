@@ -576,7 +576,10 @@ pub fn harmonic_candidate(params: &FractalParams) -> Option<HarmonicVariant> {
     harmonic_variant()
 }
 
-/// Politique de routage AUTO harmonic (G9.3) : router quand la **période de
+/// PRÉSÉLECTION du routage AUTO harmonic : depuis la boucle BLA par voies
+/// (2026-12-26) la période ne suffit plus, un essai de 64 pixels tranche
+/// (`delta::harmonic_beats_bla`) — LA gagne ×4 sur glitch_test_5 (p7) et perd
+/// ×2,3 sur leaded_glass (p41). Historique du seuil (G9.3) : router quand la **période de
 /// l'atome dominant** de la référence est courte. Calibration corpus 256²
 /// (A/B pixels BLA vs LLA, 3 runs, 2026-07-15) : GAGNE pour period0 ≤ 78
 /// (flake p28 5.9×, test3 p28 5.7×, glitch_test_5 p7 5.8×, mitosis p24 3.7×,

@@ -82,6 +82,30 @@ pub trait StepObserver: Copy {
 pub struct NoObserve;
 impl StepObserver for NoObserve {}
 
+/// Compteur de pas (essai qui choisit entre BLA et Harmonic LA).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct StepCount {
+    pub direct: u64,
+    pub jumps: u64,
+}
+
+impl StepCount {
+    pub(crate) fn plus(self, o: Self) -> Self {
+        StepCount { direct: self.direct + o.direct, jumps: self.jumps + o.jumps }
+    }
+}
+
+impl StepObserver for StepCount {
+    #[inline(always)]
+    fn direct(&mut self, _: f64, _: Complex64, _: f64) {
+        self.direct += 1;
+    }
+    #[inline(always)]
+    fn bla(&mut self, _: &Mat2, _: &Mat2, _: Complex64, _: Complex64, _: u32) {
+        self.jumps += 1;
+    }
+}
+
 /// Traqueur de fiabilité : borne d'erreur absolue `E` sur `z`.
 #[derive(Clone, Copy, Debug)]
 pub struct ShadowTracker {

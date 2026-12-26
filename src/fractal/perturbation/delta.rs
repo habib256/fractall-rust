@@ -216,6 +216,50 @@ fn bla_radius_px(params: &FractalParams) -> f64 {
     radius.max(0.5 * radius + params.sampling.reference_distance_px)
 }
 
+/// Harmonic LA est-elle moins chère que la BLA sur cette vue ? 64 pixels menés par
+/// les deux boucles ; le coût vient du NOMBRE de pas, jamais du temps écoulé :
+/// le choix ne dépend ni de la machine ni de sa charge.
+fn harmonic_beats_bla(
+    params: &FractalParams,
+    ref_orbit: &ReferenceOrbit,
+    table: &crate::fractal::bytecode::harmonic_mla::HarmonicMlaTable,
+    bla: &BlaTableUnified,
+) -> bool {
+    use crate::fractal::bytecode::{harmonic_mla, pixel_loop, reliability::StepCount};
+    use rayon::prelude::*;
+    const SIDE: usize = 8;
+    let (sx, sy) = crate::fractal::perturbation::effective_spans_fexp(params);
+    let (sx, sy) = (sx.to_f64(), sy.to_f64());
+    let (a, b, c, d) = params.transform_matrix().unwrap_or((1.0, 0.0, 0.0, 1.0));
+    let at = |k: usize, span: f64| ((k as f64 + 0.5) / SIDE as f64 - 0.5) * span;
+    let limits = pixel_loop::PixelLoopLimits::uncapped(params.iteration_max, params.bailout);
+    let (la, mip) = (0..SIDE * SIDE)
+        .into_par_iter()
+        .map(|k| {
+            let (x, y) = (at(k % SIDE, sx), at(k / SIDE, sy));
+            let dc = Complex64::new(a * x + b * y, c * x + d * y);
+            let mut n = (StepCount::default(), StepCount::default());
+            harmonic_mla::count_steps(ref_orbit, table, dc, params.iteration_max, params.bailout, &mut n.0);
+            pixel_loop::count_steps(ref_orbit, bla, dc, limits, &mut n.1);
+            n
+        })
+        .reduce(Default::default, |p, q| (p.0.plus(q.0), p.1.plus(q.1)));
+    if crate::fractal::perturbation::perf_enabled() {
+        eprintln!("[HARMONIC-TRIAL] la={la:?} bla={mip:?}");
+    }
+    cheaper_by_steps(la, mip)
+}
+
+/// Prix (ns·fil, tous les fils pris) d'un pas direct et d'un saut : 14 et 28 pour
+/// Harmonic LA, un pixel à la fois ; 5 et 51 pour la BLA en voies. Ajustés sur
+/// seize vues du corpus à 960×540 (2026-12-26), à 20 % près sur presque toutes.
+fn cheaper_by_steps(
+    la: crate::fractal::bytecode::reliability::StepCount,
+    bla: crate::fractal::bytecode::reliability::StepCount,
+) -> bool {
+    14 * la.direct + 28 * la.jumps < 5 * bla.direct + 51 * bla.jumps
+}
+
 /// Construit l'entrée cache BLA (table unifiée + éventuelle table dd) pour ce
 /// render. Coûteux (O(M) en taille d'orbite) — appelé UNE fois par render, sous
 /// le lock global (cf. `get_or_build_bla_entry`).
@@ -386,7 +430,10 @@ fn build_bla_entry(
                 hla::HarmonicVariant::Lla => hla::build_harmonic_lla_table(&ref_orbit.z_ref_f64),
                 hla::HarmonicVariant::Mla => hla::build_harmonic_mla_table(&ref_orbit.z_ref_f64),
             };
-            built.map(|t| {
+            // En Auto la période ne fait que présélectionner : un essai compte les
+            // pas des deux boucles et garde la moins chère.
+            let forced = matches!(mode, hla::HarmonicMode::Forced(_));
+            built.filter(|t| forced || harmonic_beats_bla(params, ref_orbit, t, &tables[0])).map(|t| {
                 // Log une-fois-par-table : toujours en Forced (outil d'A/B),
                 // suivant FRACTALL_PERTURB_STATS en Auto (opt-out, comme les
                 // autres lignes perf).
@@ -3528,6 +3575,22 @@ mod tests {
         assert!((pascal[2] - 6.0).abs() < 1e-12);
         assert!((pascal[3] - 4.0).abs() < 1e-12);
         assert!((pascal[4] - 1.0).abs() < 1e-12);
+    }
+
+    /// Pas par pixel mesurés sur le corpus : le modèle désigne la boucle qui
+    /// gagne au chronomètre.
+    #[test]
+    fn step_model_picks_the_measured_winner() {
+        use crate::fractal::bytecode::reliability::StepCount;
+        let n = |direct, jumps| StepCount { direct, jumps };
+        // LA gagne : flake, glitch_test_5, mitosis, test3.
+        for (la, bla) in [((769, 55), (1042, 217)), ((118, 30), (684, 127)), ((364, 29), (485, 127)), ((637, 48), (841, 199))] {
+            assert!(super::cheaper_by_steps(n(la.0, la.1), n(bla.0, bla.1)));
+        }
+        // La BLA gagne : dinosaur_fossils, leaded_glass, peanuts, test.
+        for (la, bla) in [((746, 6), (656, 45)), ((5255, 29), (5454, 170)), ((2087, 39), (1643, 131)), ((209, 0), (209, 0))] {
+            assert!(!super::cheaper_by_steps(n(la.0, la.1), n(bla.0, bla.1)));
+        }
     }
 
     // Verrou G4 σ₁(K) : le rayon de validité BLA (max |δc| image) est étiré

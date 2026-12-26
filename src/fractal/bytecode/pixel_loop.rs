@@ -1281,6 +1281,22 @@ pub fn iterate_pixel_unified_mandelbrot_tracked(
     tracked_loop(MandelbrotKernel, ref_orbit, bla, dc, Complex64::new(0.0, 0.0), limits, bla_epsilon)
 }
 
+/// Pas d'un pixel Mandelbrot par la boucle BLA, ajoutés à `count`.
+pub(crate) fn count_steps(
+    ref_orbit: &ReferenceOrbit,
+    bla: &BlaTableUnified,
+    dc: Complex64,
+    limits: PixelLoopLimits,
+    count: &mut super::reliability::StepCount,
+) {
+    let mut src = SliceSource { z: &ref_orbit.z_ref_f64, cursor: 0 };
+    let (len, zero) = (ref_orbit.z_ref_f64.len(), Complex64::new(0.0, 0.0));
+    let (max, bailout) = (limits.iteration_max, limits.bailout);
+    iterate_pixel_unified_mandelbrot_impl(
+        MandelbrotKernel, ref_orbit, &mut src, len, bla, dc, zero, max, bailout, 0, 0, count,
+    );
+}
+
 /// Boucle rapide TRACÉE (Mandelbrot, Julia, Burning Ship, Tricorn), avec
 /// aiguillage à l'exécution : binaire baseline x86-64 des releases sur CPU à
 /// AVX2 + FMA (`eft::avx2_fma_dispatch`) → copie compilée avec `avx2,fma`
