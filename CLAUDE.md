@@ -30,7 +30,7 @@ Prérequis natifs : GMP / MPFR / MPC (pour `rug`).
   `wisdom` (select_algorithm/device, plan), et tout le `bytecode/` (`compile`
   + `compile_hybrid_formula`, `interp{,_gmp}`, `bla_dual`, `delta_form`,
   `pixel_loop{,_exp}`).
-- **Golden image tests** (`tests/golden_images.rs`) : 29 cas pixel-exact
+- **Golden image tests** (`tests/golden_images.rs`) : 30 cas pixel-exact
   (goldens forcent `--no-gpu` pour déterminisme cross-machine) — paths f64
   standard, perturbation, deep zoom GMP, types non-bytecode, zooms
   intermédiaires (1e10/1e15/1e20, path perturbation par défaut), atom-domain,
@@ -218,7 +218,12 @@ src/
 │   │   ├── pixel_loop_dd.rs # tier double-double ~106b (float128-like), opt-in
 │   │   ├── pixel_loop_dd_lanes.rs # tier dd en voies : 8 pixels de front (correction ET frame dd)
 │   │   ├── pixel_loop_qd.rs # tier quad-double ~212b : pixels au-delà du dd, avant le GMP
-│   │   └── bla_dd.rs       # table BLA à coefficients dd (skip sans perte 106b)
+│   │   ├── bla_dd.rs       # table BLA à coefficients dd (skip sans perte 106b)
+│   │   ├── bla_quad.rs     # sauts du SECOND ORDRE (f64, dd, td, qd), défaut
+│   │   ├── bla_quad_exp.rs # idem, coefficients à exposant étendu (> 1e280)
+│   │   ├── interior.rs     # preuve par blocs qu'un pavé de pixels est intérieur
+│   │   ├── pixel_loop_lanes{,_exp}.rs # perturbation Mandelbrot f64 : 8 pixels de front
+│   │   └── pixel_loop_dd_lanes_deep.rs # tier dd en voies au-delà de 1e280
 │   └── perturbation/    # Path GMP + ponts vers bytecode
 │       ├── mod.rs          # render_perturbation_cancellable_with_reuse
 │       ├── types.rs        # ComplexExp, FloatExp (mantisse + exposant)
@@ -227,6 +232,7 @@ src/
 │       ├── qd.rs           # arithmétique quad-double (QD « sloppy », ~210 b mesurés)
 │       ├── orbit_qd.rs     # orbite qd rejouée depuis les points de contrôle GMP
 │       ├── bounded.rs      # premier étage de la correction directe : pixels prouvés bornés (`trapping`)
+│       ├── interior_blocks.rs # preuves d'intérieur en vue profonde
 │       ├── long_stages.rs  # étages directs longs (476 → 6 972 b, puis GMP tracé)
 │       ├── correct_qd.rs   # étage qd de l'escalade (dc en GMP exact, plafond)
 │       ├── nucleus.rs      # Atom-domain period + Newton (port F3)
@@ -805,6 +811,8 @@ Source UNIQUE de la sélection **algorithme + tier + variantes** :
   `1 ≤ period0 ≤ 100`, calibré corpus — gagne 1.2-5.9× jusqu'à p78, perd dès
   p112 ; la longueur d'orbite est hors de cause : super_dense p9/695 k gagne
   1.74×). Per-pixel : routage sur la PRÉSENCE de la table dans l'entrée.
+  Depuis le 2026-12-26 un candidat est de plus ESSAYÉ : `harmonic_beats_bla`
+  compte les pas des deux techniques sur quelques pixels et garde la moins chère.
 
 `wisdom::plan(params)` / `plan_for(params, device)` renvoie un `WisdomPlan`
 inspectable (device + algorithme + tier + variantes + **débit benché machine**
@@ -1611,6 +1619,44 @@ suivi coupé ou en `observe`, orbite à période de Brent.
 Verrous `dd_lanes_agree_with_single_pixel_loop` (bord parabolique, spirale,
 dragon ; indépendant du nombre de fils), `avx2_dd_lanes_match_baseline_lanes`.
 
+**Sauts du second ordre (`bla_quad.rs`, 2026-12-26)** — un pas direct est
+EXACTEMENT quadratique ; la BLA jetait δ² à chaque pas (rayon ∝ ε). On garde
+`δ' = Aδ + Bc + Cδ² + Dδc + Ec²` : seule la composition tronque (degré 3), le
+rayon croît en √ε à erreur `l·ε` égale. C, D, E en f64 suffisent à toute
+précision tant que leur part reste petite (θ). Sert la boucle f64 Mandelbrot, la
+correction et la frame dd, le td et le qd. 960×540, comptes inchangés : e227
+17,9 → 9,6 s, dragon 7,5 → 5,2, e50 4,8 → 1,2, seahorse 1e20 2,2 → 0,7.
+⚠️ (1) `|c|²` sous-déborde sous 1e-154 : n'en former que la racine ; (2) la table
+part de l'indice 1 (`Z₀ = 0` rend le pas 0 purement quadratique) ; (3) un saut
+coûte ~10 pas directs : 32 pas au moins en f64, 8 en dd et au-delà ; (4) un saut
+est refusé si `2E > r` ; (5) l'essai Harmonic LA (`harmonic_beats_bla`) se compte
+contre CES sauts, sinon il gagne à tort.
+**Boucle f64 en voies** (`pixel_loop_lanes.rs`) : 8 pixels de front, bits de la
+boucle mono-pixel à table égale. **Au-delà de 1e280** (`…_exp.rs`,
+`…_dd_lanes_deep.rs`) : sauts et pas à |δ| < 2⁻³⁸⁰ pixel par pixel à exposant
+étendu, les autres (de loin les plus nombreux) dans les mêmes voies, `dc` y étant
+sous l'arrondi compté. Phase pixels ÷3 sur 33 vues du corpus, 107 → 62 s au total.
+**Pixels au-delà du dd (`correct_qd.rs`)** : td, qd puis virgule fixe
+(`long_stages`), le tout dans le budget de travail mesuré sur un échantillon ; un
+étage qui coûte plus qu'il n'épargne au suivant est sauté. Le plafond de 1 % de
+pixels laissait lethal_weapon (24 %) et super_dense (68 %) à leur valeur dd fausse.
+⚠️ **Pixel central** (`central_bound`) : son erreur se suit en `FloatExp`. En f64
+l'arrondi restait à 2⁻⁹⁹⁸, donc au-delà de ~1e280 TOUTE image de dimensions
+impaires refaisait ce pixel au GMP (e1298 en 41×25 : 14,3 → 0,8 s).
+**Intérieur prouvé par blocs** (`interior.rs`, `interior_blocks.rs`) : un cycle
+attractif suivi au premier ordre dans un pavé garantit le plafond (Mandelbrot,
+Tricorn, Multibrot entier). Le `z` au plafond d'un pixel prouvé n'est pas garanti.
+**Étages f64 inutiles sautés sur échantillon** : bords où presque tout est signalé
+(`Coarse`, 60 % en perturbation, 90 % sur le path standard).
+**Virgule fixe sur la carte graphique** (`gpu/fixed/`) : mêmes entiers que le
+processeur, échantillon recalculé par lui à chaque appel. ⚠️ Lots ≤ 128 Mio : la
+carte tombe au dixième de sa vitesse au-delà. ⚠️ Près du budget, elle peut changer
+QUELS pixels restent non garantis.
+Verrous `jumps_match_direct_steps_within_the_tracked_error`,
+`extended_jumps_match_direct_steps_within_the_tracked_error`,
+`second_order_jumps_keep_the_counts`, `exp_lanes_keep_the_counts`,
+`deep_lanes_agree_with_single_pixel_loop`.
+
 ### Interrupteurs d'environnement (A/B et diagnostic)
 
 Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
@@ -1642,8 +1688,12 @@ Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
 | `FRACTALL_RELIABILITY_DD=0` | coupe le traqueur du tier dd (⚠️ rend l'ε 2⁻⁸⁰ de la BLA dd non gardé) |
 | `FRACTALL_RELIABILITY_FAMILY=0` | coupe le suivi et la correction hors Mandelbrot en perturbation (Julia, Tricorn, Burning Ship, hybrides, opcodes : actifs par défaut) |
 | `FRACTALL_QD=0` | pas de tier quad-double : les pixels au-delà du dd vont droit au GMP |
-| `FRACTALL_QD_MAX_FRACTION=f` | plafond du tier qd (défaut 0,01 ; plancher 16 pixels ; ≥ 1 = illimité) |
-| `FRACTALL_DD_RETRY_NOBLA=0` | pas de second essai dd sans BLA avant le GMP |
+| `FRACTALL_QD_MAX_FRACTION=f` | part de pixels admise d'office au td / qd (défaut 0,01 ; plancher 16 pixels) ; au-delà, budget de travail |
+| `FRACTALL_BLA_ORDER=1` | sauts du premier ordre partout, et boucle mono-pixel au-delà de 1e280 |
+| `FRACTALL_F64_LANES=0` | perturbation Mandelbrot f64 et exp : boucle mono-pixel |
+| `FRACTALL_INTERIOR_PROOF=0` | chaque pixel intérieur est itéré au lieu d'être prouvé par blocs |
+| `FRACTALL_GPU_FIXED=0\|all` | virgule fixe sur la carte graphique : coupée, ou forcée |
+| `FRACTALL_DD_RETRY_NOBLA=0` | pas de second essai dd (table fine ε = 2⁻¹¹² en voies, sans BLA en mono-pixel) |
 | `FRACTALL_RELIABILITY_GMP_MAX_FRACTION=f` | part de pixels admise d'office au GMP final (défaut 0,001) ; ≥ 1 lève aussi le budget de travail |
 | `FRACTALL_QD_LANES=0` | étages triple / quad-double de la perturbation : boucle mono-pixel |
 | `FRACTALL_DD_PROBE=1` | sonde dd avant l'escalade frame (opt-in) : scène dont la majorité des pixels non fiables échappe aussi au dd ⇒ f64 gardé avec avertissement, frame dd non rendue |

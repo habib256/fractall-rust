@@ -10,6 +10,27 @@
 
 ---
 
+## 🧭 Session du 2026-12-26 — vitesse et qualité des générateurs
+
+- ✅ Sauts du second ordre (f64, dd, td, qd, exposant étendu), boucles en voies
+  jusqu'au-delà de 1e280, preuves d'intérieur par blocs, virgule fixe sur la carte
+  graphique, rejeu des canaux en voies : détail et pièges dans `CLAUDE.md`.
+- ✅ Pixel central des images impaires au-delà de 1e280 : plus de GMP inutile.
+- ✅ Pixels au-delà du dd : garantis dans le budget (lethal_weapon, super_dense).
+- ✅ La boucle f64 de perturbation en voies, donnée perdante ci-dessous, a été
+  réécrite et gagne (`pixel_loop_lanes.rs`).
+- Ouvert : **Barnsley Mandelbrot** ×4096 (480×270, 2 500 it. : 14,5 s). `z ∓ 1` y est
+  multiplié par `c` : si `c` tenait en 4 chiffres de 28 bits le pas serait linéaire
+  en précision. Exige de définir le point du pixel arrondi à ~2⁻⁴⁰ pixel, dans
+  TOUS les chemins et le juge GMP : change des comptes chaotiques, à décider.
+- Ouvert : bords chaotiques bornés (Buffalo, Multibrot 2,5 ×4096 : > 40 s en
+  960×540 à 2 500 it. sans carte graphique) : ~0,4 bit par itération, aucune preuve
+  d'orbite bornée possible quand des pixels s'évadent dans le même pavé.
+- Ouvert : une correction td/qd de peu de pixels occupe mal les fils (e227 : un
+  seul pixel tient 4,5 s sur un fil, cinq largeurs essayées l'une après l'autre).
+- Ouvert : hybrides non suivis au-delà de 1e280 ; Julia en perturbation (0 à 3
+  pixels faux) ; seuil de convergence de Nova.
+
 ## 🧭 Nuit du 2026-12-24 au 25 — vitesse et qualité des générateurs
 
 - ✅ Boucles f64 hors bytecode par lots ; étages en voies pour Barnsley,
@@ -63,8 +84,8 @@
 - Ouvert : Barnsley Mandelbrot 1e14 à 1e20 : 8 à 11 s en 720p, 20 % des pixels
   dépassent le qd et finissent en GMP (256 b, puis la précision que leur compte
   exige). Étages en virgule fixe à écrire.
-- Ouvert : les rayons BLA sont stockés au carré en f64 (r² sous-déborde pour
-  r < ~1e-162, zooms > ~1e154) — effet non mesuré.
+- ✅ Rayons BLA au carré en f64 (sous-débordement au-delà de ~1e154) : mesuré le
+  2026-12-26, aucun effet.
 
 ## État au 2026-12-04
 
