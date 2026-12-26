@@ -33,7 +33,8 @@ fn value<const N: usize, V: Lanes>(a: &[V; N]) -> [f64; LANES] {
 }
 
 /// Un pas `(z ∓ 1)·c`, signe de `Re z`. L'erreur `e` (unités de `2^−28(n−1)`)
-/// croît d'exactement `|c|` ; signe indéterminé : orbite refusée.
+/// croît d'exactement `|c|` ; signe indéterminé : orbite refusée, sauf un départ
+/// EXACTEMENT sur l'axe (`on_axis`, premier pas seulement : `Re z = 0 ≥ 0`).
 #[inline(always)]
 pub(super) fn barnsley_step<const N: usize, V: Lanes>(
     x: &mut [V; N],
@@ -41,6 +42,7 @@ pub(super) fn barnsley_step<const N: usize, V: Lanes>(
     c: (&[V; N], &[V; N]),
     c_abs: &[f64; LANES],
     e: &mut [f64; LANES],
+    on_axis: &mut [bool; LANES],
     unit: f64,
     lo: usize,
 ) {
@@ -48,13 +50,14 @@ pub(super) fn barnsley_step<const N: usize, V: Lanes>(
     let local = step_ulps(N - lo);
     let mut shift: Row = [0; LANES];
     for l in 0..LANES {
-        let sure = xv[l].abs() > (e[l] * unit) * (1.0 + 1e-9) + UNREAD;
+        let sure = xv[l].abs() > (e[l] * unit) * (1.0 + 1e-9) + UNREAD || on_axis[l];
         shift[l] = if xv[l] >= 0.0 { -1 } else { 1 };
         let w = (xv[l].abs() - 1.0).hypot(yv[l]) + 1e-12;
         let grown = e[l] * (c_abs[l] + 2.0 * unit) + 2.0 * w + local;
         // (Voie libre : z = 0, valeur sans objet.)
         e[l] = if sure || (xv[l] == 0.0 && c_abs[l] == 0.0) { grown } else { f64::INFINITY };
     }
+    *on_axis = [false; LANES];
     x[N - 1] = x[N - 1].add(V::load(&shift));
     V::mul_call(x, y, c.0, c.1, lo);
 }

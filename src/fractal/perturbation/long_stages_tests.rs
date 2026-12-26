@@ -129,3 +129,30 @@ fn fixed_maps_match_gmp() {
         assert!(kept[5] >= 355, "{ty:?} : {kept:?}");
     }
 }
+
+/// Colonne centrale d'une vue Barnsley centrée : `Re z = 0` exactement, pile sur
+/// la limite des deux branches. Toute borne > 0 l'y disait indécidable : ces
+/// pixels gardaient leur valeur f64, parfois fausse, avec avertissement.
+#[test]
+fn barnsley_column_on_the_branch_axis_matches_gmp() {
+    let (w, h) = (85usize, 48usize);
+    for ty in [FractalType::BarnsleyJulia, FractalType::BarnsleyMandelbrot] {
+        let mut p = default_params_for_type(ty, w as u32, h as u32);
+        p.iteration_max = 2500;
+        let axis: Vec<usize> = (0..h).map(|j| j * w + w / 2).collect();
+        let map = Map::Barnsley;
+        let (kept, left) = long_stages(&p, map, axis, &AtomicBool::new(false));
+        assert!(left.is_empty(), "{ty:?} : {} laissés", left.len());
+        let mut q = p.clone();
+        q.engine.algorithm_mode = crate::fractal::AlgorithmMode::ReferenceGmp;
+        q.engine.use_gmp = true;
+        q.engine.precision_bits = 4096;
+        let judge = crate::render::render_escape_time(&q).iterations;
+        assert!(kept.iter().all(|k| k.1 == judge[k.0]), "{ty:?}");
+        // À 1e-400 de l'axe, l'abscisse n'est nulle qu'une fois arrondie.
+        p.center_x_hp = Some("-1e-400".into());
+        let near = Job { params: &p, map, julia: ty == FractalType::BarnsleyJulia };
+        let r = near.fixed(13, &[w / 2], &AtomicBool::new(false));
+        assert!(!r[0].reliable, "{ty:?} : signe deviné");
+    }
+}

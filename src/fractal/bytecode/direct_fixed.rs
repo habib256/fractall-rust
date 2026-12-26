@@ -830,6 +830,8 @@ fn drive<const N: usize, const MAPS: bool, V: Lanes>(job: &Job, queue: &Queue, l
     let near = |n: f64, e: f64| n * (1.0 + NORM_REL) + TAIL + e >= bailout;
 
     let phase = if let Map::Phases(p) = map { p } else { &[] };
+    // Départ exactement sur l'axe des branches de Barnsley.
+    let mut on_axis = [false; L];
     let mut c_abs = [0.0f64; L];
     let mut work = Work::new();
     let zero = [V::load(&[0; L]); N];
@@ -896,6 +898,7 @@ fn drive<const N: usize, const MAPS: bool, V: Lanes>(job: &Job, queue: &Queue, l
                     let first = matches!(map, Map::HalfPower(_)) && z0.0.iter().chain(z0.1).all(|&d| d == 0);
                     let z0 = if first { c } else { z0 };
                     it0 = first as u32;
+                    on_axis[l] = matches!(map, Map::Barnsley) && z0.0.iter().all(|&d| d == 0);
                     set_top(&mut x, l, z0.0, lo);
                     set_top(&mut y, l, z0.1, lo);
                 }
@@ -921,7 +924,7 @@ fn drive<const N: usize, const MAPS: bool, V: Lanes>(job: &Job, queue: &Queue, l
         match map {
             _ if !MAPS => {}
             Map::Phases(_) => {}
-            Map::Barnsley => maps::barnsley_step(&mut x, &mut y, (&cx, &cy), &c_abs, &mut e, unit, lo),
+            Map::Barnsley => maps::barnsley_step(&mut x, &mut y, (&cx, &cy), &c_abs, &mut e, &mut on_axis, unit, lo),
             Map::HalfPower(k) => {
                 if N <= maps::MID {
                     maps::half_power_step(k, &mut x, &mut y, (&cx, &cy), &mut e, unit, lo, &mut work, &mut scratch);
