@@ -234,6 +234,7 @@ src/
 │       ├── bounded.rs      # premier étage de la correction directe : pixels prouvés bornés (`trapping`)
 │       ├── interior_blocks.rs # preuves d'intérieur en vue profonde
 │       ├── long_stages.rs  # étages directs longs (476 → 6 972 b, puis GMP tracé)
+│       ├── circle.rs       # vue profonde traversée par le cercle d'évasion, tranchée par l'orbite du centre
 │       ├── correct_qd.rs   # étage qd de l'escalade (dc en GMP exact, plafond)
 │       ├── nucleus.rs      # Atom-domain period + Newton (port F3)
 │       ├── bla.rs          # BlaTable conformal (path GMP deep zoom)
@@ -1356,9 +1357,12 @@ compte l'arrondi de `z ∓ 1` que l'étage scalaire oubliait (5 pixels
 est sous l'arrondi et le compte faux d'une itération sur jusqu'à la moitié des
 pixels, sans emballement. Familles : `delta::circle_undetermined` (pas de sortie
 ET précédent, à 1e-9 de R). Mandelbrot : `settle_circle_pixels` en fin de rendu,
-étages directs — PAS dans le traqueur : la correction dd a la même faiblesse
-au-delà de ~1e30. Verrou `deep_views_crossed_by_the_escape_circle_match_gmp`
-(1e18 à 1e100).
+une seule orbite GMP, celle du centre (`perturbation/circle.rs` : écart linéaire
+en `dc`, reste majoré), puis les étages directs pour les indécis — PAS dans le
+traqueur : la correction dd a la même faiblesse au-delà de ~1e30. ⚠️ Au-delà de
+1e280 rien ne corrigeait ces pixels jusqu'au 2026-12-27 (moitié de la vue fausse
+d'une itération), et y mettre la virgule fixe coûtait des minutes en 720p. Verrou `deep_views_crossed_by_the_escape_circle_match_gmp`
+(1e18 à 1e300).
 **Newton, Nova et Alpha Mandelbrot Julia suivis (2026-12-25,
 `render/scalar_newton.rs`)** — aucun suivi avant : Alpha Julia 100 % de pixels
 faux à 1e18, Nova 50 % (une itération d'écart), Newton 3 % à 1e14 puis GMP de

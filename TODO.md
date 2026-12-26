@@ -28,8 +28,11 @@
   d'orbite bornée possible quand des pixels s'évadent dans le même pavé.
 - Ouvert : une correction td/qd de peu de pixels occupe mal les fils (e227 : un
   seul pixel tient 4,5 s sur un fil, cinq largeurs essayées l'une après l'autre).
-- Ouvert : hybrides non suivis au-delà de 1e280 ; Julia en perturbation (0 à 3
-  pixels faux) ; seuil de convergence de Nova.
+- ✅ Mandelbrot au-delà de 1e280 traversé par le cercle d'évasion : moitié des
+  pixels faux d'une itération → 0 (315 vues de 1e16 à 1e320 contre GMP).
+- ✅ Julia en perturbation : 260 vues centrées sur des préimages de points fixes et
+  120 bords quelconques, 1e18 à 1e100, 0 pixel faux contre GMP.
+- Ouvert : hybrides non suivis au-delà de 1e280 ; seuil de convergence de Nova.
 
 ## 🧭 Nuit du 2026-12-24 au 25 — vitesse et qualité des générateurs
 

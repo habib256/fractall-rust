@@ -115,6 +115,7 @@ pub mod counter;
 pub mod dd;
 pub mod qd;
 pub mod orbit_qd;
+mod circle;
 mod correct_qd;
 pub(crate) mod long_stages;
 use correct_qd::qd_stage;
@@ -667,9 +668,6 @@ fn settle_circle_pixels(
     if at.is_empty() {
         return Some(());
     }
-    let Some(phase) = direct_dd_phases(params, true) else {
-        return Some(());
-    };
     let prec = compute_perturbation_precision_bits(params);
     let parse = |hp: &Option<String>, f: f64| match hp.as_deref().map(Float::parse) {
         Some(Ok(v)) => Float::with_val(prec, v),
@@ -678,11 +676,38 @@ fn settle_circle_pixels(
     let cx = parse(&params.center_x_hp, params.center_x);
     let cy = parse(&params.center_y_hp, params.center_y);
     let dc_ctx = DcGmpContext::new(params, prec);
-    let (fixed, _) = direct_stages(params, &phase, &cx, &cy, &dc_ctx, &at, None, None, cancel);
+    let longest = at.iter().map(|&i| iterations[i]).max().unwrap_or(0);
+    let (by_centre, at) = circle::settle(params, (&cx, &cy), &dc_ctx, at, longest, cancel);
+    let (fixed, rest) = if at.is_empty() {
+        (Vec::new(), at)
+    } else if let Some(phase) = direct_dd_phases(params, true) {
+        direct_stages(params, &phase, &cx, &cy, &dc_ctx, &at, None, None, cancel)
+    } else {
+        // Hors de portée des étages courts : une largeur qui couvre la vue.
+        match crate::fractal::bytecode::formula_for_params(params).filter(|f| direct_fixed_applies(params, &f.phases)) {
+            Some(f) => {
+                let map = crate::fractal::bytecode::direct_fixed::Map::Phases(&f.phases);
+                long_stages::long_stages(params, map, at, cancel)
+            }
+            None => (Vec::new(), at),
+        }
+    };
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    for (idx, it, z) in fixed {
+    let mut left = 0;
+    let last = if rest.is_empty() {
+        Vec::new()
+    } else {
+        let budget = crate::render::gmp_converge::budget();
+        let c = crate::render::gmp_converge::converge(params, cancel, &rest, iterations, budget, false)?;
+        left = c.left;
+        c.values
+    };
+    if left > 0 {
+        eprintln!("[RELIABILITY] {left} pixels on the escape circle left one iteration uncertain — over the work budget");
+    }
+    for (idx, it, z) in by_centre.into_iter().chain(fixed).chain(last) {
         iterations[idx] = it;
         zs[idx] = z;
     }

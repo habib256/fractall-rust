@@ -734,11 +734,11 @@ fn central_pixel_on_the_reference_matches_gmp() {
 fn deep_views_crossed_by_the_escape_circle_match_gmp() {
     use FractalType::*;
     let (w, h) = (48u32, 30u32);
-    let f = |v: f64| rug::Float::with_val(600, v);
+    let f = |v: f64| rug::Float::with_val(1400, v);
     for ty in [Mandelbrot, BurningShip, Tricorn, Julia] {
         let (mut lo, mut hi) = if ty == Julia { (f(0.5), f(2.0)) } else { (f(0.26), f(2.0)) };
-        for _ in 0..380 {
-            let mid = f(0.0) + rug::Float::with_val(600, &lo + &hi) / 2u32;
+        for _ in 0..1100 {
+            let mid = f(0.0) + rug::Float::with_val(1400, &lo + &hi) / 2u32;
             let (mut z, c) = if ty == Julia { (mid.clone(), f(0.3)) } else { (f(0.0), mid.clone()) };
             for _ in 0..if ty == Julia { 6 } else { 12 } {
                 z = z.square() + &c;
@@ -752,10 +752,10 @@ fn deep_views_crossed_by_the_escape_circle_match_gmp() {
                 hi = mid;
             }
         }
-        for zoom in ["1e18", "1e24", "1e40", "1e100"] {
+        for zoom in ["1e18", "1e24", "1e40", "1e100", "1e300"] {
             let mut p = default_params_for_type(ty, w, h);
             p.seed = if ty == Julia { Complex64::new(0.3, 0.0) } else { p.seed };
-            crate::fractal::ViewHp::from_center_and_zoom(&lo.to_string(), "0", zoom, w, h, 600)
+            crate::fractal::ViewHp::from_center_and_zoom(&lo.to_string(), "0", zoom, w, h, 1400)
                 .unwrap()
                 .write_to_params(&mut p);
             p.iteration_max = 200;
@@ -768,7 +768,7 @@ fn deep_views_crossed_by_the_escape_circle_match_gmp() {
                 crate::render::render_escape_time(&q).iterations
             };
             // Un seul juge : la production, calcul indépendant, le confirme.
-            let a = judge(512);
+            let a = judge(if zoom == "1e300" { 1400 } else { 512 });
             let counts: std::collections::BTreeSet<_> = a.iter().collect();
             assert!(counts.len() > 1, "{ty:?} {zoom} : le cercle ne traverse pas la vue");
             let wrong = got.iter().zip(&a).filter(|(x, y)| x != y).count();
