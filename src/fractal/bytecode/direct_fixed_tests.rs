@@ -266,6 +266,29 @@ fn avx2_fixed_lanes_match_portable_lanes() {
     check::<36>(FractalType::Buffalo, 28);
 }
 
+/// Le carré déroulé rend les colonnes du carré à taille variable, à toutes les
+/// tailles déroulées et de part et d'autre.
+#[test]
+fn unrolled_square_equals_the_loop() {
+    fn one<const N: usize>() {
+        let mut s = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(N as u64);
+        for _ in 0..20 {
+            let a: [[i64; 4]; N] = std::array::from_fn(|_| {
+                std::array::from_fn(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    (s >> 35) as i64 - (1 << 28)
+                })
+            });
+            let (mut u, mut v) = ([[0i64; 4]; WIDEST + 1], [[0i64; 4]; WIDEST + 1]);
+            square_unrolled(&a, &mut u);
+            square_columns(&a, &mut v[..=N]);
+            assert_eq!(u, v, "{N} chiffres");
+        }
+    }
+    macro_rules! all { ($($n:literal)*) => { $(one::<$n>();)* } }
+    all!(12 13 14 15 16 17 18 19 20 21 22 24 28 32 36 43 44 50 54 59 66 69 79 80);
+}
+
 /// Coût par itération (`--ignored --nocapture`).
 #[test]
 #[ignore]
