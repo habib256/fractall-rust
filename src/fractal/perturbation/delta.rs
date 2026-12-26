@@ -673,7 +673,7 @@ impl DdLanesFrame {
         use crate::fractal::bytecode::pixel_loop_dd as pdd;
         let table = self.entry.dd_table.as_ref();
         if pdd::lanes::supported(ref_orbit, dcs, &self.limits) {
-            let mut out = pdd::lanes::iterate(&self.z_ref, table, || Arc::clone(&self.fine), dcs, &self.limits, false);
+            let mut out = pdd::lanes::iterate(&self.z_ref, table, || Arc::clone(&self.fine), dcs, &self.limits, false, true);
             for (r, dc) in out.iter_mut().zip(dcs) {
                 r.2 = r.2.max(dd_central_bound(&self.params, ref_orbit, dc, r.0, r.1));
             }

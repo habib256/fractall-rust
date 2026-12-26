@@ -795,9 +795,9 @@ fn correct_pixels_dd(
     // Détecteur de fiabilité au niveau dd : un pixel dont la borne dd
     // s'emballe ENCORE (sensibilité > 106 b) est rendu « encore glitché » →
     // l'appelant le recalcule en qd / GMP.
-    let results: Vec<(u32, Complex64, f32, bool)> = if track_dd && pdd::lanes::supported(orbit, &dcs, &limits) {
+    let results: Vec<(u32, Complex64, f32, bool)> = if pdd::lanes::supported(orbit, &dcs, &limits) {
         let z_ref = pdd::lanes::plain_orbit(&orbit.z_ref_dd);
-        pdd::lanes::iterate(&z_ref, Some(&dd_table), || Arc::new(build(DD_FINE_EPSILON)), &dcs, &limits, true)
+        pdd::lanes::iterate(&z_ref, Some(&dd_table), || Arc::new(build(DD_FINE_EPSILON)), &dcs, &limits, true, track_dd)
             .into_iter()
             .map(|(it, z, b)| (it, z, b, false))
             .collect()
@@ -1587,7 +1587,8 @@ pub fn render_perturbation_with_cache(
     } else {
         None
     };
-    let interior = f64_lanes.as_ref().and_then(|_| interior_blocks::Frame::new(params));
+    let interior =
+        (f64_lanes.is_some() || dd_lanes.is_some()).then(|| interior_blocks::Frame::new(params)).flatten();
     let t_bla = t_bla_start.elapsed();
 
     // ── COMPRESS phase 2 (FRACTALL_COMPRESS_REF=1) : la boucle pixel lit la
@@ -1749,17 +1750,28 @@ pub fn render_perturbation_with_cache(
             }
             if let Some(frame) = &dd_lanes {
                 // Par bandes : l'annulation est relevée entre deux.
-                for band in todo.chunks(256) {
-                    if cancel.load(Ordering::Relaxed) {
-                        cancelled.store(true, Ordering::Relaxed);
-                        return;
+                let run = |cells: &[(usize, usize)]| {
+                    let mut out = Vec::with_capacity(cells.len());
+                    for band in cells.chunks(256) {
+                        if cancel.load(Ordering::Relaxed) {
+                            cancelled.store(true, Ordering::Relaxed);
+                            return None;
+                        }
+                        let dcs: Vec<_> = band.iter().map(|&(di, dj)| dc_dd_at(x0 + di, y0 + dj)).collect();
+                        let all = frame.iterate(&cache_ref.orbit, &dcs);
+                        out.extend(all.into_iter().map(|(it, z, bound)| (it, z, bound, false)));
                     }
-                    let dcs: Vec<_> = band.iter().map(|&(di, dj)| dc_dd_at(x0 + di, y0 + dj)).collect();
-                    for (&(di, dj), (it, z, bound)) in band.iter().zip(frame.iterate(&cache_ref.orbit, &dcs)) {
-                        it_rows[dj][di] = it;
-                        z_rows[dj][di] = z;
-                        error_bounds[(y0 + dj) * width + x0 + di].store(bound.to_bits(), Ordering::Relaxed);
-                    }
+                    Some(out)
+                };
+                let all = match &interior {
+                    Some(blocks) => blocks.settle((x0, y0), &todo, run),
+                    None => run(&todo),
+                };
+                let Some(all) = all else { return };
+                for (&(di, dj), (it, z, bound, _)) in todo.iter().zip(all) {
+                    it_rows[dj][di] = it;
+                    z_rows[dj][di] = z;
+                    error_bounds[(y0 + dj) * width + x0 + di].store(bound.to_bits(), Ordering::Relaxed);
                 }
             }
             for dj in 0..if by_lanes { 0 } else { th } {

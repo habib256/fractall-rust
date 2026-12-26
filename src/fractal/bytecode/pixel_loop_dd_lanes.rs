@@ -90,13 +90,15 @@ fn drive<const M: u8>(
     queue: &AtomicUsize,
     iteration_max: u32,
     bailout: f64,
+    track: bool,
 ) -> Vec<(usize, LaneResult)> {
     const FREE: usize = usize::MAX;
     /// Demi-largeur relative de la bande où la norme f64 ne décide pas.
     const BAND: f64 = 2.842_170_943_040_401e-14; // 2^-45
     let ref_len = z_ref.len();
     let b2 = bailout * bailout;
-    let stop = reliability_runaway();
+    // Sans suivi : la borne reste nulle, chaque pixel va à son terme.
+    let stop = if track { reliability_runaway() } else { f64::INFINITY };
     let eps = bla.map_or(0.0, |t| t.epsilon);
     let zero = <DdV<L, M> as LaneNum<L>>::splat(Dd::ZERO);
     let (mut dr, mut di, mut cr, mut ci) = (zero, zero, zero, zero);
@@ -276,7 +278,7 @@ fn drive<const M: u8>(
         let ni = add_fast(add_fast(pr.mul(di), pi.mul(dr)), cqi);
         (dr, di) = (nr, ni);
         for l in 0..L {
-            err[l] = e2[l];
+            err[l] = if track { e2[l] } else { 0.0 };
             if idx[l] == FREE {
                 m[l] = 0;
                 continue;
@@ -303,8 +305,9 @@ fn drive_avx2(
     queue: &AtomicUsize,
     iteration_max: u32,
     bailout: f64,
+    track: bool,
 ) -> Vec<(usize, LaneResult)> {
-    drive::<{ crate::fractal::bytecode::direct_simd::TP_FMA }>(z_ref, bla, dcs, queue, iteration_max, bailout)
+    drive::<{ crate::fractal::bytecode::direct_simd::TP_FMA }>(z_ref, bla, dcs, queue, iteration_max, bailout, track)
 }
 
 /// `FRACTALL_DD_LANES=0` : correction dd par la boucle mono-pixel (A/B).
@@ -345,13 +348,14 @@ fn worker(
     dcs: &[ComplexDDExp],
     queue: &AtomicUsize,
     limits: &PixelLoopLimits,
+    track: bool,
 ) -> Vec<(usize, LaneResult)> {
     #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
     if crate::fractal::eft::avx2_fma_dispatch() {
         // SAFETY : `avx2` et `fma` présents (détection `cpuid`, lue une fois).
-        return unsafe { drive_avx2(z_ref, bla, dcs, queue, limits.iteration_max, limits.bailout) };
+        return unsafe { drive_avx2(z_ref, bla, dcs, queue, limits.iteration_max, limits.bailout, track) };
     }
-    drive::<0>(z_ref, bla, dcs, queue, limits.iteration_max, limits.bailout)
+    drive::<0>(z_ref, bla, dcs, queue, limits.iteration_max, limits.bailout, track)
 }
 
 /// Une passe sur `dcs`, sur tous les fils ou sur le fil appelant.
@@ -361,17 +365,18 @@ fn pass(
     dcs: &[ComplexDDExp],
     limits: &PixelLoopLimits,
     parallel: bool,
+    track: bool,
 ) -> Vec<LaneResult> {
     let queue = AtomicUsize::new(0);
     let mut out = vec![(0u32, Complex64::new(0.0, 0.0), 0.0f32); dcs.len()];
     let parts: Vec<_> = if parallel {
         let threads = rayon::current_num_threads().max(1).min(dcs.len());
-        (0..threads).into_par_iter().with_max_len(1).map(|_| worker(z_ref, bla, dcs, &queue, limits)).collect()
+        (0..threads).into_par_iter().with_max_len(1).map(|_| worker(z_ref, bla, dcs, &queue, limits, track)).collect()
     } else {
-        vec![worker(z_ref, bla, dcs, &queue, limits)]
+        vec![worker(z_ref, bla, dcs, &queue, limits, track)]
     };
     for (i, mut r) in parts.into_iter().flatten() {
-        if r.0 < limits.iteration_max {
+        if track && r.0 < limits.iteration_max {
             r.2 = super::dd_escape_bound(r.2, r.1);
         }
         out[i] = r;
@@ -383,7 +388,8 @@ fn pass(
 /// table `fine` (`DD_FINE_EPSILON`), de ceux que la borne ne détermine pas — la
 /// boucle mono-pixel le fait sans BLA, pour les mêmes pixels garantis. `z_ref`
 /// = [`plain_orbit`] de l'orbite. `parallel` : sur tous les fils ; sinon sur le
-/// fil appelant (tuile du rendu plein cadre).
+/// fil appelant (tuile du rendu plein cadre). `track` faux : valeurs menées à
+/// leur terme sans borne ni second essai.
 pub(crate) fn iterate(
     z_ref: &[[f64; 4]],
     bla: Option<&BlaTableDd>,
@@ -391,17 +397,18 @@ pub(crate) fn iterate(
     dcs: &[ComplexDDExp],
     limits: &PixelLoopLimits,
     parallel: bool,
+    track: bool,
 ) -> Vec<LaneResult> {
     let runaway = reliability_runaway() as f32;
-    let mut out = pass(z_ref, bla, dcs, limits, parallel);
-    let retry = bla.is_some() && super::dd_retry_without_bla();
+    let mut out = pass(z_ref, bla, dcs, limits, parallel, track);
+    let retry = track && bla.is_some() && super::dd_retry_without_bla();
     let redo: Vec<usize> = (0..out.len())
         .filter(|&k| retry && !(out[k].2 < runaway))
         .collect();
     if redo.is_empty() {
         return out;
     }
-    let again = pass(z_ref, Some(&fine()), &redo.iter().map(|&k| dcs[k]).collect::<Vec<_>>(), limits, parallel);
+    let again = pass(z_ref, Some(&fine()), &redo.iter().map(|&k| dcs[k]).collect::<Vec<_>>(), limits, parallel, true);
     for (&k, r) in redo.iter().zip(again) {
         out[k] = r;
     }
@@ -475,7 +482,7 @@ mod tests {
             assert!(supported(&orbit, &dcs, &limits) || !crate::fractal::eft::fma_runtime());
             let bla = bla.then_some(&table);
             let z = plain_orbit(&orbit.z_ref_dd);
-            let got = pass(&z, bla, &dcs, &limits, true);
+            let got = pass(&z, bla, &dcs, &limits, true, true);
             let (mut both, mut escaped, mut lost, mut counts) = (0, 0, 0, std::collections::HashSet::new());
             for (dc, g) in dcs.iter().zip(&got) {
                 let (r, bound) = super::super::tracked_once(&orbit, bla, *dc, ComplexDDExp::ZERO, limits, true);
@@ -494,7 +501,7 @@ mod tests {
             eprintln!("{zoom:e} : {both} communs, {escaped} évadés, {} comptes, {lost} perdus", counts.len());
             assert!(both > 500 && lost * 200 <= both, "{zoom:e} : {both} communs, {lost} perdus");
             let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-            let one = pool.install(|| pass(&z, bla, &dcs[..200], &limits, true));
+            let one = pool.install(|| pass(&z, bla, &dcs[..200], &limits, true, true));
             assert!(one.iter().zip(&got).all(|(a, b)| key(a) == key(b)), "{zoom:e} : dépend du nombre de fils");
         }
         assert!(refused > 0, "aucun pixel au-delà du dd : le traqueur n'est pas exercé");
@@ -512,8 +519,8 @@ mod tests {
             let c_norm = dcs.iter().map(|d| d.to_complex64_approx().norm()).fold(0.0, f64::max);
             let fine = BlaTableDd::build_mandelbrot(&orbit.z_ref_dd, c_norm, DD_FINE_EPSILON);
             let z = plain_orbit(&orbit.z_ref_dd);
-            let plain = pass(&z, None, &dcs, &limits, true);
-            let quick = pass(&z, Some(&fine), &dcs, &limits, true);
+            let plain = pass(&z, None, &dcs, &limits, true, true);
+            let quick = pass(&z, Some(&fine), &dcs, &limits, true, true);
             let mut lost = 0;
             for (p, q) in plain.iter().zip(&quick).filter(|(p, _)| p.2 < runaway) {
                 lost += !(q.2 < runaway) as usize;
@@ -538,9 +545,9 @@ mod tests {
             v.iter().map(|r| (r.0, key(&r.1))).collect::<Vec<_>>()
         };
         for bla in [Some(&table), None] {
-            let a = sorted(drive::<0>(&z, bla, &dcs, &AtomicUsize::new(0), 20000, 25.0));
+            let a = sorted(drive::<0>(&z, bla, &dcs, &AtomicUsize::new(0), 20000, 25.0, true));
             // SAFETY : `avx2` et `fma` détectés ci-dessus.
-            let b = sorted(unsafe { drive_avx2(&z, bla, &dcs, &AtomicUsize::new(0), 20000, 25.0) });
+            let b = sorted(unsafe { drive_avx2(&z, bla, &dcs, &AtomicUsize::new(0), 20000, 25.0, true) });
             assert_eq!(a, b);
         }
     }

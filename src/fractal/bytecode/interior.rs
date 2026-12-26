@@ -254,11 +254,18 @@ impl Map {
             let size = step.mag();
             // Le pas a cessé de décroître : arrondi atteint. (À voir AVANT le
             // test de divergence, qui rejetterait un cycle trouvé.)
-            if size < 1e-9 && (size < 8.0 * N::UNIT || size >= 0.25 * last) {
+            // Relatif au point : dans une petite copie, tout le cycle tient dans
+            // 1e-27 et un pas de cette taille n'a encore rien trouvé. De loin,
+            // Newton ne fait que diviser le pas par deux : ce n'est pas l'arrêt.
+            // Arrivé, il est quadratique : un pas mille fois trop grand est de
+            // l'arrondi.
+            let near = size < 1e-9 * w.hi().mag() && size >= 1e-4 * last;
+            let stuck = turn > 5 && size < 1e-9 && size >= 0.7 * last;
+            if size < 8.0 * N::UNIT || near || stuck {
                 return Some((Cycle { period, at: w }, d.norm_sqr()));
             }
             // (Forme niée : un NaN sort aussi.)
-            if !(size < 4.0) || (turn > 5 && size > 0.5 * last) {
+            if !(size < 4.0) || (turn > 5 && size > 0.7 * last) {
                 return None;
             }
             w = w.add(Pt::low(-step));
