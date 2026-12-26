@@ -1,3 +1,4 @@
+use crate::fractal::bytecode::bla_quad::QuadTable;
 use crate::fractal::bytecode::interp_batch::PhaseShape;
 use num_complex::Complex64;
 use std::cell::RefCell;
@@ -131,6 +132,8 @@ struct BlaUnifiedCacheEntry {
     /// des itérations en ~106 b sans réintroduire le plancher f64.
     use_dd_tier: bool,
     dd_table: Option<crate::fractal::bytecode::bla_dd::BlaTableDd>,
+    /// Sauts du second ordre des voies f64 (`z² + c`).
+    quad: Option<QuadTable<Complex64>>,
     /// Table BLA **FloatExp** (mantisse + exposant) — construite UNIQUEMENT quand
     /// `FRACTALL_ATOM_PERIOD=1` (path atom-tronqué HP, Mandelbrot). `None` sinon.
     /// Permet au `iterate_pixel_unified_exp_mandelbrot_hp` de skipper des
@@ -224,8 +227,9 @@ fn harmonic_beats_bla(
     ref_orbit: &ReferenceOrbit,
     table: &crate::fractal::bytecode::harmonic_mla::HarmonicMlaTable,
     bla: &BlaTableUnified,
+    quad: Option<&QuadTable<Complex64>>,
 ) -> bool {
-    use crate::fractal::bytecode::{harmonic_mla, pixel_loop, reliability::StepCount};
+    use crate::fractal::bytecode::{harmonic_mla, pixel_loop, pixel_loop_lanes as lanes, reliability::StepCount};
     use rayon::prelude::*;
     const SIDE: usize = 8;
     let (sx, sy) = crate::fractal::perturbation::effective_spans_fexp(params);
@@ -233,6 +237,9 @@ fn harmonic_beats_bla(
     let (a, b, c, d) = params.transform_matrix().unwrap_or((1.0, 0.0, 0.0, 1.0));
     let at = |k: usize, span: f64| ((k as f64 + 0.5) / SIDE as f64 - 0.5) * span;
     let limits = pixel_loop::PixelLoopLimits::uncapped(params.iteration_max, params.bailout);
+    // La concurrente : les voies, si elles savent lire cette orbite.
+    let jumps = quad.map_or(lanes::Jumps::Linear(bla), lanes::Jumps::Quad);
+    let in_lanes = lanes::LaneReference::new(ref_orbit, jumps);
     let (la, mip) = (0..SIDE * SIDE)
         .into_par_iter()
         .map(|k| {
@@ -240,7 +247,10 @@ fn harmonic_beats_bla(
             let dc = Complex64::new(a * x + b * y, c * x + d * y);
             let mut n = (StepCount::default(), StepCount::default());
             harmonic_mla::count_steps(ref_orbit, table, dc, params.iteration_max, params.bailout, &mut n.0);
-            pixel_loop::count_steps(ref_orbit, bla, dc, limits, &mut n.1);
+            match &in_lanes {
+                Some(r) => n.1 = lanes::count_steps(r, jumps, dc, limits),
+                None => pixel_loop::count_steps(ref_orbit, bla, dc, limits, &mut n.1),
+            }
             n
         })
         .reduce(Default::default, |p, q| (p.0.plus(q.0), p.1.plus(q.1)));
@@ -408,6 +418,15 @@ fn build_bla_entry(
     } else {
         None
     };
+    let quad = (crate::fractal::bytecode::pixel_loop_scaled::is_plain_mandelbrot(formula)
+        && !exp_path_active
+        && quad_enabled()
+        && ref_orbit.z_ref_f64.first() == Some(&Complex64::new(0.0, 0.0)))
+    .then(|| {
+        let z = &ref_orbit.z_ref_f64;
+        QuadTable::build(z.len(), |i| z[i] * 2.0, c_norm, F64_BLA_EPSILON)
+    })
+    .flatten();
     // Table Harmonic LA (G8.2 → routage wisdom G9.3). Construite ici (une fois
     // par render, hors verrou) quand harmonic est candidat ET que la
     // décision de routage est prise : Forced (gate env legacy) → toujours ;
@@ -433,7 +452,7 @@ fn build_bla_entry(
             // En Auto la période ne fait que présélectionner : un essai compte les
             // pas des deux boucles et garde la moins chère.
             let forced = matches!(mode, hla::HarmonicMode::Forced(_));
-            built.filter(|t| forced || harmonic_beats_bla(params, ref_orbit, t, &tables[0])).map(|t| {
+            built.filter(|t| forced || harmonic_beats_bla(params, ref_orbit, t, &tables[0], quad.as_ref())).map(|t| {
                 // Log une-fois-par-table : toujours en Forced (outil d'A/B),
                 // suivant FRACTALL_PERTURB_STATS en Auto (opt-out, comme les
                 // autres lignes perf).
@@ -469,6 +488,7 @@ fn build_bla_entry(
         tables,
         use_dd_tier: params.engine.use_dd_tier,
         dd_table,
+        quad,
         bla_exp,
         harmonic,
     }))
@@ -635,7 +655,8 @@ pub fn prewarm_bla_entry(params: &FractalParams, ref_orbit: &ReferenceOrbit) {
 pub(crate) struct DdLanesFrame {
     z_ref: Vec<[f64; 4]>,
     /// Table du second essai, bâtie ici : hors des tâches de tuile.
-    fine: Arc<crate::fractal::bytecode::bla_dd::BlaTableDd>,
+    first: crate::fractal::bytecode::pixel_loop_dd::lanes::DdTable,
+    fine: Arc<crate::fractal::bytecode::pixel_loop_dd::lanes::DdTable>,
     entry: Arc<BlaUnifiedCacheEntry>,
     limits: crate::fractal::bytecode::pixel_loop::PixelLoopLimits,
     params: FractalParams,
@@ -651,10 +672,12 @@ impl DdLanesFrame {
             return None;
         }
         let entry = get_or_build_bla_entry(params, ref_orbit, bla_c_norm(params), None)?;
-        use crate::fractal::bytecode::bla_dd::{BlaTableDd, DD_FINE_EPSILON};
-        let fine = Arc::new(BlaTableDd::build_mandelbrot(&ref_orbit.z_ref_dd, bla_c_norm(params), DD_FINE_EPSILON));
+        use crate::fractal::bytecode::bla_dd::{DD_BLA_EPSILON, DD_FINE_EPSILON};
+        let build = |eps| lanes::DdTable::build(&ref_orbit.z_ref_dd, bla_c_norm(params), eps, quad_enabled());
+        let (first, fine) = (build(DD_BLA_EPSILON), Arc::new(build(DD_FINE_EPSILON)));
         Some(Self {
             z_ref: lanes::plain_orbit(&ref_orbit.z_ref_dd),
+            first,
             fine,
             entry: Arc::clone(&entry),
             limits,
@@ -673,7 +696,7 @@ impl DdLanesFrame {
         use crate::fractal::bytecode::pixel_loop_dd as pdd;
         let table = self.entry.dd_table.as_ref();
         if pdd::lanes::supported(ref_orbit, dcs, &self.limits) {
-            let mut out = pdd::lanes::iterate(&self.z_ref, table, || Arc::clone(&self.fine), dcs, &self.limits, false, true);
+            let mut out = pdd::lanes::iterate(&self.z_ref, Some(&self.first), || Arc::clone(&self.fine), dcs, &self.limits, false, true);
             for (r, dc) in out.iter_mut().zip(dcs) {
                 r.2 = r.2.max(dd_central_bound(&self.params, ref_orbit, dc, r.0, r.1));
             }
@@ -722,7 +745,7 @@ impl F64LanesFrame {
         if entry.harmonic.is_some() || !crate::fractal::bytecode::pixel_loop_scaled::is_plain_mandelbrot(&entry.formula) {
             return None;
         }
-        let reference = lanes::LaneReference::new(ref_orbit, &entry.tables[0])?;
+        let reference = lanes::LaneReference::new(ref_orbit, entry.lane_jumps())?;
         Some(Self { reference, entry: Arc::clone(&entry), limits })
     }
 
@@ -735,7 +758,7 @@ impl F64LanesFrame {
         dcs: &[Complex64],
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Option<Vec<(u32, Complex64, f32, bool)>> {
-        let (table, eps) = (&self.entry.tables[0], F64_BLA_EPSILON_PIXEL);
+        let (table, eps) = (self.entry.lane_jumps(), F64_BLA_EPSILON_PIXEL);
         let all = crate::fractal::bytecode::pixel_loop_lanes::iterate(&self.reference, table, dcs, self.limits, eps, cancel)?;
         let judge = |(r, dc): (crate::fractal::bytecode::pixel_loop_lanes::LanePixel, &Complex64)| {
             let mut bound = exit_undetermined(r.bound, r.z, ref_orbit.cref + dc, params.bailout, PhaseShape::SQUARE);
@@ -757,6 +780,19 @@ pub(crate) fn with_square_table<R>(
 ) -> R {
     let entry = get_or_build_bla_entry(params, ref_orbit, bla_c_norm(params), None);
     f(entry.as_ref().and_then(|e| e.tables.first()))
+}
+
+impl BlaUnifiedCacheEntry {
+    fn lane_jumps(&self) -> crate::fractal::bytecode::pixel_loop_lanes::Jumps<'_> {
+        use crate::fractal::bytecode::pixel_loop_lanes::Jumps;
+        self.quad.as_ref().map_or(Jumps::Linear(&self.tables[0]), Jumps::Quad)
+    }
+}
+
+/// `FRACTALL_BLA_ORDER=1` : sauts linéaires partout (A/B).
+pub(crate) fn quad_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FRACTALL_BLA_ORDER").as_deref() != Ok("1"))
 }
 
 /// `FRACTALL_F64_LANES=0` : boucle mono-pixel (mêmes bits).

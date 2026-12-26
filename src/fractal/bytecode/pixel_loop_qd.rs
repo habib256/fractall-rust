@@ -470,15 +470,23 @@ mod tests {
             }
             // Mêmes pixels par les voies : qd toujours garanti, td s'il le dit.
             let cancel = std::sync::atomic::AtomicBool::new(false);
-            let st = lanes::Stage {
+            let c_max = 1.0001 * 0.5 * span.to_f64() * 2f64.sqrt();
+            let tables = [lanes::TD_EPSILON, lanes::QD_EPSILON].map(|e| lanes::jumps(&zq.z, c_max, e));
+            assert!(tables.iter().all(|t| t.is_some()));
+            let step_by_step = lanes::Stage {
                 z: &zq.z,
                 points: &points,
                 ref_prec: zq.prec,
                 iteration_max: iter_max,
                 bailout: 25.0,
                 cancel: &cancel,
+                jumps: None,
             };
-            for (name, got) in [("td", lanes::td_stage(&st)), ("qd", lanes::qd_stage(&st))] {
+            // Pas à pas, puis par sauts du second ordre.
+            for (name, jump) in [("td", false), ("td", true), ("qd", false), ("qd", true)] {
+                let table = tables[(name == "qd") as usize].as_ref().filter(|_| jump);
+                let st = lanes::Stage { jumps: table, ..step_by_step };
+                let got = if name == "td" { lanes::td_stage(&st) } else { lanes::qd_stage(&st) };
                 let mut kept = 0;
                 for (k, (g, w)) in got.iter().zip(&want).enumerate() {
                     if g.2 < 1e-6 {
@@ -562,6 +570,7 @@ mod tests {
             iteration_max: n as u32 - 1,
             bailout: 25.0,
             cancel: &cancel,
+            jumps: None,
         };
         assert!(lanes::td_stage(&st)[0].2.is_infinite() && lanes::qd_stage(&st)[0].2.is_infinite());
     }

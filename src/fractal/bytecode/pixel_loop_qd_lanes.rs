@@ -14,6 +14,7 @@ use num_complex::Complex64;
 use rayon::prelude::*;
 
 use super::QD_MAX_SCALE;
+use crate::fractal::bytecode::bla_quad::{self, QuadTable};
 use crate::fractal::bytecode::direct_simd::{LaneNum, QdV, Td, TdV, TP_FMA, V};
 use crate::fractal::bytecode::reliability::reliability_runaway;
 use crate::fractal::perturbation::qd::{ComplexQd, Qd};
@@ -71,6 +72,18 @@ pub(crate) struct Stage<'a> {
     pub iteration_max: u32,
     pub bailout: f64,
     pub cancel: &'a AtomicBool,
+    /// Sauts du second ordre ; `None` : pas à pas.
+    pub jumps: Option<&'a QuadTable<ComplexQd>>,
+}
+
+/// ε des sauts de chaque étage : seize bits au-dessus de son unité d'arrondi, la
+/// marge des tables dd.
+pub(crate) const TD_EPSILON: f64 = 1.0 / (1u128 << 100) as f64 / (1u64 << 36) as f64;
+pub(crate) const QD_EPSILON: f64 = 1.0 / (1u128 << 100) as f64 / (1u128 << 90) as f64;
+
+/// Sauts de l'orbite `z` pour des `|dc| ≤ c_max`.
+pub(crate) fn jumps(z: &[ComplexQd], c_max: f64, epsilon: f64) -> Option<QuadTable<ComplexQd>> {
+    QuadTable::build(z.len(), |i| z[i].mul_pow2(2.0), c_max, epsilon)
 }
 
 #[cfg_attr(
@@ -186,11 +199,66 @@ fn drive<N: PertNum>(st: &Stage, queue: &AtomicUsize) -> Vec<(usize, LaneResult)
         let (br, bi) = (dr.scale(hdown), di.scale(hdown));
         let ar = zr.scale(two * hup).add(br);
         let ai = zi.scale(two * hup).add(bi);
-        let nr = ar.mul(br).sub(ai.mul(bi)).add(cr);
-        let ni = ar.mul(bi).add(ai.mul(br)).add(ci);
+        let (mut ar, mut ai, mut br, mut bi, mut kr, mut ki) = (ar, ai, br, bi, cr, ci);
+        // Voies qui sautent : `δ' = P·δ + Q·dc`, `(pas, borne)`.
+        let mut leap = [(0u32, 0.0f64); L];
+        if let Some(table) = st.jumps {
+            let (mut qr, mut qi) = (zero, zero);
+            for l in 0..L {
+                if idx[l] == FREE || !table.aligned(m[l]) {
+                    continue;
+                }
+                let f = down.0[l] * table.up;
+                let w = Complex64::new(dr.hi().0[l] * f, di.hi().0[l] * f);
+                let g = Complex64::new(cr.hi().0[l] * f, ci.hi().0[l] * f);
+                let (size, spread) = (bla_quad::abs(w), 2.0 * err[l] * f);
+                let Some(node) = table.lookup(m[l], |n| size < n.r) else { continue };
+                if !(spread <= node.r) || n[l].saturating_add(node.l) > iteration_max || m[l] + node.l as usize >= ref_len {
+                    continue;
+                }
+                let sa = bla_quad::abs(node.a.hi()) * (1.0 + 8e-6) + bla_quad::abs(node.c) * spread;
+                let sb = bla_quad::abs(node.b.hi()) * (1.0 + 8e-6);
+                let d_s = dr.hi().0[l].abs() + di.hi().0[l].abs();
+                let moved = sa * d_s + sb * dc_l1[l];
+                // Saut qui peut passer par-dessus l'évasion : pas direct.
+                let w1 = z[m[l] + node.l as usize].hi();
+                if !(w1.re.hypot(w1.im) + moved * down.0[l] < bailout * (1.0 - 1e-12)) {
+                    continue;
+                }
+                let (p, q) = node.bend(w, g);
+                let plus = |a: ComplexQd, b: Complex64| a.add(ComplexQd { re: Qd::from_f64(b.re), im: Qd::from_f64(b.im) });
+                let (p, q) = (plus(node.a, p), plus(node.b, q));
+                ar.set_lane(l, N::scalar(p.re));
+                ai.set_lane(l, N::scalar(p.im));
+                br.set_lane(l, N::scalar(dr.lane(l)));
+                bi.set_lane(l, N::scalar(di.lane(l)));
+                qr.set_lane(l, N::scalar(q.re));
+                qi.set_lane(l, N::scalar(q.im));
+                let local = (table.epsilon * node.l as f64 + 2.0 * gamma) * moved + u_ref * node.gain * up.0[l];
+                leap[l] = (node.l, sa * err[l] + local);
+            }
+            if leap.iter().any(|j| j.0 > 0) {
+                let (sr, si) = (qr.mul(cr).sub(qi.mul(ci)), qr.mul(ci).add(qi.mul(cr)));
+                for l in (0..L).filter(|&l| leap[l].0 > 0) {
+                    kr.set_lane(l, N::scalar(sr.lane(l)));
+                    ki.set_lane(l, N::scalar(si.lane(l)));
+                }
+            }
+        }
+        let nr = ar.mul(br).sub(ai.mul(bi)).add(kr);
+        let ni = ar.mul(bi).add(ai.mul(br)).add(ki);
         for l in 0..L {
             if idx[l] == FREE {
                 m[l] = 0;
+                continue;
+            }
+            if leap[l].0 > 0 {
+                (n[l], m[l], err[l]) = (n[l] + leap[l].0, m[l] + leap[l].0 as usize, leap[l].1);
+                if !(err[l] * down.0[l] < runaway) {
+                    out.push((idx[l], (n[l], Complex64::new(fr.0[l], fi.0[l]), f32::INFINITY)));
+                    idx[l] = FREE;
+                    m[l] = 0;
+                }
                 continue;
             }
             let d_s = dr.hi().0[l].abs() + di.hi().0[l].abs();

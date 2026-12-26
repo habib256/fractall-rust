@@ -237,6 +237,14 @@ impl StepObserver for ShadowTracker {
 }
 
 impl ShadowTracker {
+    /// Saut du second ordre (`bla_quad`) : `a_abs` ≥ |∂δ'/∂δ| dans le rayon,
+    /// `c_err` ≥ |C|·E. Arrondi : deux additions de plus par coefficient.
+    #[inline(always)]
+    pub(crate) fn quad(&mut self, a_abs: f64, c_err: f64, a_delta: Complex64, b_dc: Complex64, l: u32) {
+        let local = (self.bla_epsilon * l as f64 + 2.0 * GAMMA) * (l1(a_delta) + l1(b_dc));
+        self.err = (a_abs + c_err) * self.err + local;
+    }
+
     /// Saut LA CONFORME de `l` pas (chemin Harmonic LA : `A` complexe) :
     /// même modèle que le hook `bla` (troncature `l·ε`), mais `σ₁(A) = |A|`
     /// est passé par l'appelant, calculé SANS carré (`hypot`). Les segments

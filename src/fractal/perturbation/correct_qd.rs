@@ -83,6 +83,10 @@ pub(super) fn correct_pixels_qd(
                 break;
             }
             let points: Vec<_> = todo.iter().filter_map(|&i| scaled[i]).collect();
+            let size = |(c, s): &(ComplexQd, i32)| c.hi().norm() * 2f64.powi(-s);
+            let c_max = points.iter().map(size).fold(0.0, f64::max);
+            let epsilon = [lanes::TD_EPSILON, lanes::QD_EPSILON][k];
+            let jumps = super::delta::quad_enabled().then(|| lanes::jumps(&zq.z, c_max * 1.0001, epsilon)).flatten();
             let got = stage(&lanes::Stage {
                 z: &zq.z,
                 points: &points,
@@ -90,6 +94,7 @@ pub(super) fn correct_pixels_qd(
                 iteration_max: limits.iteration_max,
                 bailout: limits.bailout,
                 cancel,
+                jumps: jumps.as_ref(),
             });
             for (&i, r) in todo.iter().zip(got) {
                 let (it, z, ok) = judge(r);

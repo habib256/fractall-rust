@@ -783,13 +783,10 @@ fn correct_pixels_dd(
     // temps « bla » de la correction). Mêmes entrées (`z_ref_dd`, `c_norm`,
     // ε = 2⁻⁸⁰) que la table du tier dd plein cadre ⇒ même table.
     use crate::fractal::bytecode::bla_dd::{BlaTableDd, DD_BLA_EPSILON, DD_FINE_EPSILON};
-    let build = |eps| BlaTableDd::build_mandelbrot(&orbit.z_ref_dd, delta::bla_c_norm(&dd_params), eps);
-    let dd_table = build(DD_BLA_EPSILON);
+    let c_norm = delta::bla_c_norm(&dd_params);
     let limits = crate::fractal::bytecode::pixel_loop::PixelLoopLimits::from(&dd_params);
     let track_dd = track && crate::fractal::bytecode::reliability::reliability_tracks_dd();
     let runaway = crate::fractal::bytecode::reliability::reliability_runaway() as f32;
-    let t_bla = t1.elapsed();
-    let t2 = Instant::now();
     let width = params.width.max(1) as usize;
     let (x_range, y_range) = effective_spans_dd(params);
     let width_dd = DdE::from_f64(params.width.max(1) as f64);
@@ -844,13 +841,19 @@ fn correct_pixels_dd(
     // Détecteur de fiabilité au niveau dd : un pixel dont la borne dd
     // s'emballe ENCORE (sensibilité > 106 b) est rendu « encore glitché » →
     // l'appelant le recalcule en qd / GMP.
+    let (t_bla, t2);
     let results: Vec<(u32, Complex64, f32, bool)> = if pdd::lanes::supported(orbit, &dcs, &limits) {
+        let build = |eps| pdd::lanes::DdTable::build(&orbit.z_ref_dd, c_norm, eps, delta::quad_enabled());
         let z_ref = pdd::lanes::plain_orbit(&orbit.z_ref_dd);
-        pdd::lanes::iterate(&z_ref, Some(&dd_table), || Arc::new(build(DD_FINE_EPSILON)), &dcs, &limits, true, track_dd)
+        let table = build(DD_BLA_EPSILON);
+        (t_bla, t2) = (t1.elapsed(), Instant::now());
+        pdd::lanes::iterate(&z_ref, Some(&table), || Arc::new(build(DD_FINE_EPSILON)), &dcs, &limits, true, track_dd)
             .into_iter()
             .map(|(it, z, b)| (it, z, b, false))
             .collect()
     } else {
+        let dd_table = BlaTableDd::build_mandelbrot(&orbit.z_ref_dd, c_norm, DD_BLA_EPSILON);
+        (t_bla, t2) = (t1.elapsed(), Instant::now());
         // Boucle dd appelée DIRECTEMENT (c'est la branche que prend
         // `iterate_pixel_with_dd` pour un Mandelbrot `use_dd_tier` à orbite
         // dd : mêmes arguments, `glitched` = `ref_exhausted`, toujours faux

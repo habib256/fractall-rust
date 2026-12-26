@@ -11,13 +11,18 @@
 //! ([`Px::settle`]). Le plus grand rayon BLA utilisable à chaque indice est rangé
 //! avec l'orbite : savoir qu'aucun saut n'est possible ne coûte qu'une
 //! comparaison, sans lire la table.
+//!
+//! La production saute par la table du second ordre ([`QuadTable`]), qui laisse 4 à
+//! 10 fois moins de pas directs ; la table linéaire de la boucle mono-pixel sert
+//! le verrou bit à bit.
 
 use num_complex::Complex64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::bla_dual::{BlaTableUnified, BLA_SKIP_LEVELS};
+use super::bla_quad::{self, QuadTable};
 use super::pixel_loop::PixelLoopLimits;
-use super::reliability::{ShadowTracker, StepObserver, GAMMA, U};
+use super::reliability::{ShadowTracker, StepCount, StepObserver, GAMMA, U};
 use crate::fractal::perturbation::orbit::ReferenceOrbit;
 
 const L: usize = 8;
@@ -37,14 +42,29 @@ pub(crate) struct LanePixel {
     pub exhausted: bool,
 }
 
+/// Table de sauts d'une frame.
+#[derive(Clone, Copy)]
+pub(crate) enum Jumps<'a> {
+    Linear(&'a BlaTableUnified),
+    Quad(&'a QuadTable<Complex64>),
+}
+
 impl LaneReference {
     /// `None` : référence périodique, trop courte, ou qui ne part pas de 0.
-    pub(crate) fn new(orbit: &ReferenceOrbit, bla: &BlaTableUnified) -> Option<Self> {
+    pub(crate) fn new(orbit: &ReferenceOrbit, bla: Jumps) -> Option<Self> {
         let z = &orbit.z_ref_f64;
         if z.len() < 4 || orbit.cycle_period != 0 || z[0] != Complex64::new(0.0, 0.0) {
             return None;
         }
-        Some(Self { at: reach_by_index(z, Some(bla)), atom_truncated: orbit.atom_truncated })
+        let at = match bla {
+            Jumps::Linear(bla) => reach_by_index(z, Some(bla)),
+            Jumps::Quad(table) => {
+                let mut at = reach_by_index(z, None);
+                table.for_each_radius(|m, r2| at[m][2] = at[m][2].max(r2));
+                at
+            }
+        };
+        Some(Self { at, atom_truncated: orbit.atom_truncated })
     }
 }
 
@@ -67,7 +87,7 @@ pub(crate) fn reach_by_index(z: &[Complex64], bla: Option<&BlaTableUnified>) -> 
 /// Réglages communs aux pixels d'un appel.
 struct Ctx<'a> {
     r: &'a LaneReference,
-    bla: &'a BlaTableUnified,
+    bla: Jumps<'a>,
     max: u32,
     bailout_sqr: f64,
     epsilon: f64,
@@ -148,7 +168,11 @@ impl Px {
     /// Saut BLA : mêmes gardes que la boucle mono-pixel. `false` : refusé.
     #[inline(always)]
     fn jump(&mut self, c: &Ctx) -> bool {
-        let Some(node) = c.bla.lookup(self.m, self.d_sqr) else { return false };
+        let bla = match c.bla {
+            Jumps::Linear(bla) => bla,
+            Jumps::Quad(table) => return self.quad_jump(c, table),
+        };
+        let Some(node) = bla.lookup(self.m, self.d_sqr) else { return false };
         let (n, m, len) = (self.n + node.l, self.m + node.l as usize, c.r.at.len());
         if n > c.max || m >= len || (c.r.atom_truncated && m + 1 >= len) {
             return false;
@@ -162,6 +186,33 @@ impl Px {
             return false;
         }
         self.track.bla(&a, &b, ad, bd, node.l);
+        (self.n, self.m, self.delta) = (n, m, cand);
+        self.z_sqr = if cand.is_finite() { z_sqr } else { f64::NAN };
+        self.d_sqr = cand.norm_sqr();
+        true
+    }
+
+    /// Saut du second ordre : mêmes gardes, et l'erreur accumulée doit tenir
+    /// dans le rayon.
+    #[inline(always)]
+    fn quad_jump(&mut self, c: &Ctx, table: &QuadTable<Complex64>) -> bool {
+        let (d_sqr, spread) = (self.d_sqr, 4.0 * self.track.err * self.track.err);
+        let Some(node) = table.lookup(self.m, |n| d_sqr < n.r2) else { return false };
+        let (n, m, len) = (self.n + node.l, self.m + node.l as usize, c.r.at.len());
+        if n > c.max || m >= len || (c.r.atom_truncated && m + 1 >= len) || !(spread <= node.r2) {
+            return false;
+        }
+        let (d, dc) = (self.delta, self.dc);
+        let (p, q) = node.bend(d * table.up, dc * table.up);
+        let (ad, bd) = ((node.a + p) * d, (node.b + q) * dc);
+        let cand = ad + bd;
+        let z = c.r.at[m];
+        let z_sqr = (Complex64::new(z[0], z[1]) + cand).norm_sqr();
+        if z_sqr >= c.bailout_sqr {
+            return false;
+        }
+        let c_err = bla_quad::abs(node.c) * (self.track.err * table.up);
+        self.track.quad(bla_quad::abs(node.a) * (1.0 + 8e-6), c_err, ad, bd, node.l);
         (self.n, self.m, self.delta) = (n, m, cand);
         self.z_sqr = if cand.is_finite() { z_sqr } else { f64::NAN };
         self.d_sqr = cand.norm_sqr();
@@ -353,7 +404,7 @@ impl Round for Avx2 {
 /// Itère les pixels `dcs`. `None` si `cancel`.
 pub(crate) fn iterate(
     r: &LaneReference,
-    bla: &BlaTableUnified,
+    bla: Jumps,
     dcs: &[Complex64],
     limits: PixelLoopLimits,
     epsilon: f64,
@@ -366,6 +417,22 @@ pub(crate) fn iterate(
         return unsafe { run_avx2(&c, dcs, cancel) };
     }
     run::<Portable>(&c, dcs, cancel)
+}
+
+/// Pas d'un pixel par ces sauts (essai qui choisit entre eux et Harmonic LA).
+pub(crate) fn count_steps(r: &LaneReference, bla: Jumps, dc: Complex64, limits: PixelLoopLimits) -> StepCount {
+    let c = Ctx { r, bla, max: limits.iteration_max, bailout_sqr: limits.bailout * limits.bailout, epsilon: U };
+    let mut p = Px::new(0, dc, U);
+    let mut count = StepCount::default();
+    while !p.exhausted && p.n < c.max && p.z_sqr < c.bailout_sqr {
+        if r.at.get(p.m).is_some_and(|a| p.d_sqr < a[2]) && p.jump(&c) {
+            count.jumps += 1;
+        } else {
+            p.step(&c);
+            count.direct += 1;
+        }
+    }
+    count
 }
 
 /// Limites que les voies respectent : aucun plafond de pas propre.
