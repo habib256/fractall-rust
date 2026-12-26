@@ -248,7 +248,7 @@ pub fn correct_std_pixels_cached(
                 Some(phase) => {
                     fixed_point = direct_fixed_applies(params, &phase);
                     no_stage &= !fixed_point && !direct_stage_fits(params, 212.0);
-                    direct_stages(params, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, flagged, cancel)
+                    direct_stages(params, &phase, &ctx.cx, &ctx.cy, &ctx.dc_ctx, flagged, Some((iterations, zs)), cancel)
                 }
                 None => (Vec::new(), flagged.to_vec()),
             };

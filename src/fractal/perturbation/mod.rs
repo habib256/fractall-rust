@@ -533,6 +533,8 @@ fn sampled_stage(
 /// Étages DIRECTS d'une correction : double-double, triple-double puis
 /// quad-double (`FRACTALL_DIRECT_TD=0` / `FRACTALL_DIRECT_QD=0` coupent les
 /// deux derniers). Renvoie `(pixels garantis, pixels à recalculer en GMP)`.
+/// `current` : comptes et `z` f64 de l'image, d'où partent les preuves de
+/// `bounded`.
 pub(crate) fn direct_stages(
     params: &FractalParams,
     phase: &[crate::fractal::bytecode::Phase],
@@ -540,8 +542,14 @@ pub(crate) fn direct_stages(
     cy: &Float,
     dc_ctx: &DcGmpContext,
     flagged: &[usize],
+    current: Option<(&[u32], &[Complex64])>,
     cancel: &AtomicBool,
 ) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
+    let (bounded, flagged) = match current {
+        Some(current) => bounded::split_bounded(params, phase, (cx, cy), dc_ctx, flagged, current, cancel),
+        None => (Vec::new(), flagged.to_vec()),
+    };
+    let flagged = &flagged[..];
     let t = Instant::now();
     let (mut fixed, rest) = if direct_stage_fits(params, 106.0) {
         sampled_stage(flagged, DD_MIN_KEPT, |px| direct_dd_pixels(params, phase, cx, cy, dc_ctx, &px))
@@ -569,6 +577,7 @@ pub(crate) fn direct_stages(
             rest.len()
         );
     }
+    fixed.extend(bounded);
     (fixed, rest)
 }
 
@@ -608,7 +617,7 @@ fn settle_circle_pixels(
     let cx = parse(&params.center_x_hp, params.center_x);
     let cy = parse(&params.center_y_hp, params.center_y);
     let dc_ctx = DcGmpContext::new(params, prec);
-    let (fixed, _) = direct_stages(params, &phase, &cx, &cy, &dc_ctx, &at, cancel);
+    let (fixed, _) = direct_stages(params, &phase, &cx, &cy, &dc_ctx, &at, None, cancel);
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
@@ -1011,7 +1020,7 @@ pub fn recompute_pixels_cpu(
         // itération que le GMP ; un pixel qu'ils ne garantissent pas garde le
         // chemin GMP (cf. `bytecode::direct_dd`).
         if let Some(phase) = direct_dd_phase(params, shallow_direct) {
-            let (fixed, rest) = direct_stages(params, &phase, &cx, &cy, &dc_ctx, &escalate, &NEVER_CANCELLED);
+            let (fixed, rest) = direct_stages(params, &phase, &cx, &cy, &dc_ctx, &escalate, None, &NEVER_CANCELLED);
             out.extend(fixed);
             escalate = rest;
         }
@@ -1040,6 +1049,7 @@ pub mod nonconformal;
 pub mod nucleus;
 pub mod orbit;
 mod orbit_par;
+mod bounded;
 pub mod pixel_math;
 mod precision;
 mod progress;
@@ -2152,7 +2162,7 @@ pub fn render_perturbation_with_cache(
                     let cy = parse(&params.center_y_hp, params.center_y);
                     let dc_ctx = DcGmpContext::new(params, prec);
                     let (fixed, rest) =
-                        direct_stages(params, &phase, &cx, &cy, &dc_ctx, &unreliable_indices, cancel);
+                        direct_stages(params, &phase, &cx, &cy, &dc_ctx, &unreliable_indices, Some((&iterations, &zs)), cancel);
                     if cancel.load(Ordering::Relaxed) {
                         return None;
                     }
