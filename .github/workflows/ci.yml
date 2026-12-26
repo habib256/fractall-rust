@@ -93,7 +93,13 @@ jobs:
   # avec les noyaux AVX2+FMA aiguillés à l'exécution (défaut) PUIS sans
   # (`FRACTALL_SIMD_DISPATCH=0` : chemin Dekker des CPU sans FMA).
   test-baseline:
-    name: Tests baseline x86-64 (cible des releases)
+    # Deux jobs parallèles : chaque cible se compile en LTO complet (16 à 23 min),
+    # l'une après l'autre elles dépassaient la limite du job.
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [lib, goldens]
+    name: Tests baseline x86-64 (${{ matrix.suite }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -117,12 +123,15 @@ jobs:
           cache-targets: "false"
 
       - name: Unit tests (lib, baseline)
+        if: matrix.suite == 'lib'
         run: cargo test --release --locked --lib
 
       - name: Golden image tests (baseline, dispatch AVX2+FMA à l'exécution)
+        if: matrix.suite == 'goldens'
         run: cargo test --release --locked --test golden_images
 
       - name: Golden image tests (baseline, sans dispatch — chemin sans FMA)
+        if: matrix.suite == 'goldens'
         env:
           FRACTALL_SIMD_DISPATCH: "0"
         run: cargo test --release --locked --test golden_images
