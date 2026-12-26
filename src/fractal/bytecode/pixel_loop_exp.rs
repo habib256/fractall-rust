@@ -22,7 +22,6 @@ use num_complex::Complex64;
 
 use super::bla_dual::{BlaTableUnified, ALIGN_MASK};
 use super::bla_dual_exp::BlaTableUnifiedExp;
-use super::delta_form::DeltaStateExp;
 use super::{Formula, Op, Phase};
 use crate::fractal::perturbation::counter::PixelCounter;
 use crate::fractal::perturbation::orbit::ReferenceOrbit;
@@ -82,7 +81,7 @@ fn skip_delta_sq(delta: ComplexExp, two_z_delta: ComplexExp) -> bool {
 /// activer le path spécialisé qui évite le dispatch opcode et l'update
 /// wasted de `z_ref` dans DeltaStateExp.
 #[inline]
-fn phase_is_mandelbrot(phase: &Phase) -> bool {
+pub(super) fn phase_is_mandelbrot(phase: &Phase) -> bool {
     phase.ops.len() == 2 && matches!(phase.ops[0], Op::Sqr) && matches!(phase.ops[1], Op::Add)
 }
 
@@ -118,24 +117,27 @@ pub fn iterate_pixel_unified_exp(
     delta_initial: ComplexExp,
     limits: crate::fractal::bytecode::pixel_loop::PixelLoopLimits,
 ) -> UnifiedPixelResultExp {
+    let origin_nonzero = ref_orbit
+        .z_ref
+        .first()
+        .is_some_and(|z| z.re.mantissa != 0.0 || z.im.mantissa != 0.0);
+    if formula.phases.len() > 1 || !phase_is_mandelbrot(&formula.phases[0]) || origin_nonzero {
+        let tables = bla_exp.map_or(&[][..], std::slice::from_ref);
+        let px = super::pixel_loop_exp_family::ExpPixel { c_ref, dc, delta0: delta_initial };
+        return super::pixel_loop_exp_family::iterate(ref_orbit, tables, formula, px, limits);
+    }
     let crate::fractal::bytecode::pixel_loop::PixelLoopLimits {
         iteration_max,
         bailout,
         max_perturb_iterations,
         max_bla_steps,
     } = limits;
-    // G4 jalon 4 : hybrides multi-phase deep (> 1e13, ComplexExp). Pas de BLA
-    // (table construite pour UNE phase précise, pas applicable au mélange —
-    // mirror du path f64 `iterate_pixel_unified_multi_phase`), rebasing F3 en
-    // FloatExp. Pour une formule mono-phase [M] ce chemin n'est PAS pris (fast
-    // path Mandelbrot ci-dessous), donc l'invariant [M,M]==[M] compare bien le
-    // multi-phase au fast path.
-    if formula.phases.len() > 1 {
-        return iterate_pixel_unified_exp_multi_phase(
+    // Path atom-tronqué (`FRACTALL_ATOM_PERIOD`) : variant HP ComplexExp
+    // ref + BLA FloatExp (réf f64/BLA f64 zéroent les grazes ~1e-8000).
+    if atom_hp_enabled() {
+        return iterate_pixel_unified_exp_mandelbrot_hp(
             ref_orbit,
-            &[],
-            formula,
-            c_ref,
+            bla_exp,
             dc,
             delta_initial,
             iteration_max,
@@ -144,77 +146,9 @@ pub fn iterate_pixel_unified_exp(
             max_bla_steps,
         );
     }
-    let phase = &formula.phases[0];
-    iterate_pixel_unified_exp_single_phase(
+    iterate_pixel_unified_exp_mandelbrot(
         ref_orbit,
         bla,
-        bla_exp,
-        phase,
-        c_ref,
-        dc,
-        delta_initial,
-        iteration_max,
-        bailout,
-        max_perturb_iterations,
-        max_bla_steps,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn iterate_pixel_unified_exp_single_phase(
-    ref_orbit: &ReferenceOrbit,
-    bla: &BlaTableUnified,
-    bla_exp: Option<&BlaTableUnifiedExp>,
-    phase: &Phase,
-    c_ref: Complex64,
-    dc: ComplexExp,
-    delta_initial: ComplexExp,
-    iteration_max: u32,
-    bailout: f64,
-    max_perturb_iterations: u32,
-    max_bla_steps: u32,
-) -> UnifiedPixelResultExp {
-    // Hot path Mandelbrot : évite DeltaStateExp::step (dispatch opcode + update
-    // wasted de z_ref) en inlinant `δ' = 2·Z·δ + δ² + dc`.
-    if phase_is_mandelbrot(phase) {
-        // Path atom-tronqué (`FRACTALL_ATOM_PERIOD`) : variant HP ComplexExp
-        // ref + BLA FloatExp (réf f64/BLA f64 zéroent les grazes ~1e-8000).
-        // … et TOUTE référence dont `Z[0] ≠ 0` (Julia), même sous
-        // `FRACTALL_ATOM_PERIOD=0` : seule la boucle HP rebase relativement à
-        // `Z[0]` (cf. pixel_loop.rs `DirectKernel::REF_ORIGIN_NONZERO`).
-        let origin_nonzero = ref_orbit
-            .z_ref
-            .first()
-            .is_some_and(|z| z.re.mantissa != 0.0 || z.im.mantissa != 0.0);
-        if atom_hp_enabled() || origin_nonzero {
-            return iterate_pixel_unified_exp_mandelbrot_hp(
-                ref_orbit,
-                bla_exp,
-                dc,
-                delta_initial,
-                iteration_max,
-                bailout,
-                max_perturb_iterations,
-                max_bla_steps,
-            );
-        }
-        return iterate_pixel_unified_exp_mandelbrot(
-            ref_orbit,
-            bla,
-            dc,
-            delta_initial,
-            iteration_max,
-            bailout,
-            max_perturb_iterations,
-            max_bla_steps,
-        );
-    }
-    let _ = c_ref;
-    iterate_pixel_unified_exp_generic(
-        ref_orbit,
-        bla,
-        phase,
-        c_ref,
         dc,
         delta_initial,
         iteration_max,
@@ -574,14 +508,6 @@ fn iterate_pixel_unified_exp_mandelbrot_hp_impl<O: StepObserverExp>(
     let mut bla_steps = 0u32;
     let mut iters_ptb = 0u32;
     const REDUCE_INTERVAL: u32 = 250;
-    // Origine de la référence : 0 sauf Julia (`Z[0]` = centre de la vue).
-    let origin = ref_orbit.z_ref[0];
-    let origin_nonzero = origin.re.mantissa != 0.0 || origin.im.mantissa != 0.0;
-    let neg_origin = ComplexExp {
-        re: FloatExp::zero() - origin.re,
-        im: FloatExp::zero() - origin.im,
-    };
-
     // Structure de boucle F3 (`hybrid.cc:287-345`) : le **rebase** (`|Z+δ|²<|δ|²`
     // OU bout de référence) est testé au DÉBUT de chaque itération, AVANT le
     // lookup BLA. Un skip BLA repasse alors par le rebase avant le prochain
@@ -604,21 +530,8 @@ fn iterate_pixel_unified_exp_mandelbrot_hp_impl<O: StepObserverExp>(
         // `z_abs = Z[m]+δ` du bailout EST `z_curr` (mêmes opérandes, même
         // opération ⇒ mêmes bits) et la norme de δ du lookup BLA est
         // `delta_norm` — deux normes FloatExp et un add complexe épargnés.
-        // Julia : `z − Z[0]` formé comme `(Z[m] − Z[0]) + δ`, JAMAIS
-        // `(Z[m] + δ) − Z[0]` (δ y est absorbé par Z[m] : cf. pixel_loop.rs
-        // `DirectKernel::REF_ORIGIN_NONZERO`).
-        let rel_origin = if origin_nonzero {
-            z_m0.add(neg_origin).add(delta)
-        } else {
-            z_curr
-        };
         let (rebase_mid, z_curr_norm, delta_norm) = if end_of_ref {
             (false, FloatExp::zero(), FloatExp::zero())
-        } else if origin_nonzero {
-            // Julia : rebase relatif à `Z[0] ≠ 0` ; jamais pris si Z[0] = 0.
-            let zc = z_curr.norm_sqr_fexp();
-            let dn = delta.norm_sqr_fexp();
-            (rel_origin.norm_sqr_fexp() < dn, zc, dn)
         } else {
             let zc = z_curr.norm_sqr_fexp();
             let dn = delta.norm_sqr_fexp();
@@ -630,13 +543,13 @@ fn iterate_pixel_unified_exp_mandelbrot_hp_impl<O: StepObserverExp>(
                 c.set_ref_index(m_wrapped);
             } else {
                 obs.rebase(z_m0, z_curr);
-                delta = rel_origin;
+                delta = z_curr;
                 c.rebase();
                 rebase_count += 1;
             }
         } else if rebase_mid {
             obs.rebase(z_m0, z_curr);
-            delta = rel_origin;
+            delta = z_curr;
             c.rebase();
             rebase_count += 1;
         }
@@ -749,392 +662,6 @@ fn iterate_pixel_unified_exp_mandelbrot_hp_impl<O: StepObserverExp>(
     UnifiedPixelResultExp {
         iteration: c.n(),
         z_final: ref_orbit.z_ref_f64[final_m as usize] + delta_approx,
-        rebase_count,
-        bla_steps,
-        ref_exhausted: false,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn iterate_pixel_unified_exp_generic(
-    ref_orbit: &ReferenceOrbit,
-    bla: &BlaTableUnified,
-    phase: &Phase,
-    c_ref: Complex64,
-    dc: ComplexExp,
-    delta_initial: ComplexExp,
-    iteration_max: u32,
-    bailout: f64,
-    max_perturb_iterations: u32,
-    max_bla_steps: u32,
-) -> UnifiedPixelResultExp {
-    let bailout_sqr = bailout * bailout;
-    let ref_len = ref_orbit.z_ref_f64.len();
-    if ref_len < 2 {
-        return UnifiedPixelResultExp {
-            iteration: 0,
-            z_final: Complex64::new(0.0, 0.0),
-            rebase_count: 0,
-            bla_steps: 0,
-            ref_exhausted: false,
-        };
-    }
-    // Référence escape-time tronquée : pas de fallback GMP — on rebase au bout
-    // (F3 `hybrid.cc:301`). Cf. variante Mandelbrot pour le détail (G2).
-
-    let mut delta = delta_initial;
-    let mut c = PixelCounter::new();
-    let mut rebase_count = 0u32;
-    let mut bla_steps = 0u32;
-    let mut iters_ptb = 0u32;
-    let ref_exhausted_flag = false;
-
-    // Reduce périodique (cf. rust-fractal-core) pour éviter la perte de
-    // précision graduelle sur les mantissas après beaucoup d'itérations.
-    const REDUCE_INTERVAL: u32 = 250;
-
-    while c.keep_iterating(iteration_max)
-        && (max_perturb_iterations == 0 || iters_ptb < max_perturb_iterations)
-        && (max_bla_steps == 0 || bla_steps < max_bla_steps)
-    {
-        let z_m = ref_orbit.z_ref_f64[c.m_usize()];
-        // Bailout : |Z + δ|² ≥ bailout² (les magnitudes après évasion sont
-        // dans la range f64 normale donc to_complex64_approx est OK).
-        let delta_approx = delta.to_complex64_approx();
-        let z_abs = z_m + delta_approx;
-        if z_abs.norm_sqr() >= bailout_sqr {
-            return UnifiedPixelResultExp {
-                iteration: c.n(),
-                z_final: z_abs,
-                rebase_count,
-                bla_steps,
-                ref_exhausted: false,
-            };
-        }
-
-        // BLA lookup. La norme du delta est calculée en FloatExp pour ne
-        // pas underflow ; on prend l'approx f64 SEULEMENT pour comparer au
-        // r² (qui est f64). Si delta est minuscule (exp très négatif), son
-        // norm_sqr_approx vaudra 0.0 → toujours < r² → BLA toujours valide.
-        // C'est cohérent : un delta très petit DOIT pouvoir être absorbé
-        // par n'importe quel BLA.
-        let delta_norm_sqr_fexp = delta.norm_sqr_fexp();
-        if let Some(node) = bla.lookup_fexp(c.m_usize(), delta_norm_sqr_fexp) {
-            let cand_c = c.after_jump(node.l);
-            if cand_c.n() <= iteration_max && cand_c.m_usize() < ref_len {
-                // δ := A·δ + B·dc
-                // A est mat2<f64>. δ peut être ComplexExp (très petit). On
-                // multiplie chaque composante FloatExp par les coefs f64.
-                let a = node.a;
-                let b = node.b;
-                let new_re =
-                    (a.m00 * delta.re) + (a.m01 * delta.im) + (b.m00 * dc.re) + (b.m01 * dc.im);
-                let new_im =
-                    (a.m10 * delta.re) + (a.m11 * delta.im) + (b.m10 * dc.re) + (b.m11 * dc.im);
-                let cand = ComplexExp {
-                    re: new_re,
-                    im: new_im,
-                };
-                // Garde anti-over-skip BLA (mirror `pixel_loop.rs`) : un saut
-                // multi-pas (l ≥ 2) est linéarisé autour de la RÉFÉRENCE, aveugle
-                // à la divergence propre du pixel. Si le point d'arrivée
-                // `Z[m']+δ'` est déjà échappé, l'escape a eu lieu PENDANT le saut
-                // → le pas BLA le rapporterait jusqu'à l-1 itérations trop tard
-                // (bug over-skip, cf. julia-siegel côté f64 déjà corrigé ; le
-                // path exp partageait le même bloc SANS ce guard). Escape
-                // irréversible (|z| > ER ≫ |c|) → tester le seul endpoint suffit.
-                let overshoots_escape = node.l >= 2 && {
-                    let z_end = ref_orbit.z_ref_f64[cand_c.m_usize()] + cand.to_complex64_approx();
-                    z_end.norm_sqr() >= bailout_sqr
-                };
-                if !overshoots_escape {
-                    delta = cand;
-                    c = cand_c;
-                    bla_steps += 1;
-                    if c.n() % REDUCE_INTERVAL == 0 {
-                        delta.reduce();
-                    }
-                    continue;
-                }
-            }
-        }
-
-        // Pas perturbation via DeltaStateExp.
-        let mut state = DeltaStateExp::new(z_m, delta);
-        state.step(phase, c_ref, dc);
-        delta = state.delta;
-        c.step();
-        iters_ptb += 1;
-
-        // NaN / Inf check sur l'approx f64 (suffit pour détecter explosion).
-        let delta_approx = delta.to_complex64_approx();
-        if !delta_approx.re.is_finite() || !delta_approx.im.is_finite() {
-            return UnifiedPixelResultExp {
-                iteration: c.n(),
-                z_final: ref_orbit.z_ref_f64[c.m().min((ref_len - 1) as u32) as usize]
-                    + delta_approx,
-                rebase_count,
-                bla_steps,
-                ref_exhausted: false,
-            };
-        }
-
-        if c.n() % REDUCE_INTERVAL == 0 {
-            delta.reduce();
-        }
-
-        // Rebase F3 (`hybrid.cc:296-307`) : `|Z[m]+δ|² < |δ|²` OU bout de
-        // référence ⇒ z := Z[m]+δ, m := 0. Orbites périodiques : `wrap_periodic`
-        // (cycle m). Escape-time au bout : rebase à 0 (F3) au lieu d'abandonner
-        // → la perturbation reste utilisable (pas de fallback GMP), cf. G2.
-        // ⚠️ `m` peut valoir `ref_len` après le pas → clamp pour éviter le panic
-        // OOB (la branche périodique passe par wrap_periodic, ignore z_curr).
-        let end_of_ref = c.m_usize() + 1 >= ref_len;
-        let m_read = c.m_usize().min(ref_len - 1);
-        let z_m_new = ref_orbit.z_ref_f64[m_read];
-        let z_curr_re = FloatExp::from_f64(z_m_new.re) + delta.re;
-        let z_curr_im = FloatExp::from_f64(z_m_new.im) + delta.im;
-        let z_curr_norm_sqr_fexp = z_curr_re.sqr() + z_curr_im.sqr();
-        let delta_norm_sqr_fexp = delta.norm_sqr_fexp();
-        if end_of_ref {
-            if let Some(m_wrapped) = ref_orbit.wrap_periodic(c.m()) {
-                c.set_ref_index(m_wrapped);
-            } else {
-                delta = ComplexExp {
-                    re: z_curr_re,
-                    im: z_curr_im,
-                };
-                c.rebase();
-                rebase_count += 1;
-            }
-        } else if z_curr_norm_sqr_fexp < delta_norm_sqr_fexp {
-            delta = ComplexExp {
-                re: z_curr_re,
-                im: z_curr_im,
-            };
-            c.rebase();
-            rebase_count += 1;
-        }
-    }
-
-    let final_m = c.m().min((ref_len - 1) as u32);
-    let delta_approx = delta.to_complex64_approx();
-    UnifiedPixelResultExp {
-        iteration: c.n(),
-        z_final: ref_orbit.z_ref_f64[final_m as usize] + delta_approx,
-        rebase_count,
-        bla_steps,
-        ref_exhausted: ref_exhausted_flag,
-    }
-}
-
-/// Hybride multi-phase deep (> 1e13) en ComplexExp. Mirror de
-/// `iterate_pixel_unified_exp_generic` SANS BLA (la table est bâtie pour une
-/// phase, inapplicable au mélange — cf. `pixel_loop.rs::iterate_pixel_unified_
-/// multi_phase`, la version f64), avec cyclage de phase `phases[n % n_phases]`
-/// et rebasing F3 en FloatExp. `ref_exhausted` reste `false` : comme le path
-/// exp single-phase, on rebase inconditionnellement au bout de la référence
-/// (F3 `hybrid.cc:301`), jamais de fallback GMP par-pixel.
-#[allow(clippy::too_many_arguments)]
-pub fn iterate_pixel_unified_exp_multi_phase(
-    ref_orbit: &ReferenceOrbit,
-    tables: &[BlaTableUnified],
-    formula: &Formula,
-    c_ref: Complex64,
-    dc: ComplexExp,
-    delta_initial: ComplexExp,
-    iteration_max: u32,
-    bailout: f64,
-    max_perturb_iterations: u32,
-    max_bla_steps: u32,
-) -> UnifiedPixelResultExp {
-    let bailout_sqr = bailout * bailout;
-    let ref_len = ref_orbit.z_ref_f64.len();
-    if ref_len < 2 {
-        return UnifiedPixelResultExp {
-            iteration: 0,
-            z_final: Complex64::new(0.0, 0.0),
-            rebase_count: 0,
-            bla_steps: 0,
-            ref_exhausted: false,
-        };
-    }
-    let n_phases = formula.phases.len();
-    // G4 jalon 5 : références PAR PHASE + tracking de phase (F3
-    // `hybrid_references` + `hybrid.cc:266-341`), mirror du loop f64.
-    // Invariant : `(phase + m) ≡ n (mod N)` ; chaque rebase (norme OU bout de
-    // réf) fait `phase := (phase + m) % N` AVANT `m := 0`. Pas de wrap_periodic
-    // (Brent gaté OFF pour les hybrides) ni d'exhaustion GMP (z²+c hardcodé).
-    let refs = |p: usize| -> &ReferenceOrbit {
-        if p == 0 {
-            ref_orbit
-        } else {
-            &ref_orbit.hybrid_phase_refs[p - 1]
-        }
-    };
-    // BLA par phase (jalon 5b) : active seulement avec une table par phase.
-    let use_bla = tables.len() == n_phases;
-    // Fast-path Mandelbrot inline (jalon 5g, mirror f64) : bitmask des phases
-    // [Sqr, Add] steppées sans DeltaStateExp (mêmes opérandes/ordre → bit-
-    // identique). > 64 phases → interpréteur générique partout.
-    let mb_mask: u64 = if n_phases <= 64 {
-        formula
-            .phases
-            .iter()
-            .enumerate()
-            .fold(0u64, |acc, (i, ph)| {
-                if phase_is_mandelbrot(ph) {
-                    acc | (1u64 << i)
-                } else {
-                    acc
-                }
-            })
-    } else {
-        0
-    };
-    let mut delta = delta_initial;
-    let mut c = PixelCounter::new();
-    let mut phase: usize = 0;
-    let mut rebase_count = 0u32;
-    let mut bla_steps = 0u32;
-    let mut iters_ptb = 0u32;
-    const REDUCE_INTERVAL: u32 = 250;
-
-    // Cache de la réf de phase COURANTE (jalon 5g) : `phase` ne change qu'au
-    // rebase → slice/longueur/flag rechargés là uniquement.
-    let mut zr: &[Complex64] = &refs(phase).z_ref_f64;
-    let mut ref_len_cur = zr.len();
-    let mut atom_truncated_cur = refs(phase).atom_truncated;
-
-    while c.keep_iterating(iteration_max)
-        && (max_perturb_iterations == 0 || iters_ptb < max_perturb_iterations)
-        && (max_bla_steps == 0 || bla_steps < max_bla_steps)
-    {
-        let z_m = zr[c.m_usize()];
-        let delta_approx = delta.to_complex64_approx();
-        let z_abs = z_m + delta_approx;
-        if z_abs.norm_sqr() >= bailout_sqr {
-            return UnifiedPixelResultExp {
-                iteration: c.n(),
-                z_final: z_abs,
-                rebase_count,
-                bla_steps,
-                ref_exhausted: false,
-            };
-        }
-
-        // Saut BLA (jalon 5b) : table de la phase COURANTE, lookup FloatExp
-        // (mirror du bloc exp générique single-phase : coefs f64, δ ComplexExp).
-        // n et m avancent du même l → invariant (phase+m) ≡ n préservé.
-        if use_bla {
-            let delta_norm_sqr_fexp = delta.norm_sqr_fexp();
-            if let Some(node) = tables[phase].lookup_fexp(c.m_usize(), delta_norm_sqr_fexp) {
-                let cand_c = c.after_jump(node.l);
-                let lands_on_ref_end = atom_truncated_cur && cand_c.m_usize() + 1 >= ref_len_cur;
-                if cand_c.n() <= iteration_max
-                    && cand_c.m_usize() < ref_len_cur
-                    && !lands_on_ref_end
-                {
-                    let a = node.a;
-                    let b = node.b;
-                    let new_re =
-                        (a.m00 * delta.re) + (a.m01 * delta.im) + (b.m00 * dc.re) + (b.m01 * dc.im);
-                    let new_im =
-                        (a.m10 * delta.re) + (a.m11 * delta.im) + (b.m10 * dc.re) + (b.m11 * dc.im);
-                    let cand = ComplexExp {
-                        re: new_re,
-                        im: new_im,
-                    };
-                    // `node.z_land` = bit-copie de `refs(phase)[new_m]`
-                    // (rempli au build cyclé) : pas d'accès tableau.
-                    let overshoots_escape = node.l >= 2 && {
-                        let z_end = node.z_land + cand.to_complex64_approx();
-                        z_end.norm_sqr() >= bailout_sqr
-                    };
-                    if !overshoots_escape {
-                        delta = cand;
-                        c = cand_c;
-                        bla_steps += 1;
-                        if c.n() % REDUCE_INTERVAL == 0 {
-                            delta.reduce();
-                        }
-                        // PAS de rebase-check post-saut : mirror du single-phase
-                        // et du loop f64 multi-phase (check après pas DIRECT
-                        // seulement — un rebase mid-chaîne casse la rampe
-                        // géométrique des skips). Bout de réf sûr : saut
-                        // dépassant rejeté par les bornes → pas direct → rebase
-                        // au bas de boucle (avec màj de phase).
-                        continue;
-                    }
-                }
-            }
-        }
-
-        // Pas perturbation : phase courante = phases[n % n_phases].
-        let ph_idx = (c.n() as usize) % n_phases;
-        if (mb_mask >> (ph_idx & 63)) & 1 != 0 {
-            // Fast-path Mandelbrot (jalon 5g) : δ' = 2·Z·δ + δ² + dc, mêmes
-            // opérandes/ordre que DeltaStateExp [Sqr → Add] → bit-identique.
-            let delta_sq = delta.mul(delta);
-            let two_z = z_m * 2.0;
-            let two_z_delta = delta.mul_complex64(two_z);
-            delta = two_z_delta.add(delta_sq).add(dc);
-        } else {
-            let mut state = DeltaStateExp::new(z_m, delta);
-            state.step(&formula.phases[ph_idx], c_ref, dc);
-            delta = state.delta;
-        }
-        c.step();
-        iters_ptb += 1;
-
-        let delta_approx = delta.to_complex64_approx();
-        if !delta_approx.re.is_finite() || !delta_approx.im.is_finite() {
-            return UnifiedPixelResultExp {
-                iteration: c.n(),
-                z_final: zr[c.m_usize().min(ref_len_cur - 1)] + delta_approx,
-                rebase_count,
-                bla_steps,
-                ref_exhausted: false,
-            };
-        }
-
-        if c.n() % REDUCE_INTERVAL == 0 {
-            delta.reduce();
-        }
-
-        // Rebase F3 (`hybrid.cc:296-307`) : `|Z[m]+δ|² < |δ|²` OU bout de réf ⇒
-        // δ := Z[m]+δ ; phase := (phase+m) % N ; m := 0.
-        // ⚠️ `m` peut valoir `ref_len` après le pas → clamp anti-OOB (lecture
-        // seulement ; la màj de phase utilise le `m` VRAI pour l'invariant).
-        let end_of_ref = c.m_usize() + 1 >= ref_len_cur;
-        let m_read = c.m_usize().min(ref_len_cur - 1);
-        let z_m_new = zr[m_read];
-        let z_curr_re = FloatExp::from_f64(z_m_new.re) + delta.re;
-        let z_curr_im = FloatExp::from_f64(z_m_new.im) + delta.im;
-        let z_curr_norm_sqr_fexp = z_curr_re.sqr() + z_curr_im.sqr();
-        let delta_norm_sqr_fexp = delta.norm_sqr_fexp();
-        if end_of_ref || z_curr_norm_sqr_fexp < delta_norm_sqr_fexp {
-            delta = ComplexExp {
-                re: z_curr_re,
-                im: z_curr_im,
-            };
-            phase = (phase + c.m_usize()) % n_phases;
-            c.rebase();
-            rebase_count += 1;
-            // `phase` a changé : recharger la réf de phase (froid — au plus
-            // 1×/rebase).
-            let r = refs(phase);
-            zr = &r.z_ref_f64;
-            ref_len_cur = zr.len();
-            atom_truncated_cur = r.atom_truncated;
-        }
-    }
-
-    let final_m = c.m_usize().min(ref_len_cur - 1);
-    let delta_approx = delta.to_complex64_approx();
-    UnifiedPixelResultExp {
-        iteration: c.n(),
-        z_final: zr[final_m] + delta_approx,
         rebase_count,
         bla_steps,
         ref_exhausted: false,

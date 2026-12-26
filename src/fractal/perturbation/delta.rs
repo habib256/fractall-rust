@@ -329,12 +329,14 @@ fn build_bla_entry(
     let exp_path_active =
         crate::fractal::perturbation::effective_pixel_size(params) < pixel_size_exp_threshold();
     let bla_exp = if exp_path_active
-        && atom_hp_enabled()
-        && matches!(params.fractal_type, FractalType::Mandelbrot)
+        && (atom_hp_enabled() || !crate::fractal::bytecode::pixel_loop_scaled::is_plain_mandelbrot(formula))
         && ref_orbit.z_ref.len() >= 2
     {
         let epsilon_fexp = FloatExp::from_f64(EXP_BLA_EPSILON);
-        let c_norm_fexp = {
+        let c_norm_fexp = if Formula::is_julia_for(params.fractal_type) {
+            // `dc = 0` pour tous les pixels : le terme B·dc n'existe pas.
+            FloatExp::zero()
+        } else {
             let (sx, sy) = crate::fractal::perturbation::effective_spans_fexp(params);
             let px = sx
                 .abs()
@@ -346,11 +348,16 @@ fn build_bla_entry(
             px * bla_radius_px(params)
         };
         Some(
-            formula
-                .phases
-                .iter()
-                .map(|phase| {
-                    BlaTableUnifiedExp::build(&ref_orbit.z_ref, phase, c_norm_fexp, epsilon_fexp)
+            (0..n_phases)
+                .map(|p| {
+                    let orbit_p = if p == 0 { ref_orbit } else { &ref_orbit.hybrid_phase_refs[p - 1] };
+                    BlaTableUnifiedExp::build_cycled(
+                        &orbit_p.z_ref,
+                        &formula.phases,
+                        p,
+                        c_norm_fexp,
+                        epsilon_fexp,
+                    )
                 })
                 .collect(),
         )
@@ -916,16 +923,58 @@ fn try_bytecode_unified_path(
             });
         }
 
-        if use_exp_path && !multi_phase {
-            // Path ComplexExp pour deep zoom > 1e13.
-            let (c_for_add, dc_for_add_exp) = if is_julia {
-                (
-                    Complex64::new(params.seed.re, params.seed.im),
-                    ComplexExp::zero(),
-                )
+        // ── Tier exp hors Mandelbrot `z² + c` : Julia, familles, hybrides ──
+        if use_exp_path
+            && (is_julia || !crate::fractal::bytecode::pixel_loop_scaled::is_plain_mandelbrot(formula))
+        {
+            use crate::fractal::bytecode::pixel_loop_exp_family as family;
+            if ref_orbit.hybrid_phase_refs.len() + 1 != formula.phases.len() {
+                return None;
+            }
+            let (c, dc_add) = if is_julia {
+                (params.seed, ComplexExp::zero())
             } else {
                 (c_ref, *dc)
             };
+            let px = family::ExpPixel { c_ref: c, dc: dc_add, delta0: *delta0 };
+            let tables = entry.bla_exp.as_deref().unwrap_or(&[]);
+            let limits = crate::fractal::bytecode::pixel_loop::PixelLoopLimits::from(params);
+            let tracks = crate::fractal::bytecode::reliability::reliability_tracks_exp()
+                && if params.is_hybrid_formula() {
+                    hybrid_tracking_enabled()
+                } else {
+                    family_tracking_enabled(params.fractal_type)
+                };
+            let tracked = if tracks {
+                family::iterate_tracked(ref_orbit, tables, formula, px, limits, EXP_BLA_EPSILON)
+            } else {
+                None
+            };
+            let res = if let Some((res, tracker)) = tracked {
+                let last = &formula.phases[res.iteration.saturating_sub(1) as usize % formula.phases.len()];
+                let shape = crate::fractal::bytecode::interp_batch::phase_shape(last).unwrap_or(PhaseShape::SQUARE);
+                let c_px = c + dc_add.to_complex64_approx();
+                error_bound =
+                    exit_undetermined(tracker.error_bound(), res.z_final, c_px, params.bailout, shape);
+                res
+            } else {
+                family::iterate(ref_orbit, tables, formula, px, limits)
+            };
+            return Some(crate::fractal::bytecode::pixel_loop::UnifiedPixelResult {
+                iteration: res.iteration,
+                z_final: res.z_final,
+                rebase_count: res.rebase_count,
+                bla_steps: res.bla_steps,
+                orbit: None,
+                distance: None,
+                is_interior: false,
+                ref_exhausted: false,
+            });
+        }
+
+        if use_exp_path {
+            // Path ComplexExp pour deep zoom > 1e13.
+            let (c_for_add, dc_for_add_exp) = (c_ref, *dc);
             // Table BLA FloatExp : `Some` uniquement en path atom-tronqué HP
             // (FRACTALL_ATOM_PERIOD=1). `None` sinon → path HP correctness-ref
             // lent (sans skip) / path exp f64 par défaut inchangé.
@@ -1054,31 +1103,6 @@ fn try_bytecode_unified_path(
             // refs[p], cf. build_bla_entry). Le dispatch générique
             // (`iterate_pixel_unified_full`/`_exp`) passe `&[]` (sans BLA)
             // pour les callers sans tables par phase.
-            if use_exp_path {
-                let res_exp =
-                    crate::fractal::bytecode::pixel_loop_exp::iterate_pixel_unified_exp_multi_phase(
-                        ref_orbit,
-                        &entry.tables,
-                        formula,
-                        c_ref,
-                        *dc,
-                        *delta0,
-                        params.iteration_max,
-                        params.bailout,
-                        params.perturbation.max_perturb_iterations,
-                        params.perturbation.max_bla_steps,
-                    );
-                return Some(crate::fractal::bytecode::pixel_loop::UnifiedPixelResult {
-                    iteration: res_exp.iteration,
-                    z_final: res_exp.z_final,
-                    rebase_count: res_exp.rebase_count,
-                    bla_steps: res_exp.bla_steps,
-                    orbit: None,
-                    distance: None,
-                    is_interior: false,
-                    ref_exhausted: res_exp.ref_exhausted,
-                });
-            }
             // Détecteur de fiabilité (2026-12-25) : même boucle avec traqueur.
             if crate::fractal::bytecode::reliability::reliability_mode().tracks()
                 && hybrid_tracking_enabled()
