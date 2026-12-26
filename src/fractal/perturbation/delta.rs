@@ -634,6 +634,8 @@ pub fn prewarm_bla_entry(params: &FractalParams, ref_orbit: &ReferenceOrbit) {
 /// (`pixel_loop_dd::lanes`).
 pub(crate) struct DdLanesFrame {
     z_ref: Vec<[f64; 4]>,
+    /// Table du second essai, bâtie ici : hors des tâches de tuile.
+    fine: Arc<crate::fractal::bytecode::bla_dd::BlaTableDd>,
     entry: Arc<BlaUnifiedCacheEntry>,
     limits: crate::fractal::bytecode::pixel_loop::PixelLoopLimits,
     params: FractalParams,
@@ -649,7 +651,15 @@ impl DdLanesFrame {
             return None;
         }
         let entry = get_or_build_bla_entry(params, ref_orbit, bla_c_norm(params), None)?;
-        Some(Self { z_ref: lanes::plain_orbit(&ref_orbit.z_ref_dd), entry: Arc::clone(&entry), limits, params: params.clone() })
+        use crate::fractal::bytecode::bla_dd::{BlaTableDd, DD_FINE_EPSILON};
+        let fine = Arc::new(BlaTableDd::build_mandelbrot(&ref_orbit.z_ref_dd, bla_c_norm(params), DD_FINE_EPSILON));
+        Some(Self {
+            z_ref: lanes::plain_orbit(&ref_orbit.z_ref_dd),
+            fine,
+            entry: Arc::clone(&entry),
+            limits,
+            params: params.clone(),
+        })
     }
 
     /// Pixels de `dcs` sur le fil appelant : `(itérations, z, borne dd)`.
@@ -663,7 +673,7 @@ impl DdLanesFrame {
         use crate::fractal::bytecode::pixel_loop_dd as pdd;
         let table = self.entry.dd_table.as_ref();
         if pdd::lanes::supported(ref_orbit, dcs, &self.limits) {
-            let mut out = pdd::lanes::iterate(&self.z_ref, table, dcs, &self.limits, false);
+            let mut out = pdd::lanes::iterate(&self.z_ref, table, || Arc::clone(&self.fine), dcs, &self.limits, false);
             for (r, dc) in out.iter_mut().zip(dcs) {
                 r.2 = r.2.max(dd_central_bound(&self.params, ref_orbit, dc, r.0, r.1));
             }

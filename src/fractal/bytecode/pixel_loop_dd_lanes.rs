@@ -19,6 +19,7 @@
 //! produit minuscule s'ajoute à `dc·2^s` ~ O(1).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use num_complex::Complex64;
 use rayon::prelude::*;
@@ -96,7 +97,7 @@ fn drive<const M: u8>(
     let ref_len = z_ref.len();
     let b2 = bailout * bailout;
     let stop = reliability_runaway();
-    let eps = super::super::bla_dd::DD_BLA_EPSILON;
+    let eps = bla.map_or(0.0, |t| t.epsilon);
     let zero = <DdV<L, M> as LaneNum<L>>::splat(Dd::ZERO);
     let (mut dr, mut di, mut cr, mut ci) = (zero, zero, zero, zero);
     let (mut up, mut down) = (V::<L>::splat(1.0), V::<L>::splat(1.0));
@@ -378,14 +379,15 @@ fn pass(
     out
 }
 
-/// Pixels dd tracés (cf. [`supported`]) : avec BLA, puis second essai SANS
-/// BLA de ceux que la borne ne détermine pas (cf.
-/// `iterate_pixel_unified_ddexp_mandelbrot_tracked`). `z_ref` =
-/// [`plain_orbit`] de l'orbite. `parallel` : sur tous les fils ; sinon sur le
+/// Pixels dd tracés (cf. [`supported`]) : avec BLA, puis second essai, par la
+/// table `fine` (`DD_FINE_EPSILON`), de ceux que la borne ne détermine pas — la
+/// boucle mono-pixel le fait sans BLA, pour les mêmes pixels garantis. `z_ref`
+/// = [`plain_orbit`] de l'orbite. `parallel` : sur tous les fils ; sinon sur le
 /// fil appelant (tuile du rendu plein cadre).
 pub(crate) fn iterate(
     z_ref: &[[f64; 4]],
     bla: Option<&BlaTableDd>,
+    fine: impl FnOnce() -> Arc<BlaTableDd>,
     dcs: &[ComplexDDExp],
     limits: &PixelLoopLimits,
     parallel: bool,
@@ -399,7 +401,7 @@ pub(crate) fn iterate(
     if redo.is_empty() {
         return out;
     }
-    let again = pass(z_ref, None, &redo.iter().map(|&k| dcs[k]).collect::<Vec<_>>(), limits, parallel);
+    let again = pass(z_ref, Some(&fine()), &redo.iter().map(|&k| dcs[k]).collect::<Vec<_>>(), limits, parallel);
     for (&k, r) in redo.iter().zip(again) {
         out[k] = r;
     }
@@ -496,6 +498,29 @@ mod tests {
             assert!(one.iter().zip(&got).all(|(a, b)| key(a) == key(b)), "{zoom:e} : dépend du nombre de fils");
         }
         assert!(refused > 0, "aucun pixel au-delà du dd : le traqueur n'est pas exercé");
+    }
+
+    /// Second essai : la table fine garantit les pixels que le dd garantit sans
+    /// BLA, avec les mêmes comptes, en bien moins de pas.
+    #[test]
+    fn fine_table_replaces_the_retry_without_bla() {
+        use crate::fractal::bytecode::bla_dd::DD_FINE_EPSILON;
+        let runaway = reliability_runaway() as f32;
+        for (c, zoom, iters) in [(SPIRAL, 1e30, 40000), (SPIRAL, 1e100, 20000), (DRAGON, 3.7e191, 30000)] {
+            let (orbit, _, dcs) = scene(c.0, c.1, zoom, iters, 40, 25);
+            let limits = PixelLoopLimits::uncapped(iters, 25.0);
+            let c_norm = dcs.iter().map(|d| d.to_complex64_approx().norm()).fold(0.0, f64::max);
+            let fine = BlaTableDd::build_mandelbrot(&orbit.z_ref_dd, c_norm, DD_FINE_EPSILON);
+            let z = plain_orbit(&orbit.z_ref_dd);
+            let plain = pass(&z, None, &dcs, &limits, true);
+            let quick = pass(&z, Some(&fine), &dcs, &limits, true);
+            let mut lost = 0;
+            for (p, q) in plain.iter().zip(&quick).filter(|(p, _)| p.2 < runaway) {
+                lost += !(q.2 < runaway) as usize;
+                assert!(!(q.2 < runaway) || p.0 == q.0, "{zoom:e} : {} ≠ {}", p.0, q.0);
+            }
+            assert!(lost <= 2, "{zoom:e} : {lost} pixels perdus");
+        }
     }
 
     /// Binaire baseline : la copie `avx2,fma` rend les bits du chemin sans

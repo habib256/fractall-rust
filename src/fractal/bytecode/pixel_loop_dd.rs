@@ -147,7 +147,8 @@ pub(crate) fn dd_escape_bound(bound: f32, z_final: Complex64) -> f32 {
     }
 }
 
-/// `FRACTALL_DD_RETRY_NOBLA=0` coupe le second essai sans BLA (A/B).
+/// `FRACTALL_DD_RETRY_NOBLA=0` coupe le second essai (sans BLA, ou en voies par
+/// la table fine) (A/B).
 pub(crate) fn dd_retry_without_bla() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -183,6 +184,7 @@ fn tracked_once(
     } else {
         f64::INFINITY
     };
+    let epsilon = bla.map_or(super::bla_dd::DD_BLA_EPSILON, |t| t.epsilon);
     let mut st = DdLoopState {
         delta: delta_initial,
         c: PixelCounter::new(),
@@ -192,7 +194,7 @@ fn tracked_once(
         tr: track.then(|| {
             rel::ShadowTrackerDd::new(
                 dc.to_complex64_approx().norm(),
-                super::bla_dd::DD_BLA_EPSILON,
+                epsilon,
             )
         }),
         stop,
@@ -209,7 +211,7 @@ fn tracked_once(
             iters_ptb: st.iters_ptb,
             tr: Some(super::reliability_dd_exp::ShadowTrackerDdExp::new(
                 dc,
-                super::bla_dd::DD_BLA_EPSILON,
+                epsilon,
                 rel::reliability_runaway(),
             )),
             stop: st.stop,

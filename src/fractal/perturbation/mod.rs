@@ -733,11 +733,9 @@ fn correct_pixels_dd(
     // f64 de l'orbite entière, que la boucle dd ne lit jamais (dragon : ~½ du
     // temps « bla » de la correction). Mêmes entrées (`z_ref_dd`, `c_norm`,
     // ε = 2⁻⁸⁰) que la table du tier dd plein cadre ⇒ même table.
-    let dd_table = crate::fractal::bytecode::bla_dd::BlaTableDd::build_mandelbrot(
-        &orbit.z_ref_dd,
-        delta::bla_c_norm(&dd_params),
-        crate::fractal::bytecode::bla_dd::DD_BLA_EPSILON,
-    );
+    use crate::fractal::bytecode::bla_dd::{BlaTableDd, DD_BLA_EPSILON, DD_FINE_EPSILON};
+    let build = |eps| BlaTableDd::build_mandelbrot(&orbit.z_ref_dd, delta::bla_c_norm(&dd_params), eps);
+    let dd_table = build(DD_BLA_EPSILON);
     let limits = crate::fractal::bytecode::pixel_loop::PixelLoopLimits::from(&dd_params);
     let track_dd = track && crate::fractal::bytecode::reliability::reliability_tracks_dd();
     let runaway = crate::fractal::bytecode::reliability::reliability_runaway() as f32;
@@ -799,7 +797,7 @@ fn correct_pixels_dd(
     // l'appelant le recalcule en qd / GMP.
     let results: Vec<(u32, Complex64, f32, bool)> = if track_dd && pdd::lanes::supported(orbit, &dcs, &limits) {
         let z_ref = pdd::lanes::plain_orbit(&orbit.z_ref_dd);
-        pdd::lanes::iterate(&z_ref, Some(&dd_table), &dcs, &limits, true)
+        pdd::lanes::iterate(&z_ref, Some(&dd_table), || Arc::new(build(DD_FINE_EPSILON)), &dcs, &limits, true)
             .into_iter()
             .map(|(it, z, b)| (it, z, b, false))
             .collect()

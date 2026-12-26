@@ -43,6 +43,13 @@ use crate::fractal::perturbation::types::FloatExp;
 /// GMP (e227 5 → 7, golden_spider 10 → 16 à 256²).
 pub const DD_BLA_EPSILON: f64 = 8.271_806_125_530_277e-25; // 2^-80
 
+/// Epsilon de la table du SECOND essai, pour les pixels que 2⁻⁸⁰ ne garantit
+/// pas : un saut y coûte moins que l'arrondi dd (2⁻¹⁰²), la table ne refuse donc
+/// plus rien que le dd sans BLA garantirait — vérifié sur e227,
+/// evolution_trees, golden_spider : mêmes pixels au-delà du dd à 2⁻¹¹² que sans
+/// BLA, pour 60 000 pas au lieu de 1,1 million.
+pub const DD_FINE_EPSILON: f64 = 1.925_929_944_387_235_9e-34; // 2^-112
+
 /// Matrice 2×2 à coefficients `DoubleDouble` (~106 b). Range f64 (pas
 /// d'exposant séparé) : suffit car les `A` réellement CONSULTÉS restent bornés
 /// (`|A| ≲ 1/|δ|`), les merges hauts qui débordent saturent à ±inf → `r²=0` →
@@ -169,6 +176,8 @@ impl BlaStepDd {
 #[derive(Clone, Debug)]
 pub struct BlaTableDd {
     pub levels: Vec<Vec<BlaStepDd>>,
+    /// ε de construction, que le traqueur doit lire (terme `l·ε`).
+    pub epsilon: f64,
 }
 
 impl BlaTableDd {
@@ -188,7 +197,7 @@ impl BlaTableDd {
         use rayon::prelude::*;
         let m = z_ref_dd.len().saturating_sub(1);
         if m == 0 {
-            return Self { levels: Vec::new() };
+            return Self { levels: Vec::new(), epsilon };
         }
         // Longueurs de la pyramide complète : len_{k+1} = ceil(len_k / 2),
         // jusqu'à 1 (même nombre de niveaux qu'avant).
@@ -199,7 +208,7 @@ impl BlaTableDd {
         let nlevels = lens.len();
         let mut levels: Vec<Vec<BlaStepDd>> = vec![Vec::new(); BLA_SKIP_LEVELS.min(nlevels)];
         if nlevels <= BLA_SKIP_LEVELS {
-            return Self { levels };
+            return Self { levels, epsilon };
         }
         // Nœud (k, j) de la pyramide complète, calculé depuis les pas unitaires :
         // merge des deux fils s'ils existent, sinon report du fils gauche
@@ -246,7 +255,7 @@ impl BlaTableDd {
                 .collect();
             levels.push(next);
         }
-        Self { levels }
+        Self { levels, epsilon }
     }
 
     /// Lookup FloatExp-aware (mirror de `BlaTableUnified::lookup_fexp`) : plus
@@ -295,6 +304,7 @@ mod tests {
     #[test]
     fn dd_bla_epsilon_is_paired_with_the_dd_tracker() {
         assert_eq!(DD_BLA_EPSILON, 2f64.powi(-80));
+        assert_eq!(DD_FINE_EPSILON, 2f64.powi(-112));
         // Le traqueur compte bien la troncature l·ε avec CET ε : un saut de
         // 2²⁰ pas depuis une borne nulle laisse au moins l·ε·|Aδ|.
         use crate::fractal::bytecode::reliability::ShadowTrackerDd;
@@ -360,7 +370,7 @@ mod tests {
     fn build_full_pyramid(z_ref_dd: &[ComplexDDExp], c_norm: f64, epsilon: f64) -> BlaTableDd {
         let m = z_ref_dd.len().saturating_sub(1);
         if m == 0 {
-            return BlaTableDd { levels: Vec::new() };
+            return BlaTableDd { levels: Vec::new(), epsilon };
         }
         let level0: Vec<BlaStepDd> = (0..m)
             .map(|i| BlaStepDd::single_mandelbrot(z_ref_dd[i], epsilon))
@@ -382,7 +392,7 @@ mod tests {
         for l in 0..BLA_SKIP_LEVELS.min(levels.len()) {
             levels[l] = Vec::new();
         }
-        BlaTableDd { levels }
+        BlaTableDd { levels, epsilon }
     }
 
     fn step_bits(s: &BlaStepDd) -> Vec<u64> {
