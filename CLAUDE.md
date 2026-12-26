@@ -208,6 +208,7 @@ src/
 │   │   ├── delta_form.rs   # DeltaState f64 + DeltaStateExp ComplexExp
 │   │   ├── direct_dd.rs    # itération directe double-double tracée (étage f64 → GMP, Julia/Tricorn)
 │   │   ├── direct_fixed.rs # étages directs en VIRGULE FIXE (224 / 476 / 980 b, 8 voies entières)
+│   │   ├── trapping.rs     # preuve qu'une orbite chaotique est BORNÉE (pliages) : le compte est le plafond
 │   │   ├── direct_simd.rs  # étages directs dd/qd VECTORISÉS (8 pixels de front, sans branchement)
 │   │   ├── bla_dual.rs     # BLA mat2 unifié via dual-numbers
 │   │   ├── pixel_loop.rs   # BLA + delta-form + rebasing F3 (f64)
@@ -225,6 +226,7 @@ src/
 │       ├── orbit_par.rs    # itération GMP de l'orbite sur deux cœurs (bit-identique)
 │       ├── qd.rs           # arithmétique quad-double (QD « sloppy », ~210 b mesurés)
 │       ├── orbit_qd.rs     # orbite qd rejouée depuis les points de contrôle GMP
+│       ├── bounded.rs      # premier étage de la correction directe : pixels prouvés bornés (`trapping`)
 │       ├── long_stages.rs  # étages directs longs (476 → 6 972 b, puis GMP tracé)
 │       ├── correct_qd.rs   # étage qd de l'escalade (dc en GMP exact, plafond)
 │       ├── nucleus.rs      # Atom-domain period + Newton (port F3)
@@ -952,8 +954,32 @@ de pixels faux sur les bords à 5 000 itérations.
   (`tracked_any_power`, `scalar_lanes_steps::any_power` : `exp(d·Log z)`, Log par
   un pas de Newton, erreur vérifiée contre MPFR) ; Pickover
   (`scalar_pickover.rs` : encadrement de la distance minimale aux axes).
-- Le prix est au bord : accueil 720p Buffalo 0,11 → 2,4 s, Burning Ship 0,06 →
-  0,28 ; bord Burning Ship 0,04 → 1,2 ; lethal_weapon 48×27 5 → 40 s (20 % de
+- **Orbites chaotiques BORNÉES : prouvées, pas itérées** (`bytecode/trapping.rs`,
+  `perturbation/bounded.rs`, 2026-12-26). Les familles à pliage ont des régions
+  pleines de paramètres à orbite chaotique bornée : menées au plafond à pleine
+  précision, elles faisaient l'essentiel du temps. Un ensemble de cases du plan
+  envoyé dans lui-même (intervalles arrondis vers l'extérieur) prouve que le
+  compte est le plafond ; un pavé de pixels voisins se prouve d'un coup. Rien
+  n'est conclu d'un échec. 720p : Buffalo accueil 4,0 → 1,0 s, 5 000 it. 47 → 12 ;
+  Burning Ship 1,1 → 0,5 et 8,5 → 2,8 ; mêmes comptes au pixel. ⚠️ (1) le `z`
+  final d'un pixel prouvé est celui du f64, non garanti (aucune couleur ne le
+  lit au plafond) ; (2) sans effet sur un bord zoomé où tout s'évade : un
+  échantillon le voit et l'effort s'annule ; (3) découper l'image d'une case plus
+  finement ne prouve rien de plus. Verrous `image_encloses_every_point`,
+  `proved_orbits_never_escape`.
+- **Noyau long** (même jour) : largeurs plus serrées (le bord Burning Ship ×4096
+  demande 610 bits, il payait 980), un carré DÉROULÉ par largeur, en fonction
+  (recopié dans le pas : dix minutes de compilation), retenue à deux opérations
+  de latence. ⚠️ Tous fils pris, la puissance du processeur borne : ×2 à un fil n'y
+  vaut que ×1,3 — juger une optimisation de noyau en régime SOUTENU, sur le
+  binaire `lto = "fat"`.
+  ⚠️ Barnsley et Multibrot n'ont PAS d'étage GMP derrière la virgule fixe : la
+  suite de largeurs doit couvrir tous les besoins de l'échantillon
+  (`cheapest_plan`), sinon des pixels restent non garantis bien avant le budget
+  (bord Barnsley ×5 : 4,9 % → 0, pour ~25 % de temps en plus ; la sonde
+  d'itérations s'y arrête plus tôt, `work_limited`).
+- Le prix est au bord : accueil 720p Buffalo 0,18 → 1,0 s, Burning Ship 0,14 →
+  0,5 ; bord Burning Ship 0,04 → 1,2 ; lethal_weapon 48×27 5 → 40 s (20 % de
   pixels faux → 0).
 - Verrous `hunted_edge_views_match_gmp`, `very_deep_family_views_match_gmp`,
   `any_power_and_plane_views_match_gmp`. ⚠️ Un juge GMP à précision fixe ne juge
@@ -1597,6 +1623,7 @@ Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
 | `FRACTALL_SIN_LANES=0` | étages dd/qd de Sin, Magnet, Alpha, Mandelbulb, Barnsley, Multibrot 2,5 et Phoenix (dd) en boucle scalaire au lieu des voies vectorielles |
 | `FRACTALL_STD_BATCH=0` | path f64 standard : interpréteur scalaire au lieu du noyau par lots (bytecode ET boucles hors bytecode) |
 | `FRACTALL_RELIABILITY_STD=0` | path f64 standard et boucles scalaires : coupe le traqueur et la correction |
+| `FRACTALL_TRAPPING=0` | familles à pliage : chaque orbite chaotique bornée est itérée jusqu'au plafond au lieu d'être prouvée bornée (mêmes comptes) |
 | `FRACTALL_DIRECT_WORK_BUDGET=x` | corrections à précision croissante : `x` fois le budget de travail d'une image (`inf` : aucun, `0` : pas de correction longue) |
 | `FRACTALL_STD_MARGIN=0` | path f64 standard : pas de test de détermination à l'évasion (emballement seul — moitié moins de pixels signalés, ~15× plus de pixels faux résiduels sur le volet `std:*`) |
 | `FRACTALL_STD_CYCLE=0` | path f64 standard (lots ET boucles scalaires) : pas de raccourci des cycles exacts — chaque point intérieur itère jusqu'au plafond |

@@ -33,6 +33,7 @@ pub mod pixel_loop_gmp;
 pub mod pixel_loop_scaled;
 pub mod reliability;
 pub mod reliability_dd_exp;
+pub mod trapping;
 
 #[cfg(test)]
 mod tests;

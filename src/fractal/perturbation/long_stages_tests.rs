@@ -79,6 +79,10 @@ fn plan_follows_the_needs() {
     assert_eq!(plan, vec![18, 172]);
     let direct: f64 = mixed.iter().map(|p| pixel_cost(Map::Phases(&[]), p, &[172])).sum::<f64>() / 100.0;
     assert!(mean < direct);
+    // Sans étage GMP derrière, la suite doit couvrir tous les besoins.
+    let long: Vec<Need> = (1..=100).map(|k| need(2.0 * k as f64)).collect();
+    let (plan, mean) = cheapest_plan(Map::Barnsley, &long, &MAP_WIDTHS);
+    assert!(plan.last() == Some(&fx::WIDEST) && mean < 1e20, "{plan:?}");
 }
 
 /// Barnsley et Multibrot demi-entier (k = 2 et 3, Mandelbrot-like et Julia) :

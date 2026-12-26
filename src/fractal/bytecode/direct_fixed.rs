@@ -12,7 +12,8 @@
 //!
 //! Garantie : celle des autres étages directs (`direct_dd`), avec une erreur
 //! d'arrondi ABSOLUE. Unité `u = 2^(−28·(N−1))` ; colonnes gardées : toutes
-//! celles de poids ≥ `2⁻²⁸ u`. Chiffres |d| ≤ 2²⁷ (2²⁸ pour x + y) : une
+//! celles de poids ≥ `2⁻²⁸ u`. Chiffres |d| ≤ 2²⁷ (+1 après [`fold_add`], 2²⁸
+//! pour x + y) : une
 //! colonne ignorée de rang `k` pèse au plus `(k+1)·2⁵⁶·2^(28(k−N+1)) u`, soit
 //! au total moins de `1,01·N u` pour (x + y)² et `0,26·N u` pour x² et y² ;
 //! par pas, en module, moins de `2·N u` arrondi final et troncature de `c`
@@ -180,9 +181,32 @@ trait Half: Copy {
     fn mul(self, o: Self) -> Self;
     /// Retenue, puis chiffre restant.
     fn split(self) -> (Self, Self);
+    /// [`Half::split`] de `self` + la retenue `s` d'avant, dans une chaîne : la
+    /// retenue y circule décalée de [`NO_CARRY`], ce qui laisse une addition et
+    /// un décalage par chiffre sur le chemin critique au lieu de quatre
+    /// opérations.
+    fn chain(self, s: Self) -> (Self, Self);
+    fn splat(v: i64) -> Self;
+    /// [`square_columns`], à taille connue du compilateur quand c'est possible.
+    #[inline(always)]
+    fn square(a: &[Self], out: &mut [Self]) {
+        square_columns(a, out);
+    }
 }
 
+/// Retenue nulle de [`Half::chain`].
+const NO_CARRY: i64 = 1 << (63 - B);
+
 impl Half for [i64; 4] {
+    #[inline(always)]
+    fn splat(v: i64) -> Self {
+        [v; 4]
+    }
+    #[inline(always)]
+    fn chain(self, s: Self) -> (Self, Self) {
+        let t: Self = std::array::from_fn(|l| self[l].wrapping_add(BIAS.wrapping_sub(NO_CARRY)).wrapping_add(s[l]));
+        (t.map(|t| (t as u64 >> B) as i64), t.map(|t| (t & ((1 << B) - 1)) - (1 << (B - 1))))
+    }
     const ZERO: Self = [0; 4];
     #[inline(always)]
     fn add(self, o: Self) -> Self {
@@ -252,7 +276,7 @@ const BIAS: i64 = i64::MIN + (1 << (B - 1));
 
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use super::{mul_step, sqr_step, Half, Lanes, Row, Work, B, BIAS};
+    use super::{mul_step, sqr_step, square_columns, square_unrolled, Half, Lanes, Row, Work, B, BIAS, NO_CARRY};
     use std::arch::x86_64::*;
 
     /// Deux registres AVX2. N'est construit que dans `drive_avx2`.
@@ -278,7 +302,32 @@ mod avx2 {
         mul_step(x, y, u, v, lo);
     }
 
+    /// Colonnes d'un carré de `N` chiffres, déroulées. Une FONCTION par taille,
+    /// appelée six fois par pas : recopié dans le pas, le déroulage prenait dix
+    /// minutes à compiler au-delà de 18 chiffres ; laissé en boucles, un tiers
+    /// du temps passait en indices.
+    #[inline(never)]
+    #[target_feature(enable = "avx2,fma")]
+    fn square_fixed<const N: usize>(a: &[Quad; N], out: &mut [Quad]) {
+        square_unrolled(a, out);
+    }
+
     impl Half for Quad {
+        #[inline(always)]
+        fn square(a: &[Self], out: &mut [Self]) {
+            macro_rules! sizes {
+                ($($n:literal)*) => {
+                    match a.len() {
+                        $($n => if let Ok(a) = a.try_into() {
+                            // SAFETY : cf. plus haut.
+                            unsafe { square_fixed::<$n>(a, out) }
+                        },)*
+                        _ => square_columns(a, out),
+                    }
+                };
+            }
+            sizes!(13 18 20 22 24 28 32 36 43 44 50 54 59 66 69 80);
+        }
         const ZERO: Self = Quad(unsafe { std::mem::transmute::<[i64; 4], __m256i>([0; 4]) });
         #[inline(always)]
         fn add(self, o: Self) -> Self {
@@ -291,6 +340,18 @@ mod avx2 {
         #[inline(always)]
         fn mul(self, o: Self) -> Self {
             Quad(unsafe { _mm256_mul_epi32(self.0, o.0) })
+        }
+        #[inline(always)]
+        fn splat(v: i64) -> Self {
+            Quad(unsafe { _mm256_set1_epi64x(v) })
+        }
+        #[inline(always)]
+        fn chain(self, s: Self) -> (Self, Self) {
+            unsafe {
+                let t = _mm256_add_epi64(_mm256_add_epi64(self.0, _mm256_set1_epi64x(BIAS.wrapping_sub(NO_CARRY))), s.0);
+                let low = _mm256_and_si256(t, _mm256_set1_epi64x((1 << B) - 1));
+                (Quad(_mm256_srli_epi64::<{ B as i32 }>(t)), Quad(_mm256_sub_epi64(low, _mm256_set1_epi64x(1 << (B - 1)))))
+            }
         }
         #[inline(always)]
         fn split(self) -> (Self, Self) {
@@ -392,7 +453,7 @@ fn sqr_step<const N: usize, V: Lanes>(
     lo: usize,
     work: &mut Work<V::Half, N>,
 ) {
-    if N > UNROLLED && N - lo >= 8 {
+    if (N > UNROLLED || V::UNROLL && N >= 13) && N - lo >= 8 {
         return sqr_long(&mut x[lo..], &mut y[lo..], (&cx[lo..], &cy[lo..]), work);
     }
     let (a, b) = (*x, *y);
@@ -507,6 +568,46 @@ fn square_columns<H: Half>(a: &[H], out: &mut [H]) {
     }
 }
 
+/// [`square_columns`], indices de tuile CONSTANTS (jusqu’à 80 chiffres).
+#[inline(always)]
+fn square_unrolled<const N: usize, H: Half>(a: &[H; N], out: &mut [H]) {
+    const { assert!(N >= 12 && N <= 80) };
+    let out = &mut out[..=N];
+    macro_rules! column {
+        ($k:expr) => {
+            if $k < 2 * N - 1 {
+                let mut c = H::ZERO;
+                for i in ($k + 1usize).saturating_sub(N)..usize::div_ceil($k, 2) {
+                    c = c.add(a[i].mul(a[$k - i]));
+                }
+                c = c.add(c);
+                if $k % 2 == 0 {
+                    c = c.add(a[$k / 2].mul(a[$k / 2]));
+                }
+                out[$k + 2 - N] = c;
+            }
+        };
+    }
+    // Les tuiles commencent à la colonne N − 1 ; `body` y est non vide tant que
+    // k ≤ 2N − 8.
+    macro_rules! tiles {
+        ($($t:literal)*) => {$(
+            let k = N - 1 + TILE * $t;
+            if k + 8 <= 2 * N {
+                let c = if k % 2 == 1 { square_tile::<1, H>(a, k) } else { square_tile::<0, H>(a, k) };
+                out[k + 2 - N..][..TILE].copy_from_slice(&c);
+            } else if k < 2 * N - 1 {
+                column!(k);
+                column!(k + 1);
+                column!(k + 2);
+                column!(k + 3);
+            }
+        )*};
+    }
+    column!(N - 2);
+    tiles!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20);
+}
+
 /// [`sqr_step`] à largeur connue à l'exécution (`N` : sa borne), quatre voies à
 /// la fois : deux fois moins de cache que huit.
 ///
@@ -517,35 +618,39 @@ fn square_columns<H: Half>(a: &[H], out: &mut [H]) {
 fn sqr_long<const N: usize, V: Lanes>(x: &mut [V], y: &mut [V], (cx, cy): (&[V], &[V]), work: &mut Work<V::Half, N>) {
     let n = x.len();
     assert!(n >= 8 && n <= N && N <= WIDEST && y.len() == n && cx.len() == n && cy.len() == n);
-    let Work { digits: [a, b, s], squares: [p, q, r], columns } = work;
+    let Work { digits: [a, b, s], squares } = work;
     let (a, b, s) = (&mut a[..n], &mut b[..n], &mut s[..n]);
-    // Une colonne de plus que de chiffres : la garde.
-    let (p, q, r) = (&mut p[..=n], &mut q[..=n], &mut r[..=n]);
-    let columns = &mut columns[..=n];
-    for h in 0..2 {
+    for (h, squares) in squares.iter_mut().enumerate() {
         for i in 0..n {
             (a[i], b[i]) = (x[i].halves()[h], y[i].halves()[h]);
             s[i] = a[i].add(b[i]);
         }
-        square_columns(a, p);
-        square_columns(b, q);
-        square_columns(s, r);
-        for m in 0..=n {
-            columns[m][h] = [p[m].sub(q[m]), r[m].sub(p[m].add(q[m]))];
-        }
+        let [p, q, r] = squares;
+        // Une colonne de plus que de chiffres : la garde.
+        V::Half::square(a, &mut p[..=n]);
+        V::Half::square(b, &mut q[..=n]);
+        V::Half::square(s, &mut r[..=n]);
     }
     // Les quatre chaînes de retenues avancent de front : seule leur latence
     // coûte.
-    let mut carry = columns[0].map(|c| c.map(|c| c.split().0));
+    let [[p0, q0, r0], [p1, q1, r1]] = squares.each_ref().map(|t| t.each_ref().map(|c| &c[..=n]));
+    let column = |m: usize| {
+        let one = |p: V::Half, q: V::Half, r: V::Half| (p.sub(q), r.sub(p.add(q)));
+        (one(p0[m], q0[m], r0[m]), one(p1[m], q1[m], r1[m]))
+    };
+    let start = V::Half::splat(NO_CARRY);
+    let ((re0, im0), (re1, im1)) = column(0);
+    let (mut c0, mut d0) = (re0.chain(start).0, im0.chain(start).0);
+    let (mut c1, mut d1) = (re1.chain(start).0, im1.chain(start).0);
     for i in 0..n {
-        let (u, v) = (cx[i].halves(), cy[i].halves());
-        let mut digit = [[V::Half::ZERO; 2]; 2];
-        for h in 0..2 {
-            let [re, im] = columns[i + 1][h];
-            (carry[h][0], digit[0][h]) = re.add(u[h]).add(carry[h][0]).split();
-            (carry[h][1], digit[1][h]) = im.add(v[h]).add(carry[h][1]).split();
-        }
-        (x[i], y[i]) = (V::join(digit[0]), V::join(digit[1]));
+        let ([u0, u1], [v0, v1]) = (cx[i].halves(), cy[i].halves());
+        let ((re0, im0), (re1, im1)) = column(i + 1);
+        let (a0, b0, a1, b1);
+        (c0, a0) = re0.add(u0).chain(c0);
+        (d0, b0) = im0.add(v0).chain(d0);
+        (c1, a1) = re1.add(u1).chain(c1);
+        (d1, b1) = im1.add(v1).chain(d1);
+        (x[i], y[i]) = (V::join([a0, a1]), V::join([b0, b1]));
     }
 }
 
@@ -553,9 +658,8 @@ fn sqr_long<const N: usize, V: Lanes>(x: &mut [V], y: &mut [V], (cx, cy): (&[V],
 /// coûterait plus que le carré.
 struct Work<H, const N: usize> {
     digits: [[H; N]; 3],
-    squares: [[H; WIDEST + 1]; 3],
-    /// Colonnes de `[re, im]`, par moitié de voies, avant retenues.
-    columns: [[[H; 2]; 2]; WIDEST + 1],
+    /// Colonnes de x², y² et (x + y)², par moitié de voies.
+    squares: [[[H; WIDEST + 1]; 3]; 2],
 }
 
 impl<H: Half, const N: usize> Work<H, N> {
@@ -564,8 +668,7 @@ impl<H: Half, const N: usize> Work<H, N> {
         let zero = H::ZERO;
         Work {
             digits: [[zero; N]; 3],
-            squares: [[zero; WIDEST + 1]; 3],
-            columns: [[[zero; 2]; 2]; WIDEST + 1],
+            squares: [[[zero; WIDEST + 1]; 3]; 2],
         }
     }
 }
@@ -622,10 +725,34 @@ fn neg_step<const N: usize, V: Lanes>(a: &mut [V; N]) {
     }
 }
 
+/// `a ← ±a + c`, le signe donné par `m` (cf. [`sign_mask`]). Chaque chiffre ne
+/// reçoit que la retenue de son voisin : pas de chaîne d'un bout à l'autre, et
+/// |d| ≤ 2²⁷ + 1 au lieu de 2²⁷ (les bornes de colonnes en changent de moins de
+/// 2⁻²⁵ en relatif, le signe reste celui du premier chiffre non nul).
+#[inline(always)]
+fn fold_add<const N: usize, V: Lanes>(a: &mut [V; N], m: V, c: &[V; N], lo: usize) {
+    let mut cy = a[0].sub(a[0]);
+    for i in lo..N {
+        let [t0, t1] = a[i].neg_if(m).add(c[i]).halves();
+        let ((c0, d0), (c1, d1)) = (t0.split(), t1.split());
+        a[i] = V::join([d0, d1]).add(cy);
+        cy = V::join([c0, c1]);
+    }
+}
+
 /// `a ← |a|` : le signe est celui du premier chiffre non nul, donc celui de
 /// [`head`] sauf valeur minuscule (chiffres de tête nuls).
 #[inline(always)]
 fn abs_step<const N: usize, V: Lanes>(a: &mut [V; N], lo: usize) {
+    let m = sign_mask(a);
+    for d in a[lo..].iter_mut() {
+        *d = d.neg_if(m);
+    }
+}
+
+/// −1 sur les voies où `a` est négatif, 0 ailleurs.
+#[inline(always)]
+fn sign_mask<const N: usize, V: Lanes>(a: &[V; N]) -> V {
     let h = head(a);
     let mut m = row(|l| -((h[l].to_bits() >> 63) as i64)); // −1 si négatif
     let mut tiny = false;
@@ -638,10 +765,7 @@ fn abs_step<const N: usize, V: Lanes>(a: &mut [V; N], lo: usize) {
             m[l] = -((top.unwrap_or(0) < 0) as i64);
         }
     }
-    let m = V::load(&m);
-    for d in a[lo..].iter_mut() {
-        *d = d.neg_if(m);
-    }
+    V::load(&m)
 }
 
 /// `|x + iy| > r` pour le vrai point (à `e` près) ? `None` : indéterminé.
@@ -792,6 +916,17 @@ fn set_top<const N: usize, V: Lanes, T: Copy + Into<i64>>(a: &mut [V; N], l: usi
         d[i] = v[v.len() + i - N].into();
     }
     set_lane(a, l, &d);
+}
+
+/// Ne reste-t-il après `ops[k]` que des valeurs absolues (de l'AUTRE composante)
+/// puis `Add` ?
+#[inline(always)]
+fn last_abs(ops: &[Op], k: usize) -> bool {
+    match &ops[k + 1..] {
+        [Op::Add] => true,
+        [next, Op::Add] => matches!((&ops[k], next), (Op::AbsX, Op::AbsY) | (Op::AbsY, Op::AbsX)),
+        _ => false,
+    }
 }
 
 /// Itère les orbites de `job` à `N − lo` chiffres : même sémantique de compte
@@ -952,6 +1087,8 @@ fn drive<const N: usize, const MAPS: bool, V: Lanes>(job: &Job, queue: &Queue, l
         // Module à jour (`n2`) ? Il l'est en entrée, abs et neg le gardent.
         let mut fresh = true;
         let mut added = false;
+        // Signes en attente : `|·|` puis `+ c` ne font qu'une passe.
+        let (mut mx, mut my) = (zero[0], zero[0]);
         for (k, op) in ops.iter().enumerate() {
             if !fresh && matches!(op, Op::Sqr | Op::Mul | Op::Rot { .. } | Op::Store) {
                 fresh = true;
@@ -989,14 +1126,16 @@ fn drive<const N: usize, const MAPS: bool, V: Lanes>(job: &Job, queue: &Queue, l
                     sqr_step(&mut x, &mut y, c, lo, &mut work);
                     fresh = false;
                 }
+                Op::AbsX if last_abs(ops, k) => mx = sign_mask(&x),
+                Op::AbsY if last_abs(ops, k) => my = sign_mask(&y),
                 Op::AbsX => abs_step(&mut x, lo),
                 Op::AbsY => abs_step(&mut y, lo),
                 Op::NegX => neg_step(&mut x),
                 Op::NegY => neg_step(&mut y),
                 Op::Add => {
                     if !std::mem::take(&mut added) {
-                        add_step(&mut x, &cx, lo);
-                        add_step(&mut y, &cy, lo);
+                        fold_add(&mut x, mx, &cx, lo);
+                        fold_add(&mut y, my, &cy, lo);
                     }
                     for l in 0..L {
                         e[l] += local;

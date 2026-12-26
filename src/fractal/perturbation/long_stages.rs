@@ -27,13 +27,16 @@ use crate::fractal::{work, FractalParams, FractalType, PlaneTransform};
 
 /// Largeurs possibles, en chiffres de 28 bits. Les phases polynomiales ont déjà
 /// eu leur étage à 9 chiffres.
-const WIDTHS: [usize; 7] = [18, 36, 54, 80, 118, 172, fx::WIDEST];
+const WIDTHS: [usize; 13] = [18, 22, 28, 36, 44, 54, 66, 80, 98, 118, 144, 172, fx::WIDEST];
 /// Celles des cartes hors bytecode, juste après le double-double.
 const MAP_WIDTHS: [usize; 11] = [9, 13, 18, 24, 36, 54, 72, 80, 118, 172, fx::WIDEST];
 /// Bits du premier passage au-delà de la plus grande largeur.
 const BIG_BITS: u32 = 10_240;
 /// Pixels itérés par paquet (la descente suspend leurs chiffres).
 const CHUNK: usize = 32_768;
+/// Largeurs au plus dans une suite : au-delà le gain est nul, et le choix
+/// (toutes les suites possibles) coûterait plus que lui.
+const MAX_PASSES: u32 = 5;
 /// Pixels de l'échantillon.
 const SAMPLE: usize = 256;
 
@@ -45,12 +48,12 @@ pub(crate) type Out = (Vec<(usize, u32, Complex64)>, Vec<usize>);
 
 /// Coût modèle d'une itération à `w` chiffres : ns·fil, tous les fils pris et
 /// en régime SOUTENU (i7-10700F : passé quelques secondes, sa limite de
-/// puissance divise le débit par ~1,5 et tous les noyaux y valent leur nombre
-/// de produits). Jusqu'à 18 chiffres les carrés sont déroulés.
+/// puissance divise le débit par 1,1 à 1,5).
 fn step_cost(map: Map, w: f64) -> f64 {
     match map {
-        Map::Phases(_) if w <= 18.0 => 9.0 * w,
-        Map::Phases(_) => 13.0 * w + 0.18 * w * w,
+        Map::Phases(_) if w <= 36.0 => 6.0 * w + 0.1 * w * w,
+        // Deux fils par cœur n'y tiennent plus dans le premier cache.
+        Map::Phases(_) => 6.0 * w + 0.2 * w * w,
         // Trois produits complets au lieu de trois carrés.
         Map::Barnsley => 6.0 * w + 0.72 * w * w,
         // Racine par Newton : une dizaine de produits.
@@ -78,6 +81,17 @@ fn big_pass(n: f64, bits: f64) -> f64 {
     n * 3.0 * (200.0 + 0.35 * (bits / 64.0).powf(1.7))
 }
 
+/// Coût modèle (ns) d'une orbite chaotique menée au plafond `cap`, refus des
+/// largeurs trop courtes compris : ~0,5 bit par itération sur les familles à
+/// pliage.
+pub(super) fn capped_orbit_cost(phase: &[Phase], cap: u32) -> f64 {
+    let (n, digits) = (cap as f64, 2.0 + cap as f64 * 0.5 / 28.0);
+    if digits > fx::WIDEST as f64 {
+        return big_cost(n, digits);
+    }
+    1.7 * orbit_cost(Map::Phases(phase), n, digits, digits)
+}
+
 /// Un pixel de l'échantillon : itérations et chiffres nécessaires.
 #[derive(Clone, Copy, Debug)]
 struct Need {
@@ -86,10 +100,10 @@ struct Need {
 }
 
 /// Suite de largeurs la moins chère pour ces besoins, et son coût moyen par
-/// pixel. `None` : passage GMP final nécessaire compris.
+/// pixel, passage GMP final compris.
 fn cheapest_plan(map: Map, needs: &[Need], widths: &[usize]) -> (Vec<usize>, f64) {
     let mut best = (Vec::new(), f64::INFINITY);
-    for mask in 0..1u32 << widths.len() {
+    for mask in (0..1u32 << widths.len()).filter(|m| m.count_ones() <= MAX_PASSES) {
         let plan: Vec<usize> = (0..widths.len()).filter(|k| mask >> k & 1 == 1).map(|k| widths[k]).collect();
         let cost: f64 = needs.iter().map(|p| pixel_cost(map, p, &plan)).sum();
         if cost < best.1 {
@@ -107,7 +121,13 @@ fn pixel_cost(map: Map, p: &Need, plan: &[usize]) -> f64 {
             return total;
         }
     }
-    total + big_cost(p.n, p.digits)
+    match map {
+        Map::Phases(_) => total + big_cost(p.n, p.digits),
+        // Pas d'étage GMP pour ces cartes : une suite qui laisse un pixel à leur
+        // portée ne convient pas ; hors de portée, il reste à l'appelant.
+        _ if p.digits <= map.widest() as f64 => 1e30,
+        _ => total,
+    }
 }
 
 /// Une étape de la suite : une largeur fixe, ou le GMP tracé.
@@ -216,8 +236,17 @@ pub(crate) fn long_stages(params: &FractalParams, map: Map, flagged: Vec<usize>,
         );
     }
     let mut pending: Vec<Need> = needs;
-    for w in plan {
-        let cost: f64 = scale * pending.iter().map(|p| orbit_cost(map, p.n, p.digits, w as f64)).sum::<f64>();
+    // Après la suite prévue, les largeurs au-dessus : l'échantillon ne voit pas
+    // les rares pixels plus exigeants, qui seraient laissés (Barnsley) ou faits en
+    // GMP au prix fort.
+    let last = plan.last().copied().unwrap_or(usize::MAX);
+    let spare: Vec<usize> = widths.iter().copied().filter(|&w| w > last).collect();
+    for w in plan.into_iter().chain(spare) {
+        let mut cost: f64 = scale * pending.iter().map(|p| orbit_cost(map, p.n, p.digits, w as f64)).sum::<f64>();
+        if w > last {
+            // Pixels que l'échantillon n'a pas vus : comptés au pire.
+            cost = cost.max(rest.len() as f64 * orbit_cost(map, cap, w as f64, w as f64));
+        }
         if rest.is_empty() || cost > left || cancel.load(Ordering::Relaxed) {
             return (fixed, rest);
         }
