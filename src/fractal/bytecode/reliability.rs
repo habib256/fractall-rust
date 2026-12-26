@@ -49,7 +49,7 @@ use super::bla_dual::Mat2;
 /// Epsilon machine f64 (u = 2⁻⁵³).
 pub const U: f64 = 1.0 / 9_007_199_254_740_992.0;
 /// Constante d'arrondi locale d'un pas complexe (quelques ulp par composante).
-const GAMMA: f64 = 4.0 * U;
+pub(crate) const GAMMA: f64 = 4.0 * U;
 
 /// Hooks appelés par la boucle pixel sur ses trois événements. Les
 /// implémentations par défaut sont vides : [`NoObserve`] monomorphise en la
@@ -100,6 +100,10 @@ impl ShadowTracker {
             dc_abs: dc.norm(),
             bla_epsilon,
         }
+    }
+
+    pub(crate) fn dc_abs(&self) -> f64 {
+        self.dc_abs
     }
 
     /// Borne finale saturée en `f32` (`+∞` si emballée au-delà de f32 ou

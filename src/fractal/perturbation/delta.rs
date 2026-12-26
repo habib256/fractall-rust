@@ -634,6 +634,69 @@ impl DdLanesFrame {
     }
 }
 
+/// Frame f64 Mandelbrot itérée par voies (`bytecode::pixel_loop_lanes`) : mêmes
+/// bits que [`iterate_pixel_with_dd`] pixel par pixel.
+pub(crate) struct F64LanesFrame {
+    reference: crate::fractal::bytecode::pixel_loop_lanes::LaneReference,
+    entry: Arc<BlaUnifiedCacheEntry>,
+    limits: crate::fractal::bytecode::pixel_loop::PixelLoopLimits,
+}
+
+impl F64LanesFrame {
+    /// `None` si le rendu ne passe pas par la boucle f64 Mandelbrot tracée
+    /// (mêmes conditions que `try_bytecode_unified_path`).
+    pub(crate) fn new(params: &FractalParams, ref_orbit: &ReferenceOrbit) -> Option<Self> {
+        use crate::fractal::bytecode::{pixel_loop_lanes as lanes, reliability::reliability_mode};
+        let c = &params.channels;
+        let pixel_size = crate::fractal::perturbation::effective_pixel_size(params);
+        let limits = crate::fractal::bytecode::pixel_loop::PixelLoopLimits::from(params);
+        let plain = params.fractal_type == FractalType::Mandelbrot
+            && !params.is_hybrid_formula()
+            && params.engine.use_bytecode_engine
+            && !(c.enable_orbit_traps || c.enable_distance_estimation || c.enable_interior_detection)
+            && !(crate::fractal::wisdom::dd_requested(params) && ref_orbit.has_dd())
+            && pixel_size > 0.0
+            && !crate::fractal::wisdom::wants_exp(pixel_size)
+            && !compressed_ref_route_active(params, ref_orbit);
+        if !plain || !f64_lanes_enabled() || !reliability_mode().tracks() || !lanes::limits_supported(&limits) {
+            return None;
+        }
+        let entry = get_or_build_bla_entry(params, ref_orbit, bla_c_norm(params), None)?;
+        if entry.harmonic.is_some() || !crate::fractal::bytecode::pixel_loop_scaled::is_plain_mandelbrot(&entry.formula) {
+            return None;
+        }
+        let reference = lanes::LaneReference::new(ref_orbit, &entry.tables[0])?;
+        Some(Self { reference, entry: Arc::clone(&entry), limits })
+    }
+
+    /// `(itérations, z, borne, référence épuisée)` de chaque `dc`, sur le fil
+    /// appelant. `None` : annulé.
+    pub(crate) fn iterate(
+        &self,
+        params: &FractalParams,
+        ref_orbit: &ReferenceOrbit,
+        dcs: &[Complex64],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Option<Vec<(u32, Complex64, f32, bool)>> {
+        let (table, eps) = (&self.entry.tables[0], F64_BLA_EPSILON_PIXEL);
+        let all = crate::fractal::bytecode::pixel_loop_lanes::iterate(&self.reference, table, dcs, self.limits, eps, cancel)?;
+        let judge = |(r, dc): (crate::fractal::bytecode::pixel_loop_lanes::LanePixel, &Complex64)| {
+            let mut bound = exit_undetermined(r.bound, r.z, ref_orbit.cref + dc, params.bailout, PhaseShape::SQUARE);
+            if dc.re == 0.0 && dc.im == 0.0 {
+                bound = bound.max(central_bound(params, ref_orbit, r.iteration, r.z, U_F64));
+            }
+            (r.iteration, r.z, bound, r.exhausted)
+        };
+        Some(all.into_iter().zip(dcs).map(judge).collect())
+    }
+}
+
+/// `FRACTALL_F64_LANES=0` : boucle mono-pixel (mêmes bits).
+fn f64_lanes_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("FRACTALL_F64_LANES").as_deref(), Ok("0") | Ok("off")))
+}
+
 /// Tier dd : [`central_bound`] pour un `dc` nul, 0 sinon.
 pub(crate) fn dd_central_bound(
     params: &FractalParams,

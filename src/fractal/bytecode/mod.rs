@@ -30,6 +30,7 @@ pub mod pixel_loop_qd;
 pub mod pixel_loop_exp;
 pub mod pixel_loop_exp_family;
 pub mod pixel_loop_gmp;
+pub(crate) mod pixel_loop_lanes;
 pub mod pixel_loop_scaled;
 pub mod reliability;
 pub mod reliability_dd_exp;

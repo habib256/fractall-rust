@@ -1570,6 +1570,12 @@ pub fn render_perturbation_with_cache(
     } else {
         None
     };
+    // Tier f64 Mandelbrot : voies aussi, au bit près.
+    let f64_lanes = if dd_lanes.is_none() && cache.hybrid_refs.is_none() {
+        delta::F64LanesFrame::new(params, &cache.orbit)
+    } else {
+        None
+    };
     let t_bla = t_bla_start.elapsed();
 
     // ── COMPRESS phase 2 (FRACTALL_COMPRESS_REF=1) : la boucle pixel lit la
@@ -1647,8 +1653,51 @@ pub fn render_perturbation_with_cache(
                 }
                 crate::fractal::perturbation::dd::ComplexDDExp { re, im }
             };
-            if let Some(frame) = &dd_lanes {
-                let todo: Vec<(usize, usize)> = (0..th)
+            // dc du pixel : décalage AA, rotation K et écart à la référence compris.
+            let dc_at = |i: usize, j: usize| -> ComplexExp {
+                let dc_im = dc_im_fexp[j];
+
+                // AA par pixel (Cranley-Patterson F3) : offset décorrélé du
+                // pixel, en unités de pixel. `(0,0)` hors AA per-pixel.
+                let (jx, jy) = match aa_jit {
+                    Some((k, scale)) => {
+                        crate::fractal::jitter::pixel_offset(img_w, i, j, k, scale)
+                    }
+                    None => (0.0, 0.0),
+                };
+
+                // dc précalculé (base séparable non-jitterée). L'offset AA
+                // par pixel (converti en c-space via l'échelle pixel→c) n'est
+                // ajouté QUE si l'AA per-pixel est actif → hors AA, `dc` est
+                // l'expression d'origine bit-identique (goldens verrouillés).
+                let mut dc = ComplexExp {
+                    re: dc_re_fexp[i],
+                    im: dc_im,
+                };
+                if aa_jit.is_some() {
+                    dc.re = dc.re + jit_re_fexp * jx;
+                    dc.im = dc.im + jit_im_fexp * jy;
+                }
+
+                // Rotation : dc' = K * dc (aligné F3 hybrid.cc:265).
+                // Cas dominant rot=None : no-op. Sinon, mélange re/im en restant
+                // sur FloatExp pour préserver l'exposant étendu en deep zoom.
+                let dc = match rot {
+                    Some((a, b, c, d)) => ComplexExp {
+                        re: dc.re * a + dc.im * b,
+                        im: dc.re * c + dc.im * d,
+                    },
+                    None => dc,
+                };
+                match after_k {
+                    Some((re, im)) => ComplexExp { re: dc.re + re, im: dc.im + im },
+                    None => dc,
+                }
+            };
+            // Par voies : pixels à calculer de la tuile, les autres sont copiés.
+            let by_lanes = dd_lanes.is_some() || f64_lanes.is_some();
+            let todo: Vec<(usize, usize)> = if by_lanes {
+                (0..th)
                     .flat_map(|dj| (0..tw).map(move |di| (di, dj)))
                     .filter(|&(di, dj)| match copied(x0 + di, y0 + dj) {
                         Some((it, z)) => {
@@ -1658,7 +1707,29 @@ pub fn render_perturbation_with_cache(
                         }
                         None => true,
                     })
-                    .collect();
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if let Some(frame) = &f64_lanes {
+                let dcs: Vec<_> =
+                    todo.iter().map(|&(di, dj)| dc_at(x0 + di, y0 + dj).to_complex64_approx()).collect();
+                let Some(all) = frame.iterate(params, &cache_ref.orbit, &dcs, cancel) else {
+                    cancelled.store(true, Ordering::Relaxed);
+                    return;
+                };
+                for (&(di, dj), (it, z, bound, exhausted)) in todo.iter().zip(all) {
+                    it_rows[dj][di] = it;
+                    z_rows[dj][di] = z;
+                    dist_rows[dj][di] = f64::INFINITY;
+                    let k = (y0 + dj) * width + x0 + di;
+                    error_bounds[k].store(bound.to_bits(), Ordering::Relaxed);
+                    if exhausted {
+                        glitch_mask[k].store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            if let Some(frame) = &dd_lanes {
                 // Par bandes : l'annulation est relevée entre deux.
                 for band in todo.chunks(256) {
                     if cancel.load(Ordering::Relaxed) {
@@ -1673,7 +1744,7 @@ pub fn render_perturbation_with_cache(
                     }
                 }
             }
-            for dj in 0..if dd_lanes.is_some() { 0 } else { th } {
+            for dj in 0..if by_lanes { 0 } else { th } {
                 // Les pixels perturbation sont lourds en deep zoom : poll
                 // d'annulation par ligne de tuile (en plus du poll par tuile
                 // de l'exécuteur).
@@ -1692,44 +1763,7 @@ pub fn render_perturbation_with_cache(
                         *z = zc;
                         continue;
                     }
-                    let dc_im = dc_im_fexp[j];
-
-                    // AA par pixel (Cranley-Patterson F3) : offset décorrélé du
-                    // pixel, en unités de pixel. `(0,0)` hors AA per-pixel.
-                    let (jx, jy) = match aa_jit {
-                        Some((k, scale)) => {
-                            crate::fractal::jitter::pixel_offset(img_w, i, j, k, scale)
-                        }
-                        None => (0.0, 0.0),
-                    };
-
-                    // dc précalculé (base séparable non-jitterée). L'offset AA
-                    // par pixel (converti en c-space via l'échelle pixel→c) n'est
-                    // ajouté QUE si l'AA per-pixel est actif → hors AA, `dc` est
-                    // l'expression d'origine bit-identique (goldens verrouillés).
-                    let mut dc = ComplexExp {
-                        re: dc_re_fexp[i],
-                        im: dc_im,
-                    };
-                    if aa_jit.is_some() {
-                        dc.re = dc.re + jit_re_fexp * jx;
-                        dc.im = dc.im + jit_im_fexp * jy;
-                    }
-
-                    // Rotation : dc' = K * dc (aligné F3 hybrid.cc:265).
-                    // Cas dominant rot=None : no-op. Sinon, mélange re/im en restant
-                    // sur FloatExp pour préserver l'exposant étendu en deep zoom.
-                    let dc = match rot {
-                        Some((a, b, c, d)) => ComplexExp {
-                            re: dc.re * a + dc.im * b,
-                            im: dc.re * c + dc.im * d,
-                        },
-                        None => dc,
-                    };
-                    let dc = match after_k {
-                        Some((re, im)) => ComplexExp { re: dc.re + re, im: dc.im + im },
-                        None => dc,
-                    };
+                    let dc = dc_at(i, j);
 
                     // Initialisation du delta selon le type de fractale:
                     // - Mandelbrot: z_0 = 0, donc delta0 = 0, et c = dc dans la formule
