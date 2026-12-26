@@ -100,7 +100,7 @@ struct Need {
 }
 
 /// Suite de largeurs la moins chère pour ces besoins, et son coût moyen par
-/// pixel. `None` : passage GMP final nécessaire compris.
+/// pixel, passage GMP final compris.
 fn cheapest_plan(map: Map, needs: &[Need], widths: &[usize]) -> (Vec<usize>, f64) {
     let mut best = (Vec::new(), f64::INFINITY);
     for mask in (0..1u32 << widths.len()).filter(|m| m.count_ones() <= MAX_PASSES) {
@@ -121,7 +121,13 @@ fn pixel_cost(map: Map, p: &Need, plan: &[usize]) -> f64 {
             return total;
         }
     }
-    total + big_cost(p.n, p.digits)
+    match map {
+        Map::Phases(_) => total + big_cost(p.n, p.digits),
+        // Pas d'étage GMP pour ces cartes : une suite qui laisse un pixel à leur
+        // portée ne convient pas ; hors de portée, il reste à l'appelant.
+        _ if p.digits <= map.widest() as f64 => 1e30,
+        _ => total,
+    }
 }
 
 /// Une étape de la suite : une largeur fixe, ou le GMP tracé.
@@ -230,13 +236,17 @@ pub(crate) fn long_stages(params: &FractalParams, map: Map, flagged: Vec<usize>,
         );
     }
     let mut pending: Vec<Need> = needs;
-    // Après la suite prévue, une largeur sur deux au-dessus : l'échantillon ne
-    // voit pas les rares pixels plus exigeants, que le GMP ferait au prix fort.
-    let last = plan.last().copied().unwrap_or(0);
-    let above = widths.iter().copied().filter(|&w| w > last).skip(1).step_by(2);
-    let spare: Vec<usize> = if plan.is_empty() { Vec::new() } else { above.collect() };
+    // Après la suite prévue, les largeurs au-dessus : l'échantillon ne voit pas
+    // les rares pixels plus exigeants, qui seraient laissés (Barnsley) ou faits en
+    // GMP au prix fort.
+    let last = plan.last().copied().unwrap_or(usize::MAX);
+    let spare: Vec<usize> = widths.iter().copied().filter(|&w| w > last).collect();
     for w in plan.into_iter().chain(spare) {
-        let cost: f64 = scale * pending.iter().map(|p| orbit_cost(map, p.n, p.digits, w as f64)).sum::<f64>();
+        let mut cost: f64 = scale * pending.iter().map(|p| orbit_cost(map, p.n, p.digits, w as f64)).sum::<f64>();
+        if w > last {
+            // Pixels que l'échantillon n'a pas vus : comptés au pire.
+            cost = cost.max(rest.len() as f64 * orbit_cost(map, cap, w as f64, w as f64));
+        }
         if rest.is_empty() || cost > left || cancel.load(Ordering::Relaxed) {
             return (fixed, rest);
         }
