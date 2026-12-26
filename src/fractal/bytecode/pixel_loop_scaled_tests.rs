@@ -229,6 +229,43 @@ fn scaled_tracker_timing_only() {
     }
 }
 
+/// Voies au-delà de 1e280 (sauts du second ordre) contre la boucle mono-pixel :
+/// même compte sur tout pixel que les deux garantissent, presque aucun perdu.
+#[test]
+fn exp_lanes_keep_the_counts() {
+    use crate::fractal::bytecode::pixel_loop_lanes::exp::{iterate, ExpReference};
+    let eps = 1.0 / (1u64 << 53) as f64;
+    let mut refused = 0;
+    for (stem, step) in [("e401", 6), ("olbaid2", 5), ("e1298", 6), ("e1000", 8)] {
+        let g = grid_setup(stem, 256, step);
+        let c_max = g.dcs.iter().fold(FloatExp::zero(), |a, d| a.max(d.re.abs() + d.im.abs()));
+        let r = ExpReference::new(&g.orbit, c_max, eps).expect("référence");
+        let got = iterate(&r, &g.dcs, g.limits, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        let ok = |bound: f32, z: Complex64| {
+            let shape = crate::fractal::bytecode::interp_batch::PhaseShape::SQUARE;
+            crate::fractal::perturbation::delta::exit_undetermined(bound, z, g.orbit.cref, g.limits.bailout, shape)
+                < crate::fractal::bytecode::reliability::reliability_runaway() as f32
+        };
+        let (mut both, mut lost, mut counts) = (0, 0, std::collections::HashSet::new());
+        for (dc, l) in g.dcs.iter().zip(&got) {
+            let (one, trk) = iterate_pixel_scaled_exp_mandelbrot_tracked(
+                &g.orbit, Some(&g.bla), *dc, ComplexExp::zero(), g.limits, eps,
+            );
+            let (a, b) = (ok(trk.error_bound(), one.z_final), ok(l.bound, l.z));
+            if a && b {
+                assert_eq!(one.iteration, l.iteration, "{stem} {dc:?}");
+                both += 1;
+                counts.insert(l.iteration);
+            }
+            lost += (a && !b) as usize;
+            refused += !b as usize;
+        }
+        eprintln!("{stem} : {both} communs, {lost} perdus, {} comptes", counts.len());
+        assert!(counts.len() > 20 && lost * 50 <= both, "{stem} : {both} communs, {lost} perdus");
+    }
+    assert!(refused > 0, "aucun pixel refusé : le traqueur n'est pas exercé");
+}
+
 struct GridSetup {
     orbit: crate::fractal::perturbation::orbit::ReferenceOrbit,
     bla: BlaTableUnifiedExp,

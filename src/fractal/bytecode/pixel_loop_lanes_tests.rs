@@ -44,7 +44,7 @@ fn lanes_match_single_pixel_loop_bit_for_bit() {
             let r = LaneReference::new(&orbit, Jumps::Linear(&tables[0])).expect("référence");
             let got = iterate(&r, Jumps::Linear(&tables[0]), &dcs, limits, eps, &AtomicBool::new(false)).unwrap();
             let c = Ctx { r: &r, bla: Jumps::Linear(&tables[0]), max, bailout_sqr: 625.0, epsilon: eps };
-            let portable = run::<Portable>(&c, &dcs, &AtomicBool::new(false)).unwrap();
+            let portable = run::<Portable, Px>(&c, &dcs, &AtomicBool::new(false)).unwrap();
             let bits = |p: &LanePixel| (p.iteration, p.z.re.to_bits(), p.z.im.to_bits(), p.bound.to_bits(), p.exhausted);
             assert!(portable.iter().map(bits).eq(got.iter().map(bits)), "portable {x} {zoom}");
             for (dc, g) in dcs.iter().zip(got) {

@@ -213,6 +213,13 @@ fn bla_c_norm_for(params: &FractalParams, pixel_spacing: f64) -> f64 {
 /// max |δc| majoré, en pixels : la diagonale entière (deux fois l'écart au
 /// centre), étirée par σ₁(K) — davantage si la référence est un noyau à plus
 /// d'une demi-diagonale du centre de vue.
+pub(crate) fn bla_c_norm_fexp(params: &FractalParams) -> FloatExp {
+    let (sx, sy) = crate::fractal::perturbation::effective_spans_fexp(params);
+    let side = |s: FloatExp, n: u32| s.abs().div(FloatExp::from_f64(n.max(1) as f64));
+    side(sx, params.width).max(side(sy, params.height)) * bla_radius_px(params)
+}
+
+/// Rayon de [`bla_c_norm`] en pixels.
 fn bla_radius_px(params: &FractalParams) -> f64 {
     let diag_px = ((params.width as f64).powi(2) + (params.height as f64).powi(2)).sqrt();
     let radius = diag_px * params.transform_sigma1();
@@ -391,15 +398,7 @@ fn build_bla_entry(
             // `dc = 0` pour tous les pixels : le terme B·dc n'existe pas.
             FloatExp::zero()
         } else {
-            let (sx, sy) = crate::fractal::perturbation::effective_spans_fexp(params);
-            let px = sx
-                .abs()
-                .div(FloatExp::from_f64(params.width.max(1) as f64))
-                .max(
-                    sy.abs()
-                        .div(FloatExp::from_f64(params.height.max(1) as f64)),
-                );
-            px * bla_radius_px(params)
+            bla_c_norm_fexp(params)
         };
         Some(
             (0..n_phases)
@@ -654,10 +653,14 @@ pub fn prewarm_bla_entry(params: &FractalParams, ref_orbit: &ReferenceOrbit) {
 /// (`pixel_loop_dd::lanes`).
 pub(crate) struct DdLanesFrame {
     z_ref: Vec<[f64; 4]>,
-    /// Table du second essai, bâtie ici : hors des tâches de tuile.
+    /// `dc` sous le f64.
+    deep: bool,
     first: crate::fractal::bytecode::pixel_loop_dd::lanes::DdTable,
+    /// Table du second essai, bâtie ici : hors des tâches de tuile.
     fine: Arc<crate::fractal::bytecode::pixel_loop_dd::lanes::DdTable>,
-    entry: Arc<BlaUnifiedCacheEntry>,
+    /// Table de la boucle mono-pixel, sans objet au second ordre : tout `dc` y passe
+    /// par les voies.
+    entry: Option<Arc<BlaUnifiedCacheEntry>>,
     limits: crate::fractal::bytecode::pixel_loop::PixelLoopLimits,
     params: FractalParams,
 }
@@ -668,18 +671,25 @@ impl DdLanesFrame {
     pub(crate) fn new(params: &FractalParams, ref_orbit: &ReferenceOrbit) -> Option<Self> {
         use crate::fractal::bytecode::pixel_loop_dd::lanes;
         let limits = crate::fractal::bytecode::pixel_loop::PixelLoopLimits::from(params);
-        if !lanes::supported(ref_orbit, &[], &limits) {
+        let c_max = bla_c_norm_fexp(params);
+        let deep = quad_enabled() && lanes::is_deep(c_max);
+        if !lanes::supported(ref_orbit, &[], &limits, deep) {
             return None;
         }
-        let entry = get_or_build_bla_entry(params, ref_orbit, bla_c_norm(params), None)?;
+        let entry = if quad_enabled() {
+            None
+        } else {
+            Some(Arc::clone(&*get_or_build_bla_entry(params, ref_orbit, bla_c_norm(params), None)?))
+        };
         use crate::fractal::bytecode::bla_dd::{DD_BLA_EPSILON, DD_FINE_EPSILON};
-        let build = |eps| lanes::DdTable::build(&ref_orbit.z_ref_dd, bla_c_norm(params), eps, quad_enabled());
+        let build = |eps| lanes::DdTable::for_view(&ref_orbit.z_ref_dd, c_max, eps, quad_enabled());
         let (first, fine) = (build(DD_BLA_EPSILON), Arc::new(build(DD_FINE_EPSILON)));
         Some(Self {
             z_ref: lanes::plain_orbit(&ref_orbit.z_ref_dd),
+            deep,
             first,
             fine,
-            entry: Arc::clone(&entry),
+            entry,
             limits,
             params: params.clone(),
         })
@@ -694,9 +704,10 @@ impl DdLanesFrame {
         dcs: &[crate::fractal::perturbation::dd::ComplexDDExp],
     ) -> Vec<(u32, Complex64, f32)> {
         use crate::fractal::bytecode::pixel_loop_dd as pdd;
-        let table = self.entry.dd_table.as_ref();
-        if pdd::lanes::supported(ref_orbit, dcs, &self.limits) {
-            let mut out = pdd::lanes::iterate(&self.z_ref, Some(&self.first), || Arc::clone(&self.fine), dcs, &self.limits, false, true);
+        let table = self.entry.as_ref().and_then(|e| e.dd_table.as_ref());
+        if pdd::lanes::supported(ref_orbit, dcs, &self.limits, self.deep) {
+            let z = pdd::lanes::DdOrbit { plain: &self.z_ref, exact: &ref_orbit.z_ref_dd };
+            let mut out = pdd::lanes::iterate(z, Some(&self.first), || Arc::clone(&self.fine), dcs, &self.limits, false, true);
             for (r, dc) in out.iter_mut().zip(dcs) {
                 r.2 = r.2.max(dd_central_bound(&self.params, ref_orbit, dc, r.0, r.1));
             }
@@ -763,6 +774,63 @@ impl F64LanesFrame {
         let judge = |(r, dc): (crate::fractal::bytecode::pixel_loop_lanes::LanePixel, &Complex64)| {
             let mut bound = exit_undetermined(r.bound, r.z, ref_orbit.cref + dc, params.bailout, PhaseShape::SQUARE);
             if dc.re == 0.0 && dc.im == 0.0 {
+                bound = bound.max(central_bound(params, ref_orbit, r.iteration, r.z, U_F64));
+            }
+            (r.iteration, r.z, bound, r.exhausted)
+        };
+        Some(all.into_iter().zip(dcs).map(judge).collect())
+    }
+}
+
+/// Frame Mandelbrot au-delà de 1e280 itérée par voies
+/// (`bytecode::pixel_loop_lanes::exp`).
+pub(crate) struct ExpLanesFrame {
+    reference: crate::fractal::bytecode::pixel_loop_lanes::exp::ExpReference,
+    limits: crate::fractal::bytecode::pixel_loop::PixelLoopLimits,
+}
+
+impl ExpLanesFrame {
+    /// `None` si le rendu ne passe pas par la boucle exp Mandelbrot tracée.
+    pub(crate) fn new(params: &FractalParams, ref_orbit: &ReferenceOrbit) -> Option<Self> {
+        use crate::fractal::bytecode::{pixel_loop_lanes as lanes, reliability::reliability_tracks_exp};
+        let c = &params.channels;
+        let pixel_size = crate::fractal::perturbation::effective_pixel_size(params);
+        let limits = crate::fractal::bytecode::pixel_loop::PixelLoopLimits::from(params);
+        let plain = params.fractal_type == FractalType::Mandelbrot
+            && !params.is_hybrid_formula()
+            && params.engine.use_bytecode_engine
+            && params.seed == Complex64::new(0.0, 0.0)
+            && !(c.enable_orbit_traps || c.enable_distance_estimation || c.enable_interior_detection)
+            && !(crate::fractal::wisdom::dd_requested(params) && ref_orbit.has_dd())
+            && crate::fractal::wisdom::wants_exp(pixel_size)
+            && pixel_size < PIXEL_SIZE_EXP_THRESHOLD
+            && atom_hp_enabled()
+            && !compressed_ref_route_active(params, ref_orbit);
+        if !plain
+            || !f64_lanes_enabled()
+            || !quad_enabled()
+            || !reliability_tracks_exp()
+            || !lanes::limits_supported(&limits)
+        {
+            return None;
+        }
+        let reference = lanes::exp::ExpReference::new(ref_orbit, bla_c_norm_fexp(params), EXP_BLA_EPSILON)?;
+        Some(Self { reference, limits })
+    }
+
+    /// Cf. [`F64LanesFrame::iterate`].
+    pub(crate) fn iterate(
+        &self,
+        params: &FractalParams,
+        ref_orbit: &ReferenceOrbit,
+        dcs: &[ComplexExp],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Option<Vec<(u32, Complex64, f32, bool)>> {
+        let all = crate::fractal::bytecode::pixel_loop_lanes::exp::iterate(&self.reference, dcs, self.limits, cancel)?;
+        let judge = |(r, dc): (crate::fractal::bytecode::pixel_loop_lanes::LanePixel, &ComplexExp)| {
+            let c = ref_orbit.cref + dc.to_complex64_approx();
+            let mut bound = exit_undetermined(r.bound, r.z, c, params.bailout, PhaseShape::SQUARE);
+            if dc.re.mantissa == 0.0 && dc.im.mantissa == 0.0 {
                 bound = bound.max(central_bound(params, ref_orbit, r.iteration, r.z, U_F64));
             }
             (r.iteration, r.z, bound, r.exhausted)
@@ -2594,25 +2662,30 @@ pub(crate) fn central_bound(
     let Some(shapes) = shapes.filter(|s| !s.is_empty() && z.len() > 1) else { return 0.0 };
     let c = if Formula::is_julia_for(params.fractal_type) { params.seed } else { ref_orbit.cref };
     let prec = crate::fractal::perturbation::compute_perturbation_precision_bits(params);
-    let u = 2f64.powi(2 - prec.min(1000) as i32);
+    // Exposant étendu : la précision de l'orbite dépasse vite l'étendue du f64.
+    let u = FloatExp::new(1.0, 2 - prec.min(1 << 30) as i32);
     let steps = (iteration as usize).min(z.len() - 1);
-    let mut e = 0.0f64;
+    let mut e = FloatExp::zero();
     for m in 0..steps {
         let s = &shapes[m % shapes.len()];
         let d = s.degree as f64 * s.scale;
-        e = d * (z[m].norm() + e).powi(s.degree as i32 - 1) * e + u * (z[m + 1].norm() + c.norm());
-        if !(e < 1e30) {
+        // `e.to_f64()` nul : absorbé par `|Z|` ou, à `Z = 0`, compté ci-dessous.
+        let slope = d * (z[m].norm() + e.to_f64() + f64::MIN_POSITIVE).powi(s.degree as i32 - 1);
+        e = e * slope + u * (z[m + 1].norm() + c.norm());
+        if !(e.to_f64() < 1e30) {
             return f32::INFINITY;
         }
     }
     if iteration as usize > steps {
-        return if e < unit * z[steps].norm() { 0.0 } else { f32::INFINITY };
+        // `Z` de fermeture de période : sous le f64 en vue profonde.
+        let last = ref_orbit.z_ref.get(steps).map_or(FloatExp::from_f64(z[steps].norm()), |z| z.re.abs().max(z.im.abs()));
+        return if e < last * unit { 0.0 } else { f32::INFINITY };
     }
     if iteration >= params.iteration_max {
         return 0.0;
     }
     let last = shapes[iteration.saturating_sub(1) as usize % shapes.len()];
-    exit_undetermined(e as f32, z_final, c, params.bailout, last)
+    exit_undetermined(e.to_f64() as f32, z_final, c, params.bailout, last)
 }
 
 pub fn iterate_pixel_with_dd(request: PerturbPixelRequest<'_>) -> DeltaResult {

@@ -199,7 +199,9 @@ impl Px {
         let (d_sqr, spread) = (self.d_sqr, 4.0 * self.track.err * self.track.err);
         let Some(node) = table.lookup(self.m, |n| d_sqr < n.r2) else { return false };
         let (n, m, len) = (self.n + node.l, self.m + node.l as usize, c.r.at.len());
-        if n > c.max || m >= len || (c.r.atom_truncated && m + 1 >= len) || !(spread <= node.r2) {
+        // Borne emballée : le pixel sera refait, sa valeur se mène comme elle peut.
+        let near = spread <= node.r2 || !(self.track.err < 1e30);
+        if n > c.max || m >= len || (c.r.atom_truncated && m + 1 >= len) || !near {
             return false;
         }
         let (d, dc) = (self.delta, self.dc);
@@ -238,6 +240,57 @@ impl Px {
             self.track.rebase(z_ref, z);
             (self.delta, self.m, self.d_sqr) = (z, 0, self.z_sqr);
         }
+    }
+}
+
+/// Un pixel entre deux tours vectoriels, au tier de `P`.
+trait Lane: Copy {
+    type Point: Copy;
+    type Ctx<'a>;
+    fn new(idx: usize, c: &Self::Ctx<'_>, dc: Self::Point) -> Self;
+    fn idle(c: &Self::Ctx<'_>) -> Self;
+    fn settle(&mut self, c: &Self::Ctx<'_>) -> bool;
+    fn result(&self, c: &Self::Ctx<'_>) -> LanePixel;
+    fn put(&self, v: &mut Lanes, l: usize, c: &Self::Ctx<'_>);
+    fn get(&mut self, v: &Lanes, l: usize);
+    /// `(idx, n, m)`.
+    fn place(&mut self) -> (&mut usize, &mut u32, &mut usize);
+    /// `(référence, plafond, R²)`.
+    fn frame<'a>(c: &'a Self::Ctx<'_>) -> (&'a [[f64; 4]], u32, f64);
+}
+
+impl Lane for Px {
+    type Point = Complex64;
+    type Ctx<'a> = Ctx<'a>;
+    #[inline(always)]
+    fn new(idx: usize, c: &Ctx, dc: Complex64) -> Self {
+        Px::new(idx, dc, c.epsilon)
+    }
+    fn idle(c: &Ctx) -> Self {
+        Px::new(usize::MAX, Complex64::new(0.0, 0.0), c.epsilon)
+    }
+    #[inline(always)]
+    fn settle(&mut self, c: &Ctx) -> bool {
+        Px::settle(self, c)
+    }
+    fn result(&self, c: &Ctx) -> LanePixel {
+        Px::result(self, c)
+    }
+    #[inline(always)]
+    fn put(&self, v: &mut Lanes, l: usize, c: &Ctx) {
+        v.put(l, self, c);
+    }
+    #[inline(always)]
+    fn get(&mut self, v: &Lanes, l: usize) {
+        v.get(l, self);
+    }
+    #[inline(always)]
+    fn place(&mut self) -> (&mut usize, &mut u32, &mut usize) {
+        (&mut self.idx, &mut self.n, &mut self.m)
+    }
+    #[inline(always)]
+    fn frame<'a>(c: &'a Ctx<'_>) -> (&'a [[f64; 4]], u32, f64) {
+        (&c.r.at, c.max, c.bailout_sqr)
     }
 }
 
@@ -411,12 +464,7 @@ pub(crate) fn iterate(
     cancel: &AtomicBool,
 ) -> Option<Vec<LanePixel>> {
     let c = Ctx { r, bla, max: limits.iteration_max, bailout_sqr: limits.bailout * limits.bailout, epsilon };
-    #[cfg(target_arch = "x86_64")]
-    if cfg!(all(target_feature = "avx2", target_feature = "fma")) || crate::fractal::eft::avx2_fma_dispatch() {
-        // SAFETY : `avx2` et `fma` à la compilation, ou détectés.
-        return unsafe { run_avx2(&c, dcs, cancel) };
-    }
-    run::<Portable>(&c, dcs, cancel)
+    dispatch::<Px>(&c, dcs, cancel)
 }
 
 /// Pas d'un pixel par ces sauts (essai qui choisit entre eux et Harmonic LA).
@@ -441,16 +489,28 @@ pub(crate) fn limits_supported(l: &PixelLoopLimits) -> bool {
     free(l.max_perturb_iterations) && free(l.max_bla_steps)
 }
 
+/// [`run`] sur le meilleur jeu d'instructions du CPU.
+fn dispatch<P: Lane>(c: &P::Ctx<'_>, dcs: &[P::Point], cancel: &AtomicBool) -> Option<Vec<LanePixel>> {
+    #[cfg(target_arch = "x86_64")]
+    if cfg!(all(target_feature = "avx2", target_feature = "fma")) || crate::fractal::eft::avx2_fma_dispatch() {
+        // SAFETY : `avx2` et `fma` à la compilation, ou détectés.
+        return unsafe { run_avx2::<P>(c, dcs, cancel) };
+    }
+    run::<Portable, P>(c, dcs, cancel)
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-fn run_avx2(c: &Ctx, dcs: &[Complex64], cancel: &AtomicBool) -> Option<Vec<LanePixel>> {
-    run::<Avx2>(c, dcs, cancel)
+fn run_avx2<P: Lane>(c: &P::Ctx<'_>, dcs: &[P::Point], cancel: &AtomicBool) -> Option<Vec<LanePixel>> {
+    run::<Avx2, P>(c, dcs, cancel)
 }
 
 #[inline(always)]
-fn run<R: Round>(c: &Ctx, dcs: &[Complex64], cancel: &AtomicBool) -> Option<Vec<LanePixel>> {
+fn run<R: Round, P: Lane>(c: &P::Ctx<'_>, dcs: &[P::Point], cancel: &AtomicBool) -> Option<Vec<LanePixel>> {
+    const FREE: usize = usize::MAX;
+    let (at, max, bailout_sqr) = P::frame(c);
     let mut out = vec![LanePixel::default(); dcs.len()];
-    let idle = Px::new(usize::MAX, Complex64::new(0.0, 0.0), c.epsilon);
+    let idle = P::idle(c);
     let mut px = [idle; L];
     let zero = [0.0; L];
     let mut v = Lanes {
@@ -468,14 +528,15 @@ fn run<R: Round>(c: &Ctx, dcs: &[Complex64], cancel: &AtomicBool) -> Option<Vec<
             event &= event - 1;
             count(1, 1);
             let p = &mut px[l];
-            if p.busy() {
-                v.get(l, p);
-                p.n += (now - since[l]) as u32;
+            if *p.place().0 != FREE {
+                p.get(&v, l);
+                *p.place().1 += (now - since[l]) as u32;
             }
             // Fin d'un pixel : la voie prend le suivant.
-            while !p.busy() || !p.settle(c) {
-                if p.busy() {
-                    out[p.idx] = p.result(c);
+            while *p.place().0 == FREE || !p.settle(c) {
+                let idx = *p.place().0;
+                if idx != FREE {
+                    out[idx] = p.result(c);
                     live -= 1;
                 }
                 if next == dcs.len() {
@@ -485,12 +546,13 @@ fn run<R: Round>(c: &Ctx, dcs: &[Complex64], cancel: &AtomicBool) -> Option<Vec<
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
-                *p = Px::new(next, dcs[next], c.epsilon);
+                *p = P::new(next, c, dcs[next]);
                 (next, live) = (next + 1, live + 1);
             }
-            v.put(l, p, c);
-            let end = (c.r.at.len() - 2 - p.m) as u64;
-            (since[l], until[l]) = (now, now + if p.busy() { end.min((c.max - p.n) as u64) } else { end });
+            p.put(&mut v, l, c);
+            let (idx, n, m) = p.place();
+            let end = (at.len() - 2 - *m) as u64;
+            (since[l], until[l]) = (now, now + if *idx != FREE { end.min((max - *n) as u64) } else { end });
         }
         if live == 0 {
             return Some(out);
@@ -498,7 +560,7 @@ fn run<R: Round>(c: &Ctx, dcs: &[Complex64], cancel: &AtomicBool) -> Option<Vec<
         let stop = until.iter().fold(u64::MAX, |a, &b| a.min(b));
         let from = now;
         while event == 0 && now < stop {
-            event = R::round(&mut v, &c.r.at, c.bailout_sqr);
+            event = R::round(&mut v, at, bailout_sqr);
             now += 1;
         }
         count(0, now - from);
@@ -508,7 +570,9 @@ fn run<R: Round>(c: &Ctx, dcs: &[Complex64], cancel: &AtomicBool) -> Option<Vec<
     }
 }
 
-/// Tours, voies servies hors du tour, pas directs scalaires (banc).
+#[path = "pixel_loop_lanes_exp.rs"]
+pub(crate) mod exp;
+
 #[cfg(test)]
 static COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 

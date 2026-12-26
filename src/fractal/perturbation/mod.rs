@@ -783,7 +783,8 @@ fn correct_pixels_dd(
     // temps « bla » de la correction). Mêmes entrées (`z_ref_dd`, `c_norm`,
     // ε = 2⁻⁸⁰) que la table du tier dd plein cadre ⇒ même table.
     use crate::fractal::bytecode::bla_dd::{BlaTableDd, DD_BLA_EPSILON, DD_FINE_EPSILON};
-    let c_norm = delta::bla_c_norm(&dd_params);
+    let c_max = delta::bla_c_norm_fexp(&dd_params);
+    let deep = delta::quad_enabled() && crate::fractal::bytecode::pixel_loop_dd::lanes::is_deep(c_max);
     let limits = crate::fractal::bytecode::pixel_loop::PixelLoopLimits::from(&dd_params);
     let track_dd = track && crate::fractal::bytecode::reliability::reliability_tracks_dd();
     let runaway = crate::fractal::bytecode::reliability::reliability_runaway() as f32;
@@ -842,17 +843,18 @@ fn correct_pixels_dd(
     // s'emballe ENCORE (sensibilité > 106 b) est rendu « encore glitché » →
     // l'appelant le recalcule en qd / GMP.
     let (t_bla, t2);
-    let results: Vec<(u32, Complex64, f32, bool)> = if pdd::lanes::supported(orbit, &dcs, &limits) {
-        let build = |eps| pdd::lanes::DdTable::build(&orbit.z_ref_dd, c_norm, eps, delta::quad_enabled());
+    let results: Vec<(u32, Complex64, f32, bool)> = if pdd::lanes::supported(orbit, &dcs, &limits, deep) {
+        let build = |eps| pdd::lanes::DdTable::for_view(&orbit.z_ref_dd, c_max, eps, delta::quad_enabled());
         let z_ref = pdd::lanes::plain_orbit(&orbit.z_ref_dd);
+        let z = pdd::lanes::DdOrbit { plain: &z_ref, exact: &orbit.z_ref_dd };
         let table = build(DD_BLA_EPSILON);
         (t_bla, t2) = (t1.elapsed(), Instant::now());
-        pdd::lanes::iterate(&z_ref, Some(&table), || Arc::new(build(DD_FINE_EPSILON)), &dcs, &limits, true, track_dd)
+        pdd::lanes::iterate(z, Some(&table), || Arc::new(build(DD_FINE_EPSILON)), &dcs, &limits, true, track_dd)
             .into_iter()
             .map(|(it, z, b)| (it, z, b, false))
             .collect()
     } else {
-        let dd_table = BlaTableDd::build_mandelbrot(&orbit.z_ref_dd, c_norm, DD_BLA_EPSILON);
+        let dd_table = BlaTableDd::build_mandelbrot(&orbit.z_ref_dd, delta::bla_c_norm(&dd_params), DD_BLA_EPSILON);
         (t_bla, t2) = (t1.elapsed(), Instant::now());
         // Boucle dd appelée DIRECTEMENT (c'est la branche que prend
         // `iterate_pixel_with_dd` pour un Mandelbrot `use_dd_tier` à orbite
@@ -1611,17 +1613,6 @@ pub fn render_perturbation_with_cache(
     // Chronométré à part (`bla=` de la ligne `[PERTURB PERF]`) : ce build n'est
     // ni de l'orbite ni de la boucle pixel, il disparaissait dans le résidu.
     let t_bla_start = Instant::now();
-    if cache.hybrid_refs.is_none() {
-        crate::fractal::perturbation::delta::prewarm_bla_entry(params, &cache.orbit);
-    }
-    // Table conformale (paresseuse) : quand le path bytecode ne s'applique pas,
-    // TOUS les pixels passent par le repli legacy qui la lit — la bâtir ici,
-    // pool rayon libre, plutôt qu'au premier pixel.
-    if !params.engine.use_bytecode_engine
-        || crate::fractal::perturbation::delta::bytecode_path_label(params).is_none()
-    {
-        cache.prewarm_conformal_bla();
-    }
     // Frame dd : tuiles itérées en voies vectorielles quand elles s'y prêtent.
     let dd_lanes = if build_dc_dd
         && cache.hybrid_refs.is_none()
@@ -1633,6 +1624,20 @@ pub fn render_perturbation_with_cache(
     } else {
         None
     };
+    // Au-delà de 1e280, les voies ont leur propre table.
+    let exp_lanes =
+        cache.hybrid_refs.is_none().then(|| delta::ExpLanesFrame::new(params, &cache.orbit)).flatten();
+    if cache.hybrid_refs.is_none() && exp_lanes.is_none() && dd_lanes.is_none() {
+        crate::fractal::perturbation::delta::prewarm_bla_entry(params, &cache.orbit);
+    }
+    // Table conformale (paresseuse) : quand le path bytecode ne s'applique pas,
+    // TOUS les pixels passent par le repli legacy qui la lit — la bâtir ici,
+    // pool rayon libre, plutôt qu'au premier pixel.
+    if !params.engine.use_bytecode_engine
+        || crate::fractal::perturbation::delta::bytecode_path_label(params).is_none()
+    {
+        cache.prewarm_conformal_bla();
+    }
     // Tier f64 Mandelbrot : voies aussi, au bit près.
     let f64_lanes = if dd_lanes.is_none() && cache.hybrid_refs.is_none() {
         delta::F64LanesFrame::new(params, &cache.orbit)
@@ -1754,7 +1759,7 @@ pub fn render_perturbation_with_cache(
         }
     };
     // Familles sans tier dd : étage f64 sauté si un échantillon le montre inutile.
-    let coarse = if f64_lanes.is_none() && dd_lanes.is_none() && !cancel.load(Ordering::Relaxed) {
+    let coarse = if f64_lanes.is_none() && dd_lanes.is_none() && exp_lanes.is_none() && !cancel.load(Ordering::Relaxed) {
         Coarse::instead_of_f64(params, |i, j| {
             let r = pixel_at(i, j);
             (r.iteration, r.z_final, r.error_bound)
@@ -1813,7 +1818,7 @@ pub fn render_perturbation_with_cache(
                 None
             };
             // Par voies : pixels à calculer de la tuile, les autres sont copiés.
-            let by_lanes = dd_lanes.is_some() || f64_lanes.is_some();
+            let by_lanes = dd_lanes.is_some() || f64_lanes.is_some() || exp_lanes.is_some();
             let todo: Vec<(usize, usize)> = if by_lanes {
                 (0..th)
                     .flat_map(|dj| (0..tw).map(move |di| (di, dj)))
@@ -1829,11 +1834,18 @@ pub fn render_perturbation_with_cache(
             } else {
                 Vec::new()
             };
-            if let Some(frame) = &f64_lanes {
+            if f64_lanes.is_some() || exp_lanes.is_some() {
                 let run = |cells: &[(usize, usize)]| {
-                    let dcs: Vec<_> =
-                        cells.iter().map(|&(di, dj)| dc_at(x0 + di, y0 + dj).to_complex64_approx()).collect();
-                    let out = frame.iterate(params, &cache_ref.orbit, &dcs, cancel);
+                    let dcs = cells.iter().map(|&(di, dj)| dc_at(x0 + di, y0 + dj));
+                    let orbit = &cache_ref.orbit;
+                    let out = match (&f64_lanes, &exp_lanes) {
+                        (Some(frame), _) => {
+                            let dcs: Vec<_> = dcs.map(|dc| dc.to_complex64_approx()).collect();
+                            frame.iterate(params, orbit, &dcs, cancel)
+                        }
+                        (_, Some(frame)) => frame.iterate(params, orbit, &dcs.collect::<Vec<_>>(), cancel),
+                        _ => None,
+                    };
                     cancelled.fetch_or(out.is_none(), Ordering::Relaxed);
                     out
                 };

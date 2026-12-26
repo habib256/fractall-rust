@@ -1,0 +1,285 @@
+//! Étage dd en voies quand `dc` et les coefficients de saut quittent le f64.
+//!
+//! Même partage que `pixel_loop_lanes::exp` : sauts et pas à `|δ| < 2⁻³⁸⁰`
+//! se font pixel par pixel, à exposant étendu ; les pas ordinaires, de loin les
+//! plus nombreux, à huit de front. `dc` sous 2⁻⁹¹⁰ y est négligé, l'arrondi compté
+//! à chaque pas (≥ 2⁻¹⁰²·|δ|² ≥ 2⁻⁸⁶²) étant bien plus grand.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use num_complex::Complex64;
+
+use super::{add_fast, DdOrbit, LaneResult, L};
+use crate::fractal::bytecode::bla_quad_exp::{CxDd, FineDd, QuadTableExp};
+use crate::fractal::bytecode::direct_simd::{DdV, LaneNum, V};
+use crate::fractal::bytecode::pixel_loop::PixelLoopLimits;
+use crate::fractal::bytecode::reliability::{reliability_runaway, GAMMA_DD, U_DD};
+use crate::fractal::perturbation::dd::{ComplexDDExp, DoubleDouble as Dd};
+use crate::fractal::perturbation::types::{pow2i, FloatExp};
+
+/// Plus petit `max(|re|, |im|)` des voies : 2⁻³⁸⁰.
+const ORDINARY: i32 = -380;
+/// Demi-largeur relative de la bande où la norme f64 ne tranche pas l'évasion.
+const BAND: f64 = 2.842_170_943_040_401e-14; // 2^-45
+
+struct Ctx<'a> {
+    z: DdOrbit<'a>,
+    table: &'a QuadTableExp<FineDd>,
+    max: u32,
+    bailout: f64,
+    track: bool,
+    stop: FloatExp,
+}
+
+impl Ctx<'_> {
+    fn exact(&self, m: usize) -> CxDd {
+        CxDd::from_exp(self.z.exact[m])
+    }
+}
+
+/// Un pixel à exposant étendu.
+#[derive(Clone, Copy)]
+struct Px {
+    idx: usize,
+    n: u32,
+    m: usize,
+    d: CxDd,
+    dc: CxDd,
+    err: FloatExp,
+}
+
+const FREE: usize = usize::MAX;
+
+impl Px {
+    fn new(idx: usize, dc: CxDd) -> Self {
+        Px { idx, n: 0, m: 0, d: CxDd::ZERO, dc, err: FloatExp::zero() }
+    }
+
+    /// Après chaque avance : rebase, puis évasion, plafond ou emballement.
+    #[inline(always)]
+    fn arrive(&mut self, c: &Ctx) -> Option<LaneResult> {
+        let z = self.z_near(c);
+        let mut full = z.add(self.d);
+        let size = |x: CxDd| FloatExp::new(x.hi().m.norm_sqr(), 2 * x.e);
+        if self.m + 1 >= c.z.plain.len() || size(full) < size(self.d) {
+            // Fermeture de période : `Z` peut être minuscule.
+            let z = c.exact(self.m);
+            full = z.add(self.d);
+            if c.track {
+                self.err = self.err + (z.hi().l1() + full.hi().l1()) * U_DD;
+            }
+            (self.d, self.m) = (full, 0);
+        }
+        let (a, b) = full.to_dd();
+        let (n2, b2) = (a.hi * a.hi + b.hi * b.hi, c.bailout * c.bailout);
+        let escaped = if (n2 - b2).abs() > BAND * b2 {
+            !(n2 < b2)
+        } else {
+            a.sqr().add(b.sqr()).sub(Dd::from_f64(b2)).hi >= 0.0
+        };
+        let z = Complex64::new(a.hi, b.hi);
+        if !(self.err < c.stop) {
+            return Some((self.n, z, f32::INFINITY));
+        }
+        (escaped || self.n >= c.max).then(|| (self.n, z, self.err.to_f64() as f32))
+    }
+
+    /// `Z[m]` : le f64 suffit, sauf minuscule.
+    #[inline(always)]
+    fn z_near(&self, c: &Ctx) -> CxDd {
+        let z = c.z.plain[self.m];
+        if z[0].abs().max(z[2].abs()) < 1e-150 {
+            return c.exact(self.m);
+        }
+        CxDd::new(Dd { hi: z[0], lo: z[1] }, Dd { hi: z[2], lo: z[3] }, 0)
+    }
+
+    #[inline(always)]
+    fn jump(&mut self, c: &Ctx) -> bool {
+        let h = self.d.hi();
+        let Some(node) = c.table.lookup(self.m, FloatExp::new(h.m.norm_sqr(), 2 * h.e)) else { return false };
+        let (n, m) = (self.n + node.l, self.m + node.l as usize);
+        if n > c.max || m >= c.z.plain.len() || !(self.err * 2.0 <= node.r) {
+            return false;
+        }
+        let (ad, bd) = node.apply_dd(self.d, self.dc);
+        let next = ad.add(bd);
+        // Saut qui peut passer par-dessus l'évasion : pas direct.
+        let w = c.z.plain[m];
+        let size = (ad.hi().l1() + bd.hi().l1()).to_f64();
+        if !(w[0].hypot(w[2]) + size < c.bailout * (1.0 - BAND)) {
+            return false;
+        }
+        if c.track {
+            let local = (ad.hi().l1() + bd.hi().l1()) * (c.table.epsilon * node.l as f64 + 2.0 * GAMMA_DD);
+            self.err = self.err * FloatExp::new(node.slope, node.a.e) + local;
+        }
+        (self.n, self.m, self.d) = (n, m, next);
+        true
+    }
+
+    fn step(&mut self, c: &Ctx) {
+        let (z, d) = (self.z_near(c), self.d);
+        let two_z = CxDd { e: z.e + 1, ..z };
+        if c.track {
+            let h = d.hi().l1();
+            let local = (two_z.hi().l1() * h + h * h + self.dc.hi().l1()) * GAMMA_DD;
+            self.err = self.err * (z.add(d).hi().abs() * 2.0 + self.err) + local;
+        }
+        self.d = two_z.add(d).mul(d).add(self.dc);
+        (self.n, self.m) = (self.n + 1, self.m + 1);
+    }
+
+    /// Mène le pixel jusqu'à un pas ordinaire (`None`) ou à sa fin.
+    #[inline(always)]
+    fn settle(&mut self, c: &Ctx) -> Option<LaneResult> {
+        loop {
+            if !(c.table.aligned(self.m) && self.jump(c)) {
+                if self.d.e >= ORDINARY {
+                    return None;
+                }
+                self.step(c);
+            }
+            if let Some(r) = self.arrive(c) {
+                return Some(r);
+            }
+        }
+    }
+}
+
+#[cfg_attr(
+    all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))),
+    inline(always)
+)]
+fn drive<const M: u8>(c: &Ctx, dcs: &[ComplexDDExp], queue: &AtomicUsize) -> Vec<(usize, LaneResult)> {
+    let zero = <DdV<L, M> as LaneNum<L>>::splat(Dd::ZERO);
+    let (mut dr, mut di, mut cr, mut ci) = (zero, zero, zero, zero);
+    let mut px = [Px::new(FREE, CxDd::ZERO); L];
+    // Borne d'une voie en f64 : `|δ| ≥ 2⁻³⁸⁰`, elle y tient toujours.
+    let mut err = [0.0f64; L];
+    // Voies à servir hors du tour vectoriel.
+    let mut call = [true; L];
+    let mut drained = false;
+    let mut out = Vec::new();
+    loop {
+        for l in 0..L {
+            if !call[l] {
+                continue;
+            }
+            let p = &mut px[l];
+            if p.idx != FREE {
+                let part = |v: &DdV<L, M>| Dd { hi: v.hi().0[l], lo: v.lo().0[l] };
+                p.d = CxDd::new(part(&dr), part(&di), 0);
+                p.err = FloatExp::from_f64(err[l]);
+            }
+            loop {
+                if p.idx != FREE {
+                    let Some(r) = p.settle(c) else { break };
+                    out.push((p.idx, r));
+                }
+                let next = if drained { dcs.len() } else { queue.fetch_add(1, Ordering::Relaxed) };
+                let Some(&dc) = dcs.get(next) else {
+                    drained = true;
+                    *p = Px::new(FREE, CxDd::ZERO);
+                    break;
+                };
+                *p = Px::new(next, CxDd::from_exp(dc));
+                let (re, im) = p.dc.to_dd();
+                cr.set_lane(l, re);
+                ci.set_lane(l, im);
+            }
+            let (re, im) = p.d.to_dd();
+            dr.set_lane(l, re);
+            di.set_lane(l, im);
+            err[l] = p.err.to_f64();
+            call[l] = false;
+        }
+        if px.iter().all(|p| p.idx == FREE) {
+            return out;
+        }
+        // δ' = (2Z + δ)·δ + dc.
+        let mut z = [[0.0f64; L]; 4];
+        for l in 0..L {
+            let w = &c.z.plain[px[l].m];
+            for k in 0..4 {
+                z[k][l] = w[k];
+            }
+        }
+        let two = V::<L>::splat(2.0);
+        let zr = DdV::<L, M>::from_parts(V(z[0]) * two, V(z[1]) * two);
+        let zi = DdV::<L, M>::from_parts(V(z[2]) * two, V(z[3]) * two);
+        let (pr, pi) = (add_fast(zr, dr), add_fast(zi, di));
+        let nr = add_fast(add_fast(pr.mul(dr), pi.mul(di).neg()), cr);
+        let ni = add_fast(add_fast(pr.mul(di), pi.mul(dr)), ci);
+        let mut e2 = [0.0; L];
+        for l in 0..L {
+            let (x, y) = (z[0][l] + dr.hi().0[l], z[2][l] + di.hi().0[l]);
+            let d1 = dr.hi().0[l].abs() + di.hi().0[l].abs();
+            let local = GAMMA_DD * (2.0 * (z[0][l].abs() + z[2][l].abs()) * d1 + d1 * d1);
+            e2[l] = err[l] * (2.0 * (x * x + y * y).sqrt() + err[l]) + local;
+        }
+        (dr, di) = (nr, ni);
+        let (len, inner) = (c.z.plain.len(), c.bailout * c.bailout * (1.0 - BAND));
+        for l in 0..L {
+            let p = &mut px[l];
+            if p.idx == FREE {
+                p.m = 0;
+                continue;
+            }
+            err[l] = if c.track { e2[l] } else { 0.0 };
+            (p.n, p.m) = (p.n + 1, p.m + 1);
+            let w = &c.z.plain[p.m];
+            let (u, v) = (dr.hi().0[l], di.hi().0[l]);
+            let (x, y) = (w[0] + u, w[2] + v);
+            let d1 = u.abs() + v.abs();
+            // Rebase possible : |Z + δ|₁ < √2·|δ|₁.
+            let near = x.abs() + y.abs() < 1.5 * d1;
+            let event = near
+                | (p.m + 1 >= len)
+                | (p.n >= c.max)
+                | !(x * x + y * y < inner)
+                | !(err[l] < 1e30);
+            if event {
+                p.d = CxDd::new(Dd { hi: u, lo: dr.lo().0[l] }, Dd { hi: v, lo: di.lo().0[l] }, 0);
+                p.err = FloatExp::from_f64(if err[l].is_nan() { f64::MAX } else { err[l].min(f64::MAX) });
+                if let Some(r) = p.arrive(c) {
+                    out.push((p.idx, r));
+                    p.idx = FREE;
+                    call[l] = true;
+                    continue;
+                }
+                let (re, im) = p.d.to_dd();
+                dr.set_lane(l, re);
+                di.set_lane(l, im);
+                err[l] = p.err.to_f64();
+            }
+            call[l] = c.table.aligned(p.m) || dr.hi().0[l].abs().max(di.hi().0[l].abs()) < pow2i(ORDINARY + 1);
+        }
+    }
+}
+
+/// [`drive`] compilée avec `avx2,fma` (binaire baseline sur CPU récent).
+#[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
+#[target_feature(enable = "avx2,fma")]
+fn drive_avx2(c: &Ctx, dcs: &[ComplexDDExp], queue: &AtomicUsize) -> Vec<(usize, LaneResult)> {
+    drive::<{ crate::fractal::bytecode::direct_simd::TP_FMA }>(c, dcs, queue)
+}
+
+/// Un fil : points de `queue` jusqu'à épuisement.
+pub(super) fn worker(
+    z: DdOrbit,
+    table: &QuadTableExp<FineDd>,
+    dcs: &[ComplexDDExp],
+    queue: &AtomicUsize,
+    limits: &PixelLoopLimits,
+    track: bool,
+) -> Vec<(usize, LaneResult)> {
+    let stop = if track { FloatExp::from_f64(reliability_runaway()) } else { FloatExp::from_f64(f64::MAX) };
+    let c = Ctx { z, table, max: limits.iteration_max, bailout: limits.bailout, track, stop };
+    #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
+    if crate::fractal::eft::avx2_fma_dispatch() {
+        // SAFETY : `avx2` et `fma` présents (détection `cpuid`, lue une fois).
+        return unsafe { drive_avx2(&c, dcs, queue) };
+    }
+    drive::<0>(&c, dcs, queue)
+}

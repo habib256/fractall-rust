@@ -205,13 +205,77 @@ impl Rule {
     }
 }
 
-/// Nœuds par niveau, à partir de [`Coef::FIRST`].
+/// Nœuds par niveau : `levels[k][j]` part de l'indice `1 + j·2^(first + k)` et fait
+/// `2^(first + k)` pas.
+pub(crate) struct Pyramid<S> {
+    levels: Vec<Vec<S>>,
+    first: usize,
+}
+
+impl<S: Send + Sync> Pyramid<S> {
+    /// `single(i)` : le pas d'indice `i`, pour `1 ≤ i < len − 1`.
+    pub fn build(
+        len: usize,
+        first: usize,
+        single: impl Fn(usize) -> S + Sync,
+        merge: impl Fn(&S, &S) -> S + Sync,
+    ) -> Self {
+        fn node<S>(single: &impl Fn(usize) -> S, merge: &impl Fn(&S, &S) -> S, from: usize, level: usize) -> S {
+            if level == 0 {
+                return single(from);
+            }
+            let x = node(single, merge, from, level - 1);
+            merge(&x, &node(single, merge, from + (1 << (level - 1)), level - 1))
+        }
+        let mut levels: Vec<Vec<S>> = vec![(0..len.saturating_sub(2) >> first)
+            .into_par_iter()
+            .with_min_len(64)
+            .map(|j| node(&single, &merge, 1 + (j << first), first))
+            .collect()];
+        while levels.last().is_some_and(|l| l.len() > 1) {
+            let below = &levels[levels.len() - 1];
+            let next = below.par_chunks_exact(2).with_min_len(512).map(|p| merge(&p[0], &p[1])).collect();
+            levels.push(next);
+        }
+        Pyramid { levels, first }
+    }
+
+    /// Un nœud commence-t-il à l'indice `m` ?
+    #[inline(always)]
+    pub fn aligned(&self, m: usize) -> bool {
+        m != 0 && (m - 1) & ((1 << self.first) - 1) == 0
+    }
+
+    /// Le plus long saut permis à l'indice `m`.
+    #[inline(always)]
+    pub fn lookup(&self, m: usize, fits: impl Fn(&S) -> bool) -> Option<&S> {
+        if !self.aligned(m) {
+            return None;
+        }
+        let at = m - 1;
+        let top = (at.trailing_zeros() as usize - self.first).min(self.levels.len() - 1);
+        (0..=top).rev().filter_map(|k| self.levels[k].get(at >> (k + self.first))).find(|n| fits(n))
+    }
+
+    /// `f(indice, nœud)` pour chaque nœud.
+    pub fn for_each(&self, mut f: impl FnMut(usize, &S)) {
+        for (k, nodes) in self.levels.iter().enumerate() {
+            nodes.iter().enumerate().for_each(|(j, n)| f(1 + (j << (k + self.first)), n));
+        }
+    }
+}
+
+/// Table du second ordre, coefficients linéaires `N`.
 pub(crate) struct QuadTable<N: Coef> {
-    levels: Vec<Vec<Step<N>>>,
+    steps: Pyramid<Step<N>>,
     pub epsilon: f64,
     /// `1/s`.
     pub up: f64,
 }
+
+/// Part des termes quadratiques au-delà de laquelle un saut n'est plus « presque
+/// linéaire » (2⁻²⁰) : le traqueur majore `|A|` d'autant.
+pub(crate) const WIDEST: f64 = 9.5367431640625e-7;
 
 impl<N: Coef> QuadTable<N> {
     /// `two_z(i)` = `2·Z[i]`, pour `i < len`. `c_max` : plus grand `|c|`. `None`
@@ -222,58 +286,25 @@ impl<N: Coef> QuadTable<N> {
         }
         let s = c_max.log2().floor().exp2();
         // La part quadratique, en f64, ne doit pas peser plus que ε.
-        let theta = (epsilon / (8.0 * f64::EPSILON)).min(9.5367431640625e-7);
-        let theta = theta.max(4.0 * epsilon);
+        let theta = (epsilon / (8.0 * f64::EPSILON)).clamp(4.0 * epsilon, WIDEST);
         let rule = Rule { epsilon, theta, g: c_max / s, s };
-        let singles = len.saturating_sub(2);
-        fn node<N: Coef>(rule: &Rule, two_z: &impl Fn(usize) -> N, from: usize, level: usize) -> Step<N> {
-            if level == 0 {
-                return rule.single(two_z(from));
-            }
-            let x = node(rule, two_z, from, level - 1);
-            rule.merge(x, node(rule, two_z, from + (1 << (level - 1)), level - 1))
-        }
-        let mut levels = Vec::new();
-        let first: Vec<_> = (0..singles >> N::FIRST)
-            .into_par_iter()
-            .with_min_len(256)
-            .map(|j| node(&rule, &two_z, 1 + (j << N::FIRST), N::FIRST))
-            .collect();
-        levels.push(first);
-        while levels.last().is_some_and(|l: &Vec<Step<N>>| l.len() > 1) {
-            let below = &levels[levels.len() - 1];
-            let next: Vec<_> = below
-                .par_chunks_exact(2)
-                .with_min_len(1024)
-                .map(|p| rule.merge(p[0], p[1]))
-                .collect();
-            levels.push(next);
-        }
-        Some(QuadTable { levels, epsilon, up: 1.0 / s })
+        let steps = Pyramid::build(len, N::FIRST, |i| rule.single(two_z(i)), |x, y| rule.merge(*x, *y));
+        Some(QuadTable { steps, epsilon, up: 1.0 / s })
     }
 
-    /// Un nœud commence-t-il à l'indice `m` ?
     #[inline(always)]
     pub fn aligned(&self, m: usize) -> bool {
-        m != 0 && (m - 1) & ((1 << N::FIRST) - 1) == 0
+        self.steps.aligned(m)
     }
 
-    /// Le plus long saut permis à l'indice `m`.
     #[inline(always)]
     pub fn lookup(&self, m: usize, fits: impl Fn(&Step<N>) -> bool) -> Option<&Step<N>> {
-        if !self.aligned(m) {
-            return None;
-        }
-        let at = m - 1;
-        let top = (at.trailing_zeros() as usize - N::FIRST).min(self.levels.len() - 1);
-        (0..=top).rev().filter_map(|k| self.levels[k].get(at >> (k + N::FIRST))).find(|n| fits(n))
+        self.steps.lookup(m, fits)
     }
 
     /// `f(indice, r²)` pour chaque nœud.
     pub fn for_each_radius(&self, mut f: impl FnMut(usize, f64)) {
-        for (k, nodes) in self.levels.iter().enumerate() {
-            nodes.iter().enumerate().for_each(|(j, n)| f(1 + (j << (k + N::FIRST)), n.r2));
-        }
+        self.steps.for_each(|m, n| f(m, n.r2));
     }
 }
 

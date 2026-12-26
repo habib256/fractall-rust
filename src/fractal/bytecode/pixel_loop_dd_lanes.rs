@@ -26,6 +26,7 @@ use rayon::prelude::*;
 
 use super::{BlaTableDd, ComplexDDExp, FloatExp};
 use crate::fractal::bytecode::bla_quad::{self, Cdd, Coef, QuadTable};
+use crate::fractal::bytecode::bla_quad_exp::{FineDd, QuadTableExp};
 use crate::fractal::bytecode::bla_dual::BLA_SKIP_LEVELS;
 use crate::fractal::bytecode::pixel_loop::PixelLoopLimits;
 use crate::fractal::bytecode::direct_simd::{quick_two_sum, two_sum, DdV, LaneNum, V};
@@ -55,9 +56,19 @@ pub(crate) fn plain_orbit(z: &[ComplexDDExp]) -> Vec<[f64; 4]> {
 pub(crate) enum DdTable {
     Linear(BlaTableDd),
     Quad(QuadTable<Cdd>),
+    /// `dc` sous le f64 : [`deep`].
+    Deep(QuadTableExp<FineDd>),
 }
 
 impl DdTable {
+    /// Table d'une vue où `|dc| ≤ c_max`.
+    pub(crate) fn for_view(z: &[ComplexDDExp], c_max: FloatExp, epsilon: f64, quad: bool) -> Self {
+        if quad && is_deep(c_max) {
+            return DdTable::Deep(QuadTableExp::build(z, c_max, epsilon));
+        }
+        Self::build(z, c_max.to_f64(), epsilon, quad)
+    }
+
     pub(crate) fn build(z: &[ComplexDDExp], c_norm: f64, epsilon: f64, quad: bool) -> Self {
         let two_z = |i: usize| {
             let (re, im) = (z[i].re.to_dd(), z[i].im.to_dd());
@@ -71,8 +82,14 @@ impl DdTable {
         match self {
             DdTable::Linear(t) => t.epsilon,
             DdTable::Quad(t) => t.epsilon,
+            DdTable::Deep(t) => t.epsilon,
         }
     }
+}
+
+/// Au-delà, `dc` et les coefficients quittent le f64 : boucle [`deep`].
+pub(crate) fn is_deep(c_max: FloatExp) -> bool {
+    c_max.exponent < -600
 }
 
 /// Un saut `δ' = P·δ + Q·dc` prêt à appliquer.
@@ -111,6 +128,7 @@ fn jump(table: &DdTable, m: usize, (x, y): (f64, f64), (u, v): (f64, f64), s: i3
                 l: node.l,
             })
         }
+        DdTable::Deep(_) => None,
         DdTable::Quad(table) => {
             if !table.aligned(m) {
                 return None;
@@ -137,9 +155,9 @@ fn jump(table: &DdTable, m: usize, (x, y): (f64, f64), (u, v): (f64, f64), s: i3
 }
 
 /// Exposant d'échelle du pixel, `None` si `dc` sort du domaine des voies
-/// (nul, ou sous 2⁻⁹⁰⁰ : tier exp).
+/// (sous 2⁻⁹⁰⁰ : [`deep`]).
 fn scale_of(dc: ComplexDDExp) -> Option<i32> {
-    let e = [dc.re, dc.im].iter().filter(|x| x.mantissa.hi != 0.0).map(|x| x.exponent).max()?;
+    let e = [dc.re, dc.im].iter().filter(|x| x.mantissa.hi != 0.0).map(|x| x.exponent).max().unwrap_or(0);
     (e >= -900).then_some(if e < -300 { -e } else { 0 })
 }
 
@@ -404,6 +422,7 @@ pub(crate) fn supported(
     ref_orbit: &super::ReferenceOrbit,
     dcs: &[ComplexDDExp],
     limits: &PixelLoopLimits,
+    deep: bool,
 ) -> bool {
     use crate::fractal::bytecode::reliability::{reliability_mode, ReliabilityMode};
     let z = &ref_orbit.z_ref_dd;
@@ -418,18 +437,29 @@ pub(crate) fn supported(
         && z[0].im.mantissa.hi == 0.0
         && free(limits.max_perturb_iterations)
         && free(limits.max_bla_steps)
-        && dcs.iter().all(|&dc| scale_of(dc).is_some())
+        && (deep || dcs.iter().all(|&dc| scale_of(dc).is_some()))
+}
+
+/// Référence : points en dd « nu » ([`plain_orbit`]) et à exposant étendu.
+#[derive(Clone, Copy)]
+pub(crate) struct DdOrbit<'a> {
+    pub plain: &'a [[f64; 4]],
+    pub exact: &'a [ComplexDDExp],
 }
 
 /// Un fil : points de `queue` jusqu'à épuisement.
 fn worker(
-    z_ref: &[[f64; 4]],
+    orbit: DdOrbit,
     bla: Option<&DdTable>,
     dcs: &[ComplexDDExp],
     queue: &AtomicUsize,
     limits: &PixelLoopLimits,
     track: bool,
 ) -> Vec<(usize, LaneResult)> {
+    let z_ref = orbit.plain;
+    if let Some(DdTable::Deep(table)) = bla {
+        return deep::worker(orbit, table, dcs, queue, limits, track);
+    }
     #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
     if crate::fractal::eft::avx2_fma_dispatch() {
         // SAFETY : `avx2` et `fma` présents (détection `cpuid`, lue une fois).
@@ -440,7 +470,7 @@ fn worker(
 
 /// Une passe sur `dcs`, sur tous les fils ou sur le fil appelant.
 fn pass(
-    z_ref: &[[f64; 4]],
+    z_ref: DdOrbit,
     bla: Option<&DdTable>,
     dcs: &[ComplexDDExp],
     limits: &PixelLoopLimits,
@@ -466,12 +496,12 @@ fn pass(
 
 /// Pixels dd tracés (cf. [`supported`]) : avec BLA, puis second essai, par la
 /// table `fine` (`DD_FINE_EPSILON`), de ceux que la borne ne détermine pas — la
-/// boucle mono-pixel le fait sans BLA, pour les mêmes pixels garantis. `z_ref`
-/// = [`plain_orbit`] de l'orbite. `parallel` : sur tous les fils ; sinon sur le
+/// boucle mono-pixel le fait sans BLA, pour les mêmes pixels garantis.
+/// `parallel` : sur tous les fils ; sinon sur le
 /// fil appelant (tuile du rendu plein cadre). `track` faux : valeurs menées à
 /// leur terme sans borne ni second essai.
 pub(crate) fn iterate(
-    z_ref: &[[f64; 4]],
+    z_ref: DdOrbit,
     bla: Option<&DdTable>,
     fine: impl FnOnce() -> Arc<DdTable>,
     dcs: &[ComplexDDExp],
@@ -494,6 +524,9 @@ pub(crate) fn iterate(
     }
     out
 }
+
+#[path = "pixel_loop_dd_lanes_deep.rs"]
+mod deep;
 
 #[cfg(test)]
 mod tests {
@@ -539,7 +572,7 @@ mod tests {
     fn linear(t: Option<&DdTable>) -> Option<&BlaTableDd> {
         t.map(|t| match t {
             DdTable::Linear(t) => t,
-            DdTable::Quad(_) => panic!("table linéaire attendue"),
+            _ => panic!("table linéaire attendue"),
         })
     }
 
@@ -566,10 +599,10 @@ mod tests {
         ] {
             let (orbit, table, dcs) = scene(c.0, c.1, zoom, iters, 40, 25);
             let limits = PixelLoopLimits::uncapped(iters, 25.0);
-            assert!(supported(&orbit, &dcs, &limits) || !crate::fractal::eft::fma_runtime());
+            assert!(supported(&orbit, &dcs, &limits, false) || !crate::fractal::eft::fma_runtime());
             let bla = bla.then_some(&table);
             let z = plain_orbit(&orbit.z_ref_dd);
-            let got = pass(&z, bla, &dcs, &limits, true, true);
+            let got = pass(DdOrbit { plain: &z, exact: &orbit.z_ref_dd }, bla, &dcs, &limits, true, true);
             let (mut both, mut escaped, mut lost, mut counts) = (0, 0, 0, std::collections::HashSet::new());
             for (dc, g) in dcs.iter().zip(&got) {
                 let (r, bound) = super::super::tracked_once(&orbit, linear(bla), *dc, ComplexDDExp::ZERO, limits, true);
@@ -588,7 +621,7 @@ mod tests {
             eprintln!("{zoom:e} : {both} communs, {escaped} évadés, {} comptes, {lost} perdus", counts.len());
             assert!(both > 500 && lost * 200 <= both, "{zoom:e} : {both} communs, {lost} perdus");
             let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-            let one = pool.install(|| pass(&z, bla, &dcs[..200], &limits, true, true));
+            let one = pool.install(|| pass(DdOrbit { plain: &z, exact: &orbit.z_ref_dd }, bla, &dcs[..200], &limits, true, true));
             assert!(one.iter().zip(&got).all(|(a, b)| key(a) == key(b)), "{zoom:e} : dépend du nombre de fils");
         }
         assert!(refused > 0, "aucun pixel au-delà du dd : le traqueur n'est pas exercé");
@@ -606,12 +639,12 @@ mod tests {
             let c_norm = dcs.iter().map(|d| d.to_complex64_approx().norm()).fold(0.0, f64::max);
             let fine = DdTable::build(&orbit.z_ref_dd, c_norm, DD_FINE_EPSILON, quad);
             let z = plain_orbit(&orbit.z_ref_dd);
-            let plain = pass(&z, None, &dcs, &limits, true, true);
-            let quick = pass(&z, Some(&fine), &dcs, &limits, true, true);
+            let plain = pass(DdOrbit { plain: &z, exact: &orbit.z_ref_dd }, None, &dcs, &limits, true, true);
+            let quick = pass(DdOrbit { plain: &z, exact: &orbit.z_ref_dd }, Some(&fine), &dcs, &limits, true, true);
             if quad {
                 // Table du premier essai, elle aussi du second ordre.
                 let first = DdTable::build(&orbit.z_ref_dd, c_norm, DD_BLA_EPSILON, true);
-                for (p, q) in plain.iter().zip(pass(&z, Some(&first), &dcs, &limits, true, true)) {
+                for (p, q) in plain.iter().zip(pass(DdOrbit { plain: &z, exact: &orbit.z_ref_dd }, Some(&first), &dcs, &limits, true, true)) {
                     assert!(!(p.2 < runaway && q.2 < runaway) || p.0 == q.0, "{zoom:e} : {} ≠ {}", p.0, q.0);
                 }
             }
@@ -621,6 +654,64 @@ mod tests {
                 assert!(!(q.2 < runaway) || p.0 == q.0, "{zoom:e} : {} ≠ {}", p.0, q.0);
             }
             assert!(lost <= 2, "{zoom:e} : {lost} pixels perdus");
+        }
+    }
+
+    /// `dc` sous le f64 : boucle [`deep`] contre la boucle mono-pixel sans saut.
+    #[test]
+    fn deep_lanes_agree_with_single_pixel_loop() {
+        let runaway = reliability_runaway() as f32;
+        // e401 du corpus : orbite atom-tronquée, structure complète.
+        let text = include_str!("../../../toml/e401.toml");
+        let field = |k: &str| {
+            let l = text.lines().find(|l| l.starts_with(k)).unwrap();
+            l.split_once('=').unwrap().1.trim().trim_matches('"').to_string()
+        };
+        let (w, h, iters) = (40, 25, field("iterations").parse().unwrap());
+        let mut p = default_params_for_type(FractalType::Mandelbrot, w, h);
+        let (re, im) = (field("real"), field("imag"));
+        let view = crate::fractal::view::ViewHp::from_center_and_zoom(&re, &im, &field("zoom"), w, h, 1600);
+        view.expect("vue").write_to_params(&mut p);
+        (p.center_x_hp, p.center_y_hp) = (Some(re), Some(im));
+        p.iteration_max = iters;
+        p.engine.use_dd_tier = true;
+        p.engine.precision_bits = crate::fractal::perturbation::compute_perturbation_precision_bits(&p);
+        let (orbit, _, _) = compute_reference_orbit(&p, None, false).expect("orbite");
+        let c_max = crate::fractal::perturbation::delta::bla_c_norm_fexp(&p);
+        assert!(is_deep(c_max));
+        // Pixel central : l'arrondi d'une orbite de 1 478 bits est sous le f64, et ne
+        // doit pas passer pour une erreur ; à 53 bits près, il en est une.
+        let centre = |unit| crate::fractal::perturbation::delta::central_bound(&p, &orbit, iters, num_complex::Complex64::ZERO, unit);
+        assert_eq!(centre(2f64.powi(-53)), 0.0);
+        assert_eq!(centre(0.0), f32::INFINITY);
+        let (xr, yr) = crate::fractal::perturbation::effective_spans_dd(&p);
+        let f = |i: u32, n: u32| DoubleDoubleExp::from_f64((i as f64 + 0.5) / n as f64 - 0.5);
+        let dcs: Vec<_> = (0..w * h)
+            .map(|k| ComplexDDExp { re: xr.mul(f(k % w, w)), im: yr.mul(f(k / w, h)) })
+            .collect();
+        let limits = PixelLoopLimits::uncapped(iters, 25.0);
+        let z = plain_orbit(&orbit.z_ref_dd);
+        let z = DdOrbit { plain: &z, exact: &orbit.z_ref_dd };
+        for epsilon in [DD_BLA_EPSILON, crate::fractal::bytecode::bla_dd::DD_FINE_EPSILON] {
+            let table = DdTable::for_view(&orbit.z_ref_dd, c_max, epsilon, true);
+            assert!(matches!(table, DdTable::Deep(_)));
+            let got = pass(z, Some(&table), &dcs, &limits, true, true);
+            let (mut both, mut lost, mut counts) = (0, 0, std::collections::HashSet::new());
+            for (dc, g) in dcs.iter().zip(&got).step_by(3) {
+                let (r, bound) =
+                    super::super::tracked_once(&orbit, None, *dc, ComplexDDExp::ZERO, limits, true);
+                let bound = if r.iteration < iters { super::super::dd_escape_bound(bound, r.z_final) } else { bound };
+                if bound < runaway && g.2 < runaway {
+                    assert_eq!(r.iteration, g.0, "{epsilon:e}");
+                    let tol = 4.0 * (bound.max(g.2) as f64) + 1e-12 * r.z_final.norm();
+                    assert!((r.z_final - g.1).norm() <= tol, "{} ≠ {} (borne {bound:e})", r.z_final, g.1);
+                    both += 1;
+                    counts.insert(g.0);
+                }
+                lost += (bound < runaway && !(g.2 < runaway)) as usize;
+            }
+            eprintln!("{epsilon:e} : {both} communs, {lost} perdus, {} comptes", counts.len());
+            assert!(both > 250 && lost * 50 <= both && counts.len() > 20, "{both} communs, {lost} perdus");
         }
     }
 

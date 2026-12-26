@@ -27,7 +27,7 @@ fn check<N: Coef>(from: impl Fn(ComplexQd) -> N + Sync, to: impl Fn(N) -> Comple
         let n = z.len();
         for c_max in [1e-9, 3e-20, 1e-60, 1e-200] {
             let t = QuadTable::build(n, |i| from(z[i].mul_pow2(2.0)), c_max, epsilon).unwrap();
-            for (k, nodes) in t.levels.iter().enumerate() {
+            for (k, nodes) in t.steps.levels.iter().enumerate() {
                 for (j, node) in nodes.iter().enumerate().step_by(1 + nodes.len() / 40) {
                     if node.r == 0.0 {
                         continue;
@@ -78,6 +78,86 @@ fn jumps_match_direct_steps_within_the_tracked_error() {
 fn radii_exceed_the_linear_ones() {
     let z = orbit((-0.743643887, 0.131825904), 2500);
     let t = QuadTable::build(z.len(), |i| z[i].hi() * 2.0, 1e-40, 2f64.powi(-53)).unwrap();
-    let wide = t.levels[0].iter().filter(|n| n.r / t.up > 1e-11).count();
-    assert!(wide * 3 > t.levels[0].len(), "{wide} / {}", t.levels[0].len());
+    let wide = t.steps.levels[0].iter().filter(|n| n.r / t.up > 1e-11).count();
+    assert!(wide * 3 > t.steps.levels[0].len(), "{wide} / {}", t.steps.levels[0].len());
+}
+
+/// Coefficients à exposant étendu (f64 et dd) contre les pas exacts en GMP : même
+/// marge que ci-dessus, de part et d'autre de 2⁻¹⁰²².
+#[test]
+fn extended_jumps_match_direct_steps_within_the_tracked_error() {
+    use crate::fractal::bytecode::bla_quad_exp::{Cx, CxDd, FineDd, QuadTableExp};
+    use crate::fractal::bytecode::reliability::{GAMMA, GAMMA_DD};
+    use crate::fractal::perturbation::dd::{ComplexDDExp, DoubleDoubleExp};
+    use crate::fractal::perturbation::types::{ComplexExp, FloatExp};
+    use rug::{Complex, Float};
+    const P: u32 = 400;
+    let fexp = |x: &Float| {
+        let (m, e) = x.to_f64_exp();
+        FloatExp::new(m, e)
+    };
+    let big = |z: Cx| Complex::with_val(P, (z.m.re, z.m.im)) << z.e.max(-1_000_000);
+    let big_dd = |z: CxDd| {
+        let part = |d: Dd| Float::with_val(P, d.hi) + d.lo;
+        Complex::with_val(P, (part(z.re), part(z.im))) << z.e.max(-1_000_000)
+    };
+    let mut jumped = [0u64; 2];
+    for (c, n) in [((-0.7499, 0.001), 3000), ((-1.543689, 0.0), 1200), ((-0.743643887, 0.131825904), 2500)] {
+        let exact: Vec<Complex> = {
+            let c = Complex::with_val(P, c);
+            let mut z = vec![Complex::new(P)];
+            for i in 1..n {
+                z.push(Complex::with_val(P, z[i - 1].square_ref()) + &c);
+            }
+            let bounded = z.iter().take_while(|z| Complex::with_val(53, *z).abs().real().to_f64() < 4.0).count();
+            z.truncate(bounded);
+            z
+        };
+        let low: Vec<ComplexExp> =
+            exact.iter().map(|z| ComplexExp { re: fexp(z.real()), im: fexp(z.imag()) }).collect();
+        let high: Vec<ComplexDDExp> = exact
+            .iter()
+            .map(|z| ComplexDDExp { re: DoubleDoubleExp::from_gmp(z.real()), im: DoubleDoubleExp::from_gmp(z.imag()) })
+            .collect();
+        for exp in [-700, -1020, -5000] {
+            let c_max = FloatExp::new(0.7, exp);
+            let mut check = |kind: usize, m: usize, l: u32, d: &Complex, dc: &Complex, got: Complex, size: Float, allowed: f64| {
+                let mut want = d.clone();
+                for z in &exact[m..m + l as usize] {
+                    let slope = Complex::with_val(P, z * 2u32) + &want;
+                    want = slope * want + dc;
+                }
+                let gap = (Complex::with_val(P, &want - &got).abs().real().clone() / size).to_f64();
+                assert!(gap <= allowed, "c={c:?} 2^{exp} type {kind} l={l} : {gap:e} > {allowed:e}");
+                jumped[kind] += l as u64;
+            };
+            let f = QuadTableExp::<()>::build(&low, c_max, 2f64.powi(-53));
+            let t = QuadTableExp::<FineDd>::build(&high, c_max, 2f64.powi(-80));
+            for m in (1..exact.len()).step_by(32) {
+                let turn = Complex64::from_polar(1.0, m as f64);
+                let dc = Cx::new(turn * turn * 0.69, exp);
+                // Du plus long saut au plus court, au bord du rayon.
+                for k in [2, 40, 200, 400, 690] {
+                    let d = Cx::new(turn, -k);
+                    let size = FloatExp::new(d.m.norm_sqr(), 2 * d.e);
+                    if let Some(node) = f.lookup(m, size) {
+                        let (a, b, e) = node.apply(d, dc);
+                        let got = big(Cx { m: a + b, e });
+                        let size = Float::with_val(P, a.norm() + b.norm()) << e;
+                        check(0, m, node.l, &big(d), &big(dc), got, size, node.l as f64 * f.epsilon + 2.0 * GAMMA);
+                    }
+                    if let Some(node) = t.lookup(m, size) {
+                        let wide = |x: Cx| CxDd { re: Dd::from_f64(x.m.re), im: Dd::from_f64(x.m.im), e: x.e };
+                        let (a, b) = node.apply_dd(wide(d), wide(dc));
+                        let (a, b) = (big_dd(a), big_dd(b));
+                        let size = Complex::with_val(P, a.abs_ref()).real().clone()
+                            + Complex::with_val(P, b.abs_ref()).real();
+                        check(1, m, node.l, &big(d), &big(dc), a + b, size, node.l as f64 * t.epsilon + 2.0 * GAMMA_DD);
+                    }
+                }
+            }
+        }
+    }
+    println!("pas sautés : {jumped:?}");
+    assert!(jumped.iter().all(|&j| j > 20_000), "{jumped:?}");
 }
