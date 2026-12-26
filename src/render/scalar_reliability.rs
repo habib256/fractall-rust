@@ -112,7 +112,7 @@ use crate::fractal::bytecode::direct_dd::{dd_from_gmp, qd_from_gmp};
 use crate::fractal::bytecode::direct_fixed::Map;
 use crate::fractal::bytecode::trapping::Rule;
 use crate::fractal::perturbation::bounded::split_bounded;
-use crate::fractal::perturbation::long_stages::long_stages;
+use crate::fractal::perturbation::long_stages::{first_on_gpu, long_stages};
 use crate::fractal::perturbation::direct_points;
 use crate::render::scalar_newton;
 use crate::render::scalar_qd::{qd_stage, Cqd};
@@ -1439,24 +1439,23 @@ pub fn correct(
     } else {
         flagged
     };
-    // Point exact de chaque pixel (centre HP + dc en GMP), arrondi en dd.
-    let points: Vec<(Dd, Dd)> = direct_points(params, &cx, &cy, &dc_ctx, flagged, dd_from_gmp);
-    // Tout type suivi a son étage dd ; sinon tout part au GMP.
-    let res = dd_stage(params, &points)
-        .unwrap_or_else(|| vec![(0, Complex64::new(0.0, 0.0), false); points.len()]);
-    let tried: Vec<(usize, u32, Complex64, bool)> =
-        flagged.iter().zip(res).map(|(&idx, (it, z, ok))| (idx, it, z, ok)).collect();
+    // La carte graphique d'abord, si elle sert ce type et ce travail : 224 bits en
+    // virgule fixe à la place du double-double.
+    let on_gpu = fixed_map(params).and_then(|map| first_on_gpu(params, map, flagged, cancel));
+    let (done, mut rest) = on_gpu.unwrap_or_else(|| {
+        // Point exact de chaque pixel (centre HP + dc en GMP), arrondi en dd.
+        let points: Vec<(Dd, Dd)> = direct_points(params, &cx, &cy, &dc_ctx, flagged, dd_from_gmp);
+        // Tout type suivi a son étage dd ; sinon tout part au GMP.
+        let Some(res) = dd_stage(params, &points) else { return (Vec::new(), flagged.to_vec()) };
+        let (ok, ko): (Vec<_>, Vec<_>) = flagged.iter().zip(res).partition(|(_, r)| r.2);
+        (ok.into_iter().map(|(&i, (it, z, _))| (i, it, z)).collect(), ko.into_iter().map(|(&i, _)| i).collect())
+    });
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let mut rest = Vec::new();
-    for (idx, it, z, ok) in tried {
-        if ok {
-            iterations[idx] = it;
-            zs[idx] = z;
-        } else {
-            rest.push(idx);
-        }
+    for (idx, it, z) in done {
+        iterations[idx] = it;
+        zs[idx] = z;
     }
     let t_dd = t.elapsed().as_secs_f64();
     let beyond_dd = rest.len();

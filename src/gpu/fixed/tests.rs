@@ -77,7 +77,7 @@ fn counts_match_the_processor() {
             let points = Points { xs: &xs, ys: &ys, at: &at };
             let o = (&other.0[..], &other.1[..]);
             let cpu = fx::iterate_wide(map, width, len, &point, o, julia, 700, bailout, &cancel);
-            let gpu = iterate_wide(map, width, points, o, julia, 700, bailout, &cancel).expect("carte");
+            let gpu = iterate_wide(map, width, points, o, julia, 700, bailout, 1e9, &cancel).expect("carte");
             let (mut both, mut lost) = (0, 0);
             for (c, g) in cpu.iter().zip(&gpu) {
                 if c.reliable && g.reliable {

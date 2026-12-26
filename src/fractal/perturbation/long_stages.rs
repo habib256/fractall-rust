@@ -148,11 +148,13 @@ fn pixel_cost(map: Map, p: &Need, plan: &[usize]) -> f64 {
 
 /// Une étape de la suite : une largeur fixe, ou le GMP tracé.
 fn run_width(ctx: &Job, w: usize, pixels: &[usize], cancel: &AtomicBool) -> Vec<DirectDdResult> {
+    let on_gpu = gpu::worth(ctx.map, w, most_work(ctx.params, ctx.map, w, pixels.len()));
+    run_width_on(on_gpu, ctx, w, pixels, cancel)
+}
+
+fn run_width_on(on_gpu: bool, ctx: &Job, w: usize, pixels: &[usize], cancel: &AtomicBool) -> Vec<DirectDdResult> {
     let t = Instant::now();
     let mut out = Vec::with_capacity(pixels.len());
-    // Travail au plus : assez pour réveiller la carte graphique ?
-    let work = pixels.len() as f64 * ctx.params.iteration_max as f64 * 0.3 * step_cost(ctx.map, w as f64);
-    let on_gpu = gpu::worth(ctx.map, w, work);
     for chunk in pixels.chunks(if on_gpu { gpu::slots(w) } else { CHUNK }) {
         out.extend(ctx.fixed(w, chunk, on_gpu, cancel));
     }
@@ -169,6 +171,32 @@ fn run_width(ctx: &Job, w: usize, pixels: &[usize], cancel: &AtomicBool) -> Vec<
     out
 }
 
+/// Chiffres du premier étage quand la carte graphique le mène.
+const FIRST_ON_GPU: usize = 9;
+
+/// Premier étage (224 bits) sur la carte graphique, À LA PLACE des étages courts
+/// du processeur (double-double et suivants) : elle y va vingt fois plus vite.
+/// `None` : pas de carte, vue trop profonde, ou trop peu de travail.
+pub(crate) fn first_on_gpu(params: &FractalParams, map: Map, flagged: &[usize], cancel: &AtomicBool) -> Option<Out> {
+    let w = FIRST_ON_GPU;
+    let fits = direct_stage_fits(params, fx::frac_bits(w) as f64) && map.supported(params.bailout);
+    if !fits || !gpu::worth(map, w, most_work(params, map, w, flagged.len())) {
+        return None;
+    }
+    let ctx = Job::new(params, map);
+    // Même échantillon préalable que les étages courts : au bord le plus
+    // chaotique 224 bits ne règlent presque rien.
+    Some(super::sampled_stage(flagged, super::FIXED_MIN_KEPT, |px| {
+        let tried = run_width_on(true, &ctx, w, &px, cancel);
+        super::split_direct_results(&px, tried)
+    }))
+}
+
+/// Travail (ns·fil) d'un étage au plus probable : un tiers du plafond.
+fn most_work(params: &FractalParams, map: Map, w: usize, pixels: usize) -> f64 {
+    pixels as f64 * params.iteration_max as f64 * 0.3 * step_cost(map, w as f64)
+}
+
 /// Garantit les pixels `flagged` à la précision que chacun exige. Rend aussi
 /// ceux que le budget laisse.
 pub(crate) fn long_stages(params: &FractalParams, map: Map, flagged: Vec<usize>, cancel: &AtomicBool) -> Out {
@@ -178,12 +206,7 @@ pub(crate) fn long_stages(params: &FractalParams, map: Map, flagged: Vec<usize>,
     if flagged.is_empty() || widths.is_empty() {
         return (Vec::new(), flagged);
     }
-    let julia = match map {
-        Map::Phases(_) => Formula::is_julia_for(params.fractal_type),
-        Map::Barnsley => params.fractal_type == FractalType::BarnsleyJulia,
-        Map::HalfPower(_) => params.fractal_type == FractalType::MultibrotJulia,
-    };
-    let ctx = Job { params, map, julia };
+    let ctx = Job::new(params, map);
     let (mut fixed, mut rest) = (Vec::new(), flagged);
     // Ordre des tuiles : dépend des fils. L'échantillon, donc le plan, non.
     rest.sort_unstable();
@@ -304,7 +327,16 @@ struct Job<'a> {
     julia: bool,
 }
 
-impl Job<'_> {
+impl<'a> Job<'a> {
+    fn new(params: &'a FractalParams, map: Map<'a>) -> Self {
+        let julia = match map {
+            Map::Phases(_) => Formula::is_julia_for(params.fractal_type),
+            Map::Barnsley => params.fractal_type == FractalType::BarnsleyJulia,
+            Map::HalfPower(_) => params.fractal_type == FractalType::MultibrotJulia,
+        };
+        Job { params, map, julia }
+    }
+
     /// Centre et décalages exacts à `prec` bits.
     fn frame(&self, prec: u32) -> (Float, Float, DcGmpContext) {
         let p = self.params;
@@ -364,7 +396,9 @@ impl Job<'_> {
         let on_gpu = if on_gpu {
             let at: Vec<_> = inside.iter().map(|&k| at(k)).map(|(i, j)| (i as u32, j as u32)).collect();
             let points = gpu::Points { xs: &xs, ys: &ys, at: &at };
-            gpu::iterate_wide(self.map, w, points, seed, self.julia, cap, p.bailout, cancel)
+            // La descente rend une orbite moitié moins chère que ses pas à pleine largeur.
+            let cpu_ns = 0.5 * step_cost(self.map, w as f64) / rayon::current_num_threads() as f64;
+            gpu::iterate_wide(self.map, w, points, seed, self.julia, cap, p.bailout, cpu_ns, cancel)
         } else {
             None
         };

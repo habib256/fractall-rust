@@ -545,12 +545,21 @@ pub(crate) fn direct_stages(
     current: Option<(&[u32], &[Complex64])>,
     cancel: &AtomicBool,
 ) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
-    use crate::fractal::bytecode::trapping::Rule;
+    use crate::fractal::bytecode::{direct_dd, trapping::Rule};
     let (bounded, flagged) = match current {
         Some(current) => bounded::split_bounded(params, Rule::Phases(phase), (cx, cy), dc_ctx, flagged, current, cancel),
         None => (Vec::new(), flagged.to_vec()),
     };
     let flagged = &flagged[..];
+    if direct_dd::direct_qd_enabled() && direct_fixed_applies(params, phase) {
+        let map = crate::fractal::bytecode::direct_fixed::Map::Phases(phase);
+        if let Some((mut fixed, rest)) = long_stages::first_on_gpu(params, map, flagged, cancel) {
+            let (more, rest) = long_stages::long_stages(params, map, rest, cancel);
+            fixed.extend(more);
+            fixed.extend(bounded);
+            return (fixed, rest);
+        }
+    }
     let t = Instant::now();
     let (mut fixed, rest) = if direct_stage_fits(params, 106.0) {
         sampled_stage(flagged, DD_MIN_KEPT, |px| direct_dd_pixels(params, phase, cx, cy, dc_ctx, &px))

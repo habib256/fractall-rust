@@ -50,6 +50,8 @@ const CHECKED: usize = 48;
 static ALLOWED: AtomicBool = AtomicBool::new(false);
 /// Panne ou désaccord : plus jamais la carte dans ce processus.
 static BROKEN: AtomicBool = AtomicBool::new(false);
+/// Carte plus lente que le processeur (puce intégrée) : inutile, sans être fausse.
+static SLOW: AtomicBool = AtomicBool::new(false);
 static ENGINE: OnceLock<Option<Mutex<Engine>>> = OnceLock::new();
 
 /// `FRACTALL_GPU_FIXED`, lu une fois : `0` coupe la carte, `all` l'emploie même
@@ -70,6 +72,7 @@ pub(crate) fn worth(map: Map, width: usize, work: f64) -> bool {
     let start = if ENGINE.get().is_some() { WORTH } else { WORTH_START };
     ALLOWED.load(Ordering::Relaxed)
         && !BROKEN.load(Ordering::Relaxed)
+        && !SLOW.load(Ordering::Relaxed)
         && (work >= start || mode() == "all")
         && width <= if matches!(map, Map::HalfPower(_)) { ROOT_WIDEST } else { LEVELS[0] }
         && wgsl::supported(map)
@@ -165,7 +168,8 @@ fn give_up(why: &str) {
 }
 
 /// [`fx::iterate_wide`] sur la carte. `None` : elle n'est pas disponible, ou
-/// `cancel` ; rien n'est alors calculé.
+/// `cancel` ; rien n'est alors calculé. `cpu_ns` : prix d'une itération pour tout
+/// le processeur.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn iterate_wide<'a>(
     map: Map<'a>,
@@ -175,6 +179,7 @@ pub(crate) fn iterate_wide<'a>(
     julia: bool,
     iteration_max: u32,
     bailout: f64,
+    cpu_ns: f64,
     cancel: &AtomicBool,
 ) -> Option<Vec<DirectDdResult>> {
     let len = points.at.len();
@@ -194,6 +199,15 @@ pub(crate) fn iterate_wide<'a>(
         out.extend(engine.run(&job, &levels, first..(first + slots).min(len), cancel)?);
     }
     drop(engine);
+    let done: u64 = out.iter().flatten().map(|r| r.iteration as u64).sum();
+    let took = (t.elapsed() - compiled).as_secs_f64();
+    // (Sur un travail minuscule la mesure ne dit rien.)
+    if took > 0.2 && took > done as f64 * cpu_ns * 1e-9 {
+        SLOW.store(true, Ordering::Relaxed);
+        if perf_enabled() {
+            eprintln!("[GPU-FIXED] slower than the processor: not used any more");
+        }
+    }
     // Pixels laissés, et l'échantillon de contrôle.
     let left: Vec<usize> = (0..len).filter(|&k| out[k].is_none()).collect();
     let checked: Vec<usize> = (0..len).step_by((len / CHECKED).max(1)).filter(|&k| out[k].is_some()).collect();
@@ -425,7 +439,8 @@ impl Engine {
         let from_point = job.from_point();
         let start = |k: u32| if from_point { points.get(k as usize) } else { job.other };
         pending[0] = (0..len as u32).filter(|&k| !job.odd_start(start(k))).collect();
-        let mut steps = vec![16u32; levels.len()];
+        // Vitesse inconnue : un envoi minuscule d'abord, seul.
+        let mut steps = vec![2u32; levels.len()];
         let near = (job.bailout - 2.0 * E_MAX).max(0.0);
         let (mut busy, mut sent) = (Duration::ZERO, 0u32);
         // Le palier le plus chargé d'abord : la carte veut des milliers d'orbites.
@@ -455,7 +470,7 @@ impl Engine {
             self.queue.write_buffer(&uniforms[1], 0, bytemuck::bytes_of(&Params { first: 0, ..params }));
             // Assez de pas entre deux lectures pour qu'elles ne pèsent rien, assez
             // peu pour que les orbites finies ne tiennent pas la place.
-            let burst = (ROUND / steps[l]).clamp(1, 16);
+            let burst = if steps[l] <= 2 { 1 } else { (ROUND / steps[l]).clamp(1, 16) };
             self.queue.write_buffer(&list, 0, bytemuck::cast_slice(&now));
             let mut encoder = device.create_command_encoder(&Default::default());
             for k in 0..burst {
@@ -478,7 +493,7 @@ impl Engine {
             busy += t.elapsed();
             sent += burst;
             let ratio = TARGET.as_secs_f64() * burst as f64 / t.elapsed().as_secs_f64().max(1e-5);
-            steps[l] = (steps[l] as f64 * ratio.clamp(0.25, 2.0)).clamp(8.0, 1024.0) as u32;
+            steps[l] = (steps[l] as f64 * ratio.clamp(0.1, 4.0)).clamp(1.0, 1024.0) as u32;
             let Ok(view) = slice.get_mapped_range() else {
                 give_up("unreadable buffer");
                 return None;
