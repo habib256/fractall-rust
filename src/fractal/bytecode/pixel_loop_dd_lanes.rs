@@ -244,13 +244,19 @@ fn drive<const M: u8>(
                 if n[l].saturating_add(node.l) > iteration_max || m[l] + node.l as usize >= ref_len {
                     continue;
                 }
-                any = true;
                 let (a, b) = (&node.a, &node.b);
+                let (sa, sb) = (a.m00.hi.hypot(a.m10.hi), b.m00.hi.hypot(b.m10.hi));
+                // Saut qui peut passer par-dessus l'évasion : pas direct (cf.
+                // `super::overshoots`, ici par majorant de |δ'|).
+                let w = &z_ref[m[l] + node.l as usize];
+                if !(w[0].hypot(w[2]) + sa * d_l1[l] + sb * dc_l1[l] < bailout * (1.0 - BAND)) {
+                    continue;
+                }
+                any = true;
                 pr.set_lane(l, a.m00);
                 pi.set_lane(l, a.m10);
                 qr.set_lane(l, b.m00);
                 qi.set_lane(l, b.m10);
-                let (sa, sb) = (a.m00.hi.hypot(a.m10.hi), b.m00.hi.hypot(b.m10.hi));
                 e2[l] = sa * err[l] + (eps * node.l as f64 + GAMMA_DD) * (sa * d_l1[l] + sb * dc_l1[l]);
                 step[l] = node.l;
             }
@@ -373,7 +379,7 @@ fn pass(
 }
 
 /// Pixels dd tracés (cf. [`supported`]) : avec BLA, puis second essai SANS
-/// BLA de ceux dont la borne s'emballe ou que `undetermined` refuse (cf.
+/// BLA de ceux que la borne ne détermine pas (cf.
 /// `iterate_pixel_unified_ddexp_mandelbrot_tracked`). `z_ref` =
 /// [`plain_orbit`] de l'orbite. `parallel` : sur tous les fils ; sinon sur le
 /// fil appelant (tuile du rendu plein cadre).
@@ -383,22 +389,18 @@ pub(crate) fn iterate(
     dcs: &[ComplexDDExp],
     limits: &PixelLoopLimits,
     parallel: bool,
-    undetermined: impl Fn(&LaneResult) -> bool,
 ) -> Vec<LaneResult> {
     let runaway = reliability_runaway() as f32;
     let mut out = pass(z_ref, bla, dcs, limits, parallel);
     let retry = bla.is_some() && super::dd_retry_without_bla();
     let redo: Vec<usize> = (0..out.len())
-        .filter(|&k| (retry && !(out[k].2 < runaway)) || undetermined(&out[k]))
+        .filter(|&k| retry && !(out[k].2 < runaway))
         .collect();
     if redo.is_empty() {
         return out;
     }
     let again = pass(z_ref, None, &redo.iter().map(|&k| dcs[k]).collect::<Vec<_>>(), limits, parallel);
-    for (&k, mut r) in redo.iter().zip(again) {
-        if undetermined(&r) {
-            r.2 = f32::INFINITY;
-        }
+    for (&k, r) in redo.iter().zip(again) {
         out[k] = r;
     }
     out
@@ -475,6 +477,7 @@ mod tests {
             let (mut both, mut escaped, mut lost, mut counts) = (0, 0, 0, std::collections::HashSet::new());
             for (dc, g) in dcs.iter().zip(&got) {
                 let (r, bound) = super::super::tracked_once(&orbit, bla, *dc, ComplexDDExp::ZERO, limits, true);
+                let bound = if r.iteration < iters { super::super::dd_escape_bound(bound, r.z_final) } else { bound };
                 if bound < runaway && g.2 < runaway {
                     assert_eq!(r.iteration, g.0, "{zoom:e}");
                     let tol = 4.0 * (bound.max(g.2) as f64) + 1e-12 * r.z_final.norm();

@@ -129,6 +129,7 @@ pub fn render_request(
     request: RenderRequest<'_>,
     orbit_cache: &mut Option<Arc<ReferenceOrbitCache>>,
 ) -> Option<RenderOutput> {
+    crate::fractal::work::take();
     let RenderRequest {
         params,
         cancel,
@@ -439,16 +440,7 @@ fn render_escape_time_f64_cancellable_with_reuse(
     // pixels signalés (chantier de correction n° 1, `render::std_reliability`).
     let tracking = batch_phase
         .as_ref()
-        .and_then(|phase| {
-            use crate::render::std_reliability::{self as sr, StdCorrection};
-            let plan = sr::std_tracking_plan(params, phase)?;
-            // Bord d'une famille à pliage : la correction renoncerait — ne pas
-            // payer le traqueur (mode `observe` : il est là pour rapporter).
-            let hopeless =
-                plan == (StdCorrection::Budgeted, true) && sr::budgeted_probe_gives_up(params, phase);
-            (!hopeless).then_some(plan)
-        });
-    let tracks_plane = tracking.is_some() && params.plane_transform != PlaneTransform::Mu;
+        .and_then(|phase| crate::render::std_reliability::std_tracking_plan(params, phase));
     let flagged_all: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     // Types à boucle scalaire suivie (Barnsley — `render::scalar_reliability`).
     let scalar_track = if batch_phase.is_none() && !need_orbits && !need_distances {
@@ -456,6 +448,8 @@ fn render_escape_time_f64_cancellable_with_reuse(
     } else {
         None
     };
+    let tracks_plane =
+        (tracking.is_some() || scalar_track.is_some()) && params.plane_transform != PlaneTransform::Mu;
     // Même traitement par voies pour les types hors bytecode qui ont un noyau
     // (`render::scalar_batch`, bit-identique aux boucles scalaires).
     let scalar_batch =
@@ -551,8 +545,10 @@ fn render_escape_time_f64_cancellable_with_reuse(
                         None => (dx, dy),
                     };
                     let z_pixel = Complex64::new(params.center_x + dx_r, params.center_y + dy_r);
+                    let mut plane_err = 0.0;
                     if tracks_plane {
-                        batch_err.push(crate::render::std_reliability::plane_error(params.plane_transform, z_pixel));
+                        plane_err = crate::render::std_reliability::plane_error(params.plane_transform, z_pixel);
+                        batch_err.push(plane_err);
                     }
                     let z_pixel = params.plane_transform.transform(z_pixel);
                     if batched {
@@ -562,7 +558,7 @@ fn render_escape_time_f64_cancellable_with_reuse(
                     }
                     if scalar_track.is_some() {
                         let (iteration, z_final, unreliable) =
-                            crate::render::scalar_reliability::iterate_tracked(params, z_pixel);
+                            crate::render::scalar_reliability::iterate_tracked_at(params, z_pixel, plane_err);
                         *iter = iteration;
                         *z = z_final;
                         if unreliable {
@@ -596,7 +592,7 @@ fn render_escape_time_f64_cancellable_with_reuse(
                 }
             }
             if scalar_batch {
-                let res = crate::render::scalar_batch::iterate(params, &batch_points);
+                let res = crate::render::scalar_batch::iterate(params, &batch_points, &batch_err);
                 for (&(dj, di), (it, z, unreliable)) in batch_cells.iter().zip(res) {
                     it_rows[dj as usize][di as usize] = it;
                     z_rows[dj as usize][di as usize] = z;

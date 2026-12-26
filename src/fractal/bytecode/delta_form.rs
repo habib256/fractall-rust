@@ -265,14 +265,14 @@ impl DeltaState {
 /// préserve les magnitudes via l'exponent séparé.
 #[derive(Clone, Copy, Debug)]
 pub struct DeltaStateExp {
-    pub z_ref: Complex64,
+    pub z_ref: ComplexExp,
     pub delta: ComplexExp,
-    pub stored_z: Complex64,
+    pub stored_z: ComplexExp,
     pub stored_delta: ComplexExp,
 }
 
 impl DeltaStateExp {
-    pub fn new(z_ref: Complex64, delta: ComplexExp) -> Self {
+    pub fn new(z_ref: ComplexExp, delta: ComplexExp) -> Self {
         Self {
             z_ref,
             delta,
@@ -293,21 +293,20 @@ impl DeltaStateExp {
                     // δ' = 2·Z·δ + δ²
                     // δ² : ComplexExp * ComplexExp
                     let delta_sq = self.delta.mul(self.delta);
-                    // 2·Z·δ : Complex64 (2·Z) * ComplexExp (δ)
-                    let two_z = self.z_ref * 2.0;
-                    let two_z_delta = self.delta.mul_complex64(two_z);
+                    let two_z = ComplexExp { re: self.z_ref.re * 2.0, im: self.z_ref.im * 2.0 };
+                    let two_z_delta = self.delta.mul(two_z);
                     self.delta = two_z_delta.add(delta_sq);
                     // Z' = Z²
-                    self.z_ref = self.z_ref * self.z_ref;
+                    self.z_ref = self.z_ref.mul(self.z_ref);
                 }
                 Op::Mul => {
                     // δ' = stored_Z·δ + Z·stored_δ + δ·stored_δ
-                    let term1 = self.delta.mul_complex64(self.stored_z);
-                    let term2 = self.stored_delta.mul_complex64(self.z_ref);
+                    let term1 = self.delta.mul(self.stored_z);
+                    let term2 = self.stored_delta.mul(self.z_ref);
                     let term3 = self.delta.mul(self.stored_delta);
                     self.delta = term1.add(term2).add(term3);
                     // Z' = Z·stored_Z
-                    self.z_ref = self.z_ref * self.stored_z;
+                    self.z_ref = self.z_ref.mul(self.stored_z);
                 }
                 Op::Store => {
                     self.stored_z = self.z_ref;
@@ -320,7 +319,7 @@ impl DeltaStateExp {
                         re: new_delta_re,
                         im: self.delta.im,
                     };
-                    self.z_ref = Complex64::new(self.z_ref.re.abs(), self.z_ref.im);
+                    self.z_ref = ComplexExp { re: self.z_ref.re.abs(), im: self.z_ref.im };
                 }
                 Op::AbsY => {
                     let new_delta_im = diffabs_exp(self.z_ref.im, self.delta.im);
@@ -328,25 +327,25 @@ impl DeltaStateExp {
                         re: self.delta.re,
                         im: new_delta_im,
                     };
-                    self.z_ref = Complex64::new(self.z_ref.re, self.z_ref.im.abs());
+                    self.z_ref = ComplexExp { re: self.z_ref.re, im: self.z_ref.im.abs() };
                 }
                 Op::NegX => {
                     self.delta = ComplexExp {
                         re: FloatExp::new(-self.delta.re.mantissa, self.delta.re.exponent),
                         im: self.delta.im,
                     };
-                    self.z_ref = Complex64::new(-self.z_ref.re, self.z_ref.im);
+                    self.z_ref = ComplexExp { re: FloatExp::zero() - self.z_ref.re, im: self.z_ref.im };
                 }
                 Op::NegY => {
                     self.delta = ComplexExp {
                         re: self.delta.re,
                         im: FloatExp::new(-self.delta.im.mantissa, self.delta.im.exponent),
                     };
-                    self.z_ref = Complex64::new(self.z_ref.re, -self.z_ref.im);
+                    self.z_ref = ComplexExp { re: self.z_ref.re, im: FloatExp::zero() - self.z_ref.im };
                 }
                 Op::Add => {
                     self.delta = self.delta.add(dc);
-                    self.z_ref += c_ref;
+                    self.z_ref = self.z_ref.add(ComplexExp::from_complex64(c_ref));
                 }
                 Op::Rot {
                     cos_theta,
@@ -364,39 +363,26 @@ impl DeltaStateExp {
                         re: new_re,
                         im: new_im,
                     };
-                    self.z_ref = self.z_ref * Complex64::new(c, s);
+                    self.z_ref = self.z_ref.mul_complex64(Complex64::new(c, s));
                 }
             }
         }
     }
 }
 
-/// Variante ComplexExp de `diffabs(c, d) = |c + d| - |c|`.
-///
-/// `c` est f64 (composante de Z_ref O(1)), `d` est FloatExp (composante
-/// de delta, potentiellement très petite). Calcul stable comme `delta.rs::diffabs`.
-fn diffabs_exp(c: f64, d: FloatExp) -> FloatExp {
-    let d_f64 = d.to_f64();
-    let cd = c + d_f64;
-    let c2d = 2.0 * c + d_f64;
-    // Quand d est très petit (sous f64 epsilon), le résultat est juste `d`
-    // ou `-d` selon le quadrant — pas de cancellation possible. On utilise
-    // les comparaisons via la conversion f64 mais on retourne FloatExp pour
-    // préserver la précision.
-    if c >= 0.0 {
-        if cd >= 0.0 {
-            d
-        } else {
-            // -c2d en FloatExp : si c domine, c2d ≈ 2c → on perd la précision
-            // de d (mais ce cas est rare et le legacy diffabs a le même comportement).
-            FloatExp::from_f64(-c2d)
-        }
+/// `|c + d| − |c|` en exposant étendu : le côté du pli se décide sans
+/// sous-débordement, même quand `c` et `d` sont sous la plage f64.
+fn diffabs_exp(c: FloatExp, d: FloatExp) -> FloatExp {
+    let negative = c.mantissa < 0.0;
+    let (c, d) = if negative {
+        (FloatExp::zero() - c, FloatExp::zero() - d)
     } else {
-        if cd > 0.0 {
-            FloatExp::from_f64(c2d)
-        } else {
-            FloatExp::new(-d.mantissa, d.exponent)
-        }
+        (c, d)
+    };
+    if (c + d).mantissa >= 0.0 {
+        d
+    } else {
+        FloatExp::zero() - (c * 2.0 + d)
     }
 }
 
@@ -477,9 +463,9 @@ mod tests {
         let delta_init_exp = ComplexExp::from_complex64(delta_initial_f64);
         let dc_exp = ComplexExp::from_complex64(dc_f64);
 
-        let mut state = DeltaStateExp::new(z_ref_initial, delta_init_exp);
+        let mut state = DeltaStateExp::new(ComplexExp::from_complex64(z_ref_initial), delta_init_exp);
         state.step(phase, c_ref, dc_exp);
-        let z_plus_delta = state.z_ref + state.delta.to_complex64_approx();
+        let z_plus_delta = state.z_ref.to_complex64_approx() + state.delta.to_complex64_approx();
 
         // Path absolu : iterate z + δ via la phase.
         let c_pixel = c_ref + dc_f64;
@@ -572,7 +558,7 @@ mod tests {
         };
 
         // ComplexExp version : delta préservé.
-        let mut state = DeltaStateExp::new(z_ref_initial, delta_exp);
+        let mut state = DeltaStateExp::new(ComplexExp::from_complex64(z_ref_initial), delta_exp);
         state.step(phase, c_ref, dc_exp);
         // Le delta après step doit rester de magnitude raisonnable
         // (~2·Z·δ ~ Z·1e-90 ~ 1e-90, pas underflow).
@@ -825,9 +811,9 @@ mod tests {
         let c_ref = Complex64::new(-0.5, 0.1);
         let dc_f64 = Complex64::new(1e-15, 1e-15);
 
-        let mut state = DeltaStateExp::new(z_ref, ComplexExp::from_complex64(delta_init_f64));
+        let mut state = DeltaStateExp::new(ComplexExp::from_complex64(z_ref), ComplexExp::from_complex64(delta_init_f64));
         state.step(&phase, c_ref, ComplexExp::from_complex64(dc_f64));
-        let z_plus_delta = state.z_ref + state.delta.to_complex64_approx();
+        let z_plus_delta = state.z_ref.to_complex64_approx() + state.delta.to_complex64_approx();
 
         // Path absolu.
         let c_pixel = c_ref + dc_f64;

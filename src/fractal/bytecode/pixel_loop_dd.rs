@@ -106,8 +106,8 @@ pub fn iterate_pixel_unified_ddexp_mandelbrot_tracked(
 }
 
 /// Seuil RELATIF de la borne dd à l'évasion (`FRACTALL_DD_ESCAPE_REL`).
-/// **Désactivé par défaut** (`+∞`) — cf. [`dd_escape_bound`].
-pub const DD_ESCAPE_REL_DEFAULT: f64 = f64::INFINITY;
+/// Cf. [`dd_escape_bound`].
+pub const DD_ESCAPE_REL_DEFAULT: f64 = 0.01;
 
 fn dd_escape_rel() -> f64 {
     static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
@@ -120,8 +120,8 @@ fn dd_escape_rel() -> f64 {
     })
 }
 
-/// Détermination RELATIVE de l'évasion au tier dd — **opt-in**
-/// (`FRACTALL_DD_ESCAPE_REL=0.1`).
+/// Détermination RELATIVE de l'évasion aux tiers dd et qd
+/// (`FRACTALL_DD_ESCAPE_REL=x` change le seuil, `inf` la coupe).
 ///
 /// Pourquoi elle existe : l'emballement (`E ≥ 1e30`) ne voit pas un pixel qui
 /// s'évade AU MOMENT où sa borne décolle. Mesuré — seahorse-valley 1e8 256²,
@@ -132,15 +132,11 @@ fn dd_escape_rel() -> f64 {
 /// ordre de grandeur près, pas un majorant strict. C'est le seul pixel faux
 /// connu de la suite quality à 256² (WARN seahorse-valley).
 ///
-/// Pourquoi elle n'est PAS active par défaut : avec `E ≥ 0,1·|z|` ce pixel
-/// est corrigé (frame == GMP pur, vérifié), mais sur les scènes sensibles le
-/// critère envoie au GMP des pixels que le dd rendait JUSTES — mesuré à 256² :
-/// e227 7 → 30 pixels au GMP (3,2 → 6,8 s), golden_spider 16 → 31, rug 2 → 6,
-/// et **0 valeur changée** sur ces 42 pixels supplémentaires. Une précision
-/// d'un pixel utile sur 43 ne justifie pas le GMP par pixel (~3 s de thread
-/// l'unité sur e227) ; elle le justifiera quand un tier quad-double rendra
-/// l'arbitrage bon marché (TODO G14.1 h). Seuils plus bas : 1e-2 → 41 px sur
-/// e227, 1e-3 → au-delà du plafond, 1e-6 → dragon paie 5 s pour un pixel.
+/// Longtemps réservée aux vues peu profondes (bord parabolique des éléphants
+/// 1e7 : 1,2 % de pixels faux sans elle) parce qu'elle double le temps d'e227
+/// sans y changer un pixel. Un Mandelbrot 9e12 à 2 500 itérations gardait
+/// pourtant 8 pixels dd « fiables » faux de 1 à 500 itérations sur 960
+/// (chasse du 2026-12-26) : elle vaut partout.
 #[inline]
 pub(crate) fn dd_escape_bound(bound: f32, z_final: Complex64) -> f32 {
     let e = bound as f64;
@@ -228,6 +224,14 @@ fn tracked_once(
     ddexp_loop(ref_orbit, bla, dc, st, limits)
 }
 
+/// Un saut BLA qui atterrit hors du cercle d'évasion est refusé : il a passé
+/// par-dessus le pas de sortie, que seuls des pas directs retrouvent (même
+/// garde que les boucles f64 et exp ; une fois sortie, l'orbite ne revient pas).
+#[inline(always)]
+fn overshoots(land: Complex64, bailout: f64) -> bool {
+    !(land.norm_sqr() < bailout * bailout * (1.0 - 1e-13))
+}
+
 /// État de la boucle dd, transférable du chemin rapide (`fast`) vers la
 /// boucle `DoubleDoubleExp` au point EXACT où le premier s'arrête.
 #[derive(Clone, Copy)]
@@ -285,7 +289,7 @@ fn ddexp_loop<T: super::reliability_dd_exp::DdTrack>(
         tr.map_or(0.0, |t| t.error_bound())
     };
 
-    while c.keep_iterating(iteration_max)
+    'iter: while c.keep_iterating(iteration_max)
         && (max_perturb_iterations == 0 || iters_ptb < max_perturb_iterations)
         && (max_bla_steps == 0 || bla_steps < max_bla_steps)
     {
@@ -335,51 +339,56 @@ fn ddexp_loop<T: super::reliability_dd_exp::DdTrack>(
         }
 
         // Pas BLA dd si disponible et valide : δ := A·δ + B·dc, saute `l` iters.
-        if let Some(table) = bla {
-            if let Some(node) = table.lookup_fexp(c.m_usize(), delta_norm_sqr_fexp(delta)) {
-                let cand_c = c.after_jump(node.l);
-                if cand_c.n() <= iteration_max && cand_c.m_usize() < ref_len {
-                    let a = node.a;
-                    let b = node.b;
-                    // A·δ (Mat2Dd × vecteur dd) + B·dc.
-                    let new_re = delta
-                        .re
-                        .mul_dd(a.m00)
-                        .add(delta.im.mul_dd(a.m01))
-                        .add(dc.re.mul_dd(b.m00))
-                        .add(dc.im.mul_dd(b.m01));
-                    let new_im = delta
-                        .re
-                        .mul_dd(a.m10)
-                        .add(delta.im.mul_dd(a.m11))
-                        .add(dc.re.mul_dd(b.m10))
-                        .add(dc.im.mul_dd(b.m11));
-                    if let Some(t) = tr.as_mut() {
-                        t.on_bla(&a, &b, delta, dc, node.l);
+        'jump: {
+            if let Some(table) = bla {
+                if let Some(node) = table.lookup_fexp(c.m_usize(), delta_norm_sqr_fexp(delta)) {
+                    let cand_c = c.after_jump(node.l);
+                    if cand_c.n() <= iteration_max && cand_c.m_usize() < ref_len {
+                        let a = node.a;
+                        let b = node.b;
+                        // A·δ (Mat2Dd × vecteur dd) + B·dc.
+                        let new_re = delta
+                            .re
+                            .mul_dd(a.m00)
+                            .add(delta.im.mul_dd(a.m01))
+                            .add(dc.re.mul_dd(b.m00))
+                            .add(dc.im.mul_dd(b.m01));
+                        let new_im = delta
+                            .re
+                            .mul_dd(a.m10)
+                            .add(delta.im.mul_dd(a.m11))
+                            .add(dc.re.mul_dd(b.m10))
+                            .add(dc.im.mul_dd(b.m11));
+                        let new = ComplexDDExp { re: new_re, im: new_im };
+                        let land = z_ref_dd[cand_c.m_usize()].add(new).to_complex64_approx();
+                        if overshoots(land, bailout) {
+                            // Pas direct ci-dessous.
+                            break 'jump;
+                        }
+                        if let Some(t) = tr.as_mut() {
+                            t.on_bla(&a, &b, delta, dc, node.l);
+                        }
+                        delta = new;
+                        c = cand_c;
+                        bla_steps += 1;
+                        if tr.is_some_and(|t| t.runaway(stop)) {
+                            let m = c.m_usize().min(ref_len - 1);
+                            return (
+                                UnifiedPixelResultExp {
+                                    iteration: c.n(),
+                                    z_final: z_ref_dd[m].add(delta).to_complex64_approx(),
+                                    rebase_count,
+                                    bla_steps,
+                                    ref_exhausted: false,
+                                },
+                                bound(&tr),
+                            );
+                        }
+                        if c.n() % REDUCE_INTERVAL == 0 {
+                            delta.reduce();
+                        }
+                        continue 'iter;
                     }
-                    delta = ComplexDDExp {
-                        re: new_re,
-                        im: new_im,
-                    };
-                    c = cand_c;
-                    bla_steps += 1;
-                    if tr.is_some_and(|t| t.runaway(stop)) {
-                        let m = c.m_usize().min(ref_len - 1);
-                        return (
-                            UnifiedPixelResultExp {
-                                iteration: c.n(),
-                                z_final: z_ref_dd[m].add(delta).to_complex64_approx(),
-                                rebase_count,
-                                bla_steps,
-                                ref_exhausted: false,
-                            },
-                            bound(&tr),
-                        );
-                    }
-                    if c.n() % REDUCE_INTERVAL == 0 {
-                        delta.reduce();
-                    }
-                    continue;
                 }
             }
         }
@@ -473,7 +482,7 @@ fn ddexp_loop<T: super::reliability_dd_exp::DdTrack>(
 /// arrondi qu'à égalité exacte. Vérifié bit à bit (verrou
 /// `fast_dd_loop_matches_ddexp_loop_bitwise`, cadres dd complets en `.fmap`).
 mod fast {
-    use super::{DdLoopState, UnifiedPixelResultExp};
+    use super::{overshoots, DdLoopState, UnifiedPixelResultExp};
     use crate::fractal::bytecode::bla_dd::BlaTableDd;
     use crate::fractal::perturbation::dd::{ComplexDDExp, DoubleDouble as Dd, DoubleDoubleExp};
     use crate::fractal::perturbation::orbit::ReferenceOrbit;
@@ -742,7 +751,7 @@ mod fast {
             }};
         }
 
-        while c.keep_iterating(iteration_max)
+        'iter: while c.keep_iterating(iteration_max)
             && (max_perturb_iterations == 0 || iters_ptb < max_perturb_iterations)
             && (max_bla_steps == 0 || bla_steps < max_bla_steps)
         {
@@ -842,50 +851,61 @@ mod fast {
                     || m_now.trailing_zeros() as usize
                         >= crate::fractal::bytecode::bla_dual::BLA_SKIP_LEVELS
             });
-            if let Some(table) = bla {
-                // |δ|² calculé sur δ·2^-kd (composante max ∈ [0.5, 1) : ni
-                // sous- ni dépassement ; une petite composante qui
-                // sous-déborde est abandonnée à 108 binades par la règle
-                // d'addition, comme en `DoubleDoubleExp`).
-                let kd = kmax(dr, di);
-                let g = pow2i(-kd);
-                let n = norm(scale(dr, g), scale(di, g));
-                let n_fexp = FloatExp::new(n.hi + n.lo, 2 * (kd - s));
-                if let Some(node) = table.lookup_fexp(c.m_usize(), n_fexp) {
-                    let cand_c = c.after_jump(node.l);
-                    if cand_c.n() <= iteration_max && cand_c.m_usize() < ref_len {
-                        let (a, b) = (node.a, node.b);
-                        if !(prod_ok(dr, a.m00)
-                            && prod_ok(di, a.m01)
-                            && prod_ok(dcr, b.m00)
-                            && prod_ok(dci, b.m01)
-                            && prod_ok(dr, a.m10)
-                            && prod_ok(di, a.m11)
-                            && prod_ok(dcr, b.m10)
-                            && prod_ok(dci, b.m11))
-                        {
-                            bail!();
+            'jump: {
+                if let Some(table) = bla {
+                    // |δ|² calculé sur δ·2^-kd (composante max ∈ [0.5, 1) : ni
+                    // sous- ni dépassement ; une petite composante qui
+                    // sous-déborde est abandonnée à 108 binades par la règle
+                    // d'addition, comme en `DoubleDoubleExp`).
+                    let kd = kmax(dr, di);
+                    let g = pow2i(-kd);
+                    let n = norm(scale(dr, g), scale(di, g));
+                    let n_fexp = FloatExp::new(n.hi + n.lo, 2 * (kd - s));
+                    if let Some(node) = table.lookup_fexp(c.m_usize(), n_fexp) {
+                        let cand_c = c.after_jump(node.l);
+                        if cand_c.n() <= iteration_max && cand_c.m_usize() < ref_len {
+                            let (a, b) = (node.a, node.b);
+                            if !(prod_ok(dr, a.m00)
+                                && prod_ok(di, a.m01)
+                                && prod_ok(dcr, b.m00)
+                                && prod_ok(dci, b.m01)
+                                && prod_ok(dr, a.m10)
+                                && prod_ok(di, a.m11)
+                                && prod_ok(dcr, b.m10)
+                                && prod_ok(dci, b.m11))
+                            {
+                                bail!();
+                            }
+                            let nr = add_e(
+                                add_e(add_e(dr.mul(a.m00), di.mul(a.m01)), dcr.mul(b.m00)),
+                                dci.mul(b.m01),
+                            );
+                            let ni = add_e(
+                                add_e(add_e(dr.mul(a.m10), di.mul(a.m11)), dcr.mul(b.m10)),
+                                dci.mul(b.m11),
+                            );
+                            let zl = &z_ref_dd[cand_c.m_usize()];
+                            let land = Complex64::new(
+                                zl.re.to_f64() + nr.hi * down,
+                                zl.im.to_f64() + ni.hi * down,
+                            );
+                            if overshoots(land, bailout) {
+                                // Pas direct ci-dessous.
+                                break 'jump;
+                            }
+                            if let Some(t) = tr.as_mut() {
+                                let sa = a.m00.hi.hypot(a.m10.hi);
+                                let sb = b.m00.hi.hypot(b.m10.hi);
+                                let d_l1 = (dr.hi.abs() + di.hi.abs()) * down;
+                                t.bla(sa, sa * d_l1, sb * dc_l1, node.l);
+                            }
+                            dr = nr;
+                            di = ni;
+                            c = cand_c;
+                            bla_steps += 1;
+                            runaway_exit!();
+                            continue 'iter;
                         }
-                        let nr = add_e(
-                            add_e(add_e(dr.mul(a.m00), di.mul(a.m01)), dcr.mul(b.m00)),
-                            dci.mul(b.m01),
-                        );
-                        let ni = add_e(
-                            add_e(add_e(dr.mul(a.m10), di.mul(a.m11)), dcr.mul(b.m10)),
-                            dci.mul(b.m11),
-                        );
-                        if let Some(t) = tr.as_mut() {
-                            let sa = a.m00.hi.hypot(a.m10.hi);
-                            let sb = b.m00.hi.hypot(b.m10.hi);
-                            let d_l1 = (dr.hi.abs() + di.hi.abs()) * down;
-                            t.bla(sa, sa * d_l1, sb * dc_l1, node.l);
-                        }
-                        dr = nr;
-                        di = ni;
-                        c = cand_c;
-                        bla_steps += 1;
-                        runaway_exit!();
-                        continue;
                     }
                 }
             }

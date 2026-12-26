@@ -428,7 +428,7 @@ pub(crate) fn csin_parts(z: Complex64) -> (f64, f64, f64, f64) {
 /// algébrique — deux racines réelles et une division au lieu de
 /// `hypot`/`atan2`/`sincos`.
 #[inline(always)]
-fn csqrt_principal(z: Complex64) -> Complex64 {
+pub(crate) fn csqrt_principal(z: Complex64) -> Complex64 {
     let (x, y) = (z.re, z.im);
     if x == 0.0 && y == 0.0 {
         return Complex64::new(0.0, y);

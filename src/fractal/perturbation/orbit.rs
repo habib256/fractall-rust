@@ -127,26 +127,6 @@ fn lazy_lo_enabled() -> bool {
     })
 }
 
-/// Partie basse d'un Z double-double (fast-path dd) : `Z − hi` en f64.
-fn dd_low_part(z: super::dd::ComplexDDExp, zc: ComplexExp) -> Complex64 {
-    use super::dd::{DoubleDouble, DoubleDoubleExp as DdE};
-    let lo = |v: DdE, h: FloatExp| {
-        if h.mantissa == 0.0 {
-            return 0.0;
-        }
-        let d = v.sub(DdE::normalized(
-            DoubleDouble::new(h.mantissa, 0.0),
-            h.exponent,
-        ));
-        DdE {
-            mantissa: d.mantissa,
-            exponent: d.exponent - h.exponent,
-        }
-        .to_f64()
-    };
-    Complex64::new(lo(z.re, zc.re), lo(z.im, zc.im))
-}
-
 /// La référence doit-elle capturer sa partie basse (`z_ref_lo`) ? Oui quand
 /// l'escalade de fiabilité (G9.6) peut corriger des pixels au tier dd :
 /// mêmes conditions que `perturbation::correct_pixels_dd` (Mandelbrot
@@ -166,83 +146,6 @@ pub(crate) fn wants_dd_lo(params: &FractalParams) -> bool {
         // l'orbite dd (olbaid3 96² : 1,9 → 14 s pour 1 pixel).
         && (crate::fractal::bytecode::reliability::reliability_tracks_exp()
             || !crate::fractal::wisdom::wants_exp(super::effective_pixel_size(params)))
-}
-
-/// Orbite référence Mandelbrot itérée en **double-double** (~106 bits) au lieu de
-/// GMP — chemin rapide pour la tranche zoom où `precision ≤ ~100 bits`
-/// (~1e13–1e28). L'orbite est ITÉRÉE en dd (précision de la trajectoire) mais
-/// STOCKÉE en 53 bits (`z_ref` ComplexExp + `z_ref_f64`), comme le path GMP : le
-/// delta de perturbation par pixel est déjà 53 bits, seule la précision de
-/// l'itération de la référence compte. NON bit-identique au path GMP (arrondi
-/// dd 106 b ≠ MPFR 676 b sur les derniers ULP) — validé vs GMP par test.
-///
-/// Renvoie `(z_ref, z_ref_f64)`. Mirror de la structure de boucle de
-/// `compute_reference_orbit` (bailout `REFERENCE_BAILOUT_SQR` en tête, break sur
-/// évasion). Itère `z ← z² + c` depuis `z0`. Couvre Mandelbrot (`z0=0, c=cref`)
-/// ET Julia (`z0=cref, c=seed`) — même bytecode `[Sqr, Add]`, seule la
-/// convention d'appel diffère (cf. `compute_reference_orbit`).
-fn dd_reference_orbit(
-    z0: super::dd::ComplexDDExp,
-    c: super::dd::ComplexDDExp,
-    iteration_max: u32,
-    cancel: Option<&AtomicBool>,
-    build_dd: bool,
-    build_lo: bool,
-) -> Option<(
-    Vec<ComplexExp>,
-    Vec<Complex64>,
-    Vec<super::dd::ComplexDDExp>,
-    Vec<Complex64>,
-)> {
-    let mut z = z0;
-    let mut z_ref = Vec::with_capacity(orbit_reserve(iteration_max as usize + 1));
-    let mut z_ref_f64 = Vec::with_capacity(orbit_reserve(iteration_max as usize + 1));
-    // `z_ref_dd` : la trajectoire dd COMPLÈTE (Z à 106 bits) — nécessaire au
-    // tier dd où Z entre non-arrondi dans `2·Z·δ`. Vide si `!build_dd`.
-    let mut z_ref_dd = Vec::with_capacity(if build_dd {
-        orbit_reserve(iteration_max as usize + 1)
-    } else {
-        0
-    });
-    let mut z_ref_lo = Vec::with_capacity(if build_lo {
-        orbit_reserve(iteration_max as usize + 1)
-    } else {
-        0
-    });
-    let mut zf = z.to_complex64_approx();
-    z_ref.push(ComplexExp::from_complex64(zf));
-    z_ref_f64.push(zf);
-    if build_dd {
-        z_ref_dd.push(z);
-    }
-    if build_lo {
-        z_ref_lo.push(dd_low_part(z, ComplexExp::from_complex64(zf)));
-    }
-    for i in 0..iteration_max {
-        if let Some(cancel) = cancel {
-            if i % 4096 == 0 && cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-        }
-        // Bailout f64 (z borné O(1) < ~1e5 avant évasion, exact en f64).
-        if zf.re * zf.re + zf.im * zf.im > REFERENCE_BAILOUT_SQR {
-            break;
-        }
-        z = z.sqr().add(c);
-        if (i + 1) % 250 == 0 {
-            z.reduce();
-        }
-        zf = z.to_complex64_approx();
-        z_ref.push(ComplexExp::from_complex64(zf));
-        z_ref_f64.push(zf);
-        if build_dd {
-            z_ref_dd.push(z);
-        }
-        if build_lo {
-            z_ref_lo.push(dd_low_part(z, ComplexExp::from_complex64(zf)));
-        }
-    }
-    Some((z_ref, z_ref_f64, z_ref_dd, z_ref_lo))
 }
 
 /// Squared escape radius used while iterating the reference orbit.
@@ -426,7 +329,7 @@ pub struct ReferenceOrbit {
     /// État de fin de la boucle GMP (z pleine précision + dZ/dC atom-domain)
     /// qui permet de PROLONGER l'orbite à un plafond d'itérations plus grand
     /// au lieu de la recalculer depuis 0 (cf. [`OrbitTail`]). `None` hors du
-    /// périmètre prolongeable (fast-path dd, hybrides, orbite GMP dense,
+    /// périmètre prolongeable (hybrides, orbite GMP dense,
     /// compression, Brent, types autres que Mandelbrot).
     pub tail: Option<OrbitTail>,
 }
@@ -2189,94 +2092,14 @@ fn compute_reference_orbit_phase(
     let cref = Complex::with_val(prec, (&ref_center_x, &ref_center_y));
     let cref_f64 = Complex64::new(ref_center_x.to_f64(), ref_center_y.to_f64());
 
-    // ── Chemin double-double (Phase 1b) ────────────────────────────────────
-    // Itère l'orbite référence en dd (~106 b, `dd_reference_orbit_mandelbrot`)
-    // au lieu de GMP quand : Mandelbrot standard (seed=0), path bytecode
-    // (`!force_dense_gmp` → z_ref_gmp paresseux), et requirement F3 **non clampé**
-    // ≤ 96 b (marge sous les ~106 b de dd). `compute_perturbation_precision_bits`
-    // clampe à ≥128 b donc ne peut pas servir de gate — on recalcule les bits
-    // formule bruts. ~14× plus rapide que GMP sur cette tranche (~1e13–1e19).
-    // Pas de period-detection ici (cycle_period=0) : le pixel loop gère les
-    // références non-évadantes par rebase-at-end F3 (cf. G2). NON bit-identique
-    // au path GMP (arrondi dd ≠ MPFR) → goldens mid-range régénérés.
-    // Mandelbrot standard (z0=0, c=cref) OU Julia (z0=cref, c=seed). Le seed
-    // Julia est f64 (constante), seul le centre (z0 Julia / c Mandelbrot) est
-    // haute précision.
-    let dd_type_ok = match params.fractal_type {
-        FractalType::Mandelbrot => params.seed.re == 0.0 && params.seed.im == 0.0,
-        FractalType::Julia => true,
-        _ => false,
-    };
-    // G4 : un hybride porte `fractal_type == Mandelbrot` (--phases ⇒ --type 3)
-    // mais sa formule N'EST PAS z²+c → tout chemin/heuristique qui hardcode
-    // z²+c (fast-path dd, atom-domain dZdC=2·Z·dz+1, compresseur fantôme,
-    // Brent) doit être gaté OFF. Sans ce gate, le fast-path dd (~1e13–1e19)
-    // bâtissait une référence z²+c pour un [M,BS] → image garbage.
+    // L'orbite est TOUJOURS itérée en GMP. Un raccourci double-double (≤ 96 b,
+    // 1e13 à 1e19) a existé jusqu'au 2026-12-26 : l'arrondi 2⁻¹⁰⁶ d'une
+    // référence itérée en dd est absolu, celui du δ relatif à δ — la correction
+    // dd, plus précise que sa référence, déclarait fiables des comptes faux de
+    // plusieurs centaines d'itérations (verrou `hunted_edge_views_match_gmp`).
+    // G4 : un hybride porte `fractal_type == Mandelbrot` mais sa formule n'est
+    // pas z²+c : tout chemin qui la suppose est coupé par `is_hybrid`.
     let is_hybrid = params.is_hybrid_formula();
-    let dd_eligible = !force_dense_gmp && !is_hybrid && dd_type_ok && {
-        let px = super::effective_pixel_size(params);
-        px > 0.0 && px.is_finite() && {
-            let log2_zoom = (4.0 / px).log2();
-            let log2_h = (params.height as f64).max(1.0).log2();
-            let formula_bits = 24.0 + (log2_zoom + log2_h).floor();
-            (0.0..=96.0).contains(&formula_bits)
-        }
-    };
-    if dd_eligible {
-        use super::dd::ComplexDDExp;
-        let cref_dd = ComplexDDExp {
-            re: gmp_float_to_ddexp(cref.real()),
-            im: gmp_float_to_ddexp(cref.imag()),
-        };
-        let seed_dd = ComplexDDExp::from_complex64(Complex64::new(params.seed.re, params.seed.im));
-        let (z0, c) = if matches!(params.fractal_type, FractalType::Julia) {
-            (cref_dd, seed_dd) // Julia : z0 = centre, constante = seed
-        } else {
-            (seed_dd, cref_dd) // Mandelbrot : z0 = seed (=0), constante = cref
-        };
-        let (z_ref, z_ref_f64, z_ref_dd, z_ref_lo) = dd_reference_orbit(
-            z0,
-            c,
-            params.iteration_max,
-            cancel,
-            params.engine.use_dd_tier,
-            wants_dd_lo(params),
-        )?;
-        let extended_iterations: Vec<u32> = z_ref_f64
-            .iter()
-            .enumerate()
-            .filter(|(_, z)| z.re.abs() < 1e-300 && z.im.abs() < 1e-300)
-            .map(|(i, _)| i as u32)
-            .collect();
-        return Some((
-            ReferenceOrbit {
-                cref: cref_f64,
-                z_ref,
-                z_ref_f64,
-                z_ref_gmp: Vec::new(), // paresseux (glitch → recompute GMP)
-                cref_gmp: cref,
-                phase_offset: 0,
-                extended_iterations,
-                high_precision_data: Vec::new(),
-                data_storage_interval: 1,
-                cycle_period: 0,
-                cycle_start: 0,
-                z_ref_dd,
-                z_ref_lo,
-                atom_truncated: false,
-                // Fast-path dd (≤96 b) : le compresseur phase 2 ne tourne que
-                // sur la boucle GMP ci-dessous — pas de réf compressée ici
-                // (l'orbite dd est déjà bon marché ; le routage retombe sur le
-                // path plein).
-                compressed_f64: None,
-                hybrid_phase_refs: Vec::new(),
-                tail: None,
-            },
-            cx_str,
-            cy_str,
-        ));
-    }
-    // ───────────────────────────────────────────────────────────────────────
 
     let mut z = match params.fractal_type {
         FractalType::Mandelbrot
@@ -2549,8 +2372,6 @@ fn compute_reference_orbit_phase(
     // validation corpus 2026-07-11 vs F3 EXR). Étendu du deep (>1e280) au mid-range
     // le 2026-07-12 (G2 : glitch_test_2 orbite-bound, réf 250 k → période ~1143) ;
     // le pixel loop f64 cycle la réf tronquée par rebase-at-end (`atom_truncated`).
-    // NB : le fast-path dd (≤96 b, ~zoom < 1e19) court-circuite cette boucle GMP →
-    // pas de troncature sur cette tranche (réf déjà bon marché).
     let atom_period_enabled = atom_period_enabled_for(params, is_hybrid);
     // G4 jalon 5d : troncature atom-domain GÉNÉRIQUE pour les hybrides (port F3
     // `hybrid_reference`, `hybrid.cc:81-98` : dZdC est un **mat2** bas-précision,
@@ -3175,7 +2996,6 @@ pub fn optimize_reference_center(
 #[cfg(test)]
 mod dd_orbit_tests {
     use super::*;
-    use crate::fractal::perturbation::dd::ComplexDDExp;
     use crate::fractal::{default_params_for_type, FractalType};
 
     /// Verrou robustesse : la pré-réservation d'orbite est bornée. `iteration_max`
@@ -3205,8 +3025,7 @@ mod dd_orbit_tests {
     /// BIT-IDENTIQUE à l'orbite dd recalculée.** La correction des pixels non
     /// fiables (`correct_pixels_dd`) reconstruit `z_ref_dd` depuis
     /// `z_ref_f64 + z_ref_lo` au lieu de relancer l'orbite GMP avec
-    /// `use_dd_tier` (dragon : 2,5 s). Deux régimes : boucle GMP (zoom 1e40,
-    /// > 96 b) et fast-path dd (zoom 1e14). Le détecteur doit être en mode
+    /// `use_dd_tier` (dragon : 2,5 s). Le détecteur doit être en mode
     /// escalade (défaut) pour que la capture ait lieu.
     #[test]
     fn dd_orbit_from_low_parts_matches_recomputed_dd_orbit() {
@@ -3214,7 +3033,7 @@ mod dd_orbit_tests {
         if reliability_mode() != ReliabilityMode::Escalate {
             return; // capture désactivée par l'environnement du test
         }
-        for (zoom, label) in [(1e40, "GMP"), (1e14, "fast-path dd")] {
+        for (zoom, label) in [(1e40, "profond"), (1e25, "peu profond")] {
             let mut params = default_params_for_type(FractalType::Mandelbrot, 64, 64);
             params.center_x = -0.743643887037158;
             params.center_y = 0.131825904205330;
@@ -3229,10 +3048,9 @@ mod dd_orbit_tests {
                 crate::fractal::perturbation::compute_perturbation_precision_bits(&params);
 
             let (plain, _, _) = compute_reference_orbit(&params, None, false).expect("orbite");
-            // Boucle GMP : capture PARESSEUSE (points de contrôle, partie
-            // basse rejouée par `lazy_low_parts`) ; fast-path dd : eager.
+            // Capture PARESSEUSE (points de contrôle, partie basse rejouée par
+            // `lazy_low_parts`), sauf `FRACTALL_LAZY_LO=0`.
             let captured = if plain.z_ref_lo.is_empty() {
-                assert_eq!(label, "GMP", "{label}: seule la boucle GMP est paresseuse");
                 assert!(
                     plain.z_ref_f64.len() > 2 * LO_CHECKPOINT_INTERVAL,
                     "{label}: orbite trop courte ({}) pour couvrir plusieurs tranches",
@@ -3317,83 +3135,6 @@ mod dd_orbit_tests {
                 );
             }
         }
-    }
-
-    /// Verrou Phase 1a : l'orbite référence itérée en double-double (~106 b) doit
-    /// matcher celle itérée en GMP (676 b) à la précision de stockage f64, sur un
-    /// zoom moyen où dd est suffisant. Valide l'arithmétique dd avant le câblage.
-    #[test]
-    fn dd_orbit_matches_gmp_midrange() {
-        let mut params = default_params_for_type(FractalType::Mandelbrot, 64, 64);
-        // Seahorse valley : orbite longue, non triviale.
-        params.center_x = -0.743643887037158;
-        params.center_y = 0.131825904205330;
-        params.span_x = 1e-12;
-        params.span_y = 1e-12;
-        params.iteration_max = 3000;
-
-        let (orbit_gmp, _, _) = compute_reference_orbit(&params, None, true).expect("orbite GMP");
-        // Mandelbrot : z0 = seed (=0), constante = cref.
-        let cref_dd = ComplexDDExp {
-            re: gmp_float_to_ddexp(orbit_gmp.cref_gmp.real()),
-            im: gmp_float_to_ddexp(orbit_gmp.cref_gmp.imag()),
-        };
-        let (_, dd_f64, _, _) = dd_reference_orbit(
-            ComplexDDExp::ZERO,
-            cref_dd,
-            params.iteration_max,
-            None,
-            false,
-            false,
-        )
-        .expect("orbite dd");
-
-        assert_orbit_close(&orbit_gmp.z_ref_f64, &dd_f64, 1e-9);
-    }
-
-    /// Verrou Phase 2 : orbite référence Julia en dd vs GMP. Julia itère
-    /// `z ← z² + seed` depuis `z0 = cref` (centre), seed constant.
-    #[test]
-    fn dd_orbit_matches_gmp_julia() {
-        let mut params = default_params_for_type(FractalType::Julia, 64, 64);
-        // Siegel disk c=-0.8+0.156i : orbite bornée quasi-périodique depuis 0.
-        params.seed = num_complex::Complex64::new(-0.8, 0.156);
-        params.center_x = 0.0;
-        params.center_y = 0.0;
-        params.span_x = 1e-10;
-        params.span_y = 1e-10;
-        params.iteration_max = 3000;
-
-        let (orbit_gmp, _, _) =
-            compute_reference_orbit(&params, None, true).expect("orbite GMP Julia");
-        // Julia : z0 = cref (centre), constante = seed.
-        let z0 = ComplexDDExp {
-            re: gmp_float_to_ddexp(orbit_gmp.cref_gmp.real()),
-            im: gmp_float_to_ddexp(orbit_gmp.cref_gmp.imag()),
-        };
-        let seed_dd = ComplexDDExp::from_complex64(params.seed);
-        let (_, dd_f64, _, _) =
-            dd_reference_orbit(z0, seed_dd, params.iteration_max, None, false, false)
-                .expect("orbite dd Julia");
-
-        assert_orbit_close(&orbit_gmp.z_ref_f64, &dd_f64, 1e-9);
-    }
-
-    /// Compare le préfixe commun de deux orbites `z_ref_f64` (period-detection
-    /// GMP peut tronquer plus tôt que dd).
-    fn assert_orbit_close(gmp: &[Complex64], dd: &[Complex64], tol: f64) {
-        let n = gmp.len().min(dd.len());
-        assert!(n > 100, "préfixe commun trop court: {n}");
-        let mut max_err = 0.0f64;
-        for i in 0..n {
-            max_err = max_err
-                .max((gmp[i].re - dd[i].re).abs())
-                .max((gmp[i].im - dd[i].im).abs());
-        }
-        assert!(
-            max_err < tol,
-            "orbite dd diverge de GMP: max_err={max_err:.3e} sur {n} points"
-        );
     }
 }
 

@@ -471,6 +471,18 @@ impl BlaTableUnifiedExp {
     /// référence `ComplexExp`. Mirror serial de `BlaTableUnified::build`
     /// (même structure de niveaux, même free des bas niveaux `< BLA_SKIP_LEVELS`).
     pub fn build(z_ref: &[ComplexExp], phase: &Phase, c_norm: FloatExp, epsilon: FloatExp) -> Self {
+        Self::build_cycled(z_ref, std::slice::from_ref(phase), 0, c_norm, epsilon)
+    }
+
+    /// Table d'une référence hybride : le pas `i` est la phase
+    /// `phases[(first + i) % N]` (mirror de `BlaTableUnified::build_cycled`).
+    pub fn build_cycled(
+        z_ref: &[ComplexExp],
+        phases: &[Phase],
+        first: usize,
+        c_norm: FloatExp,
+        epsilon: FloatExp,
+    ) -> Self {
         let m = z_ref.len().saturating_sub(1);
         if m == 0 {
             return Self { levels: Vec::new() };
@@ -479,6 +491,7 @@ impl BlaTableUnifiedExp {
         // Level 0 : un single-step par itération de référence.
         let level0: Vec<BlaMultiStepExp> = (0..m)
             .map(|i| {
+                let phase = &phases[(first + i) % phases.len()];
                 BlaMultiStepExp::from_single(build_bla_single_step_exp(z_ref[i], phase, epsilon))
             })
             .collect();

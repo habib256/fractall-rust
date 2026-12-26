@@ -263,9 +263,13 @@ pub(crate) const MAX_PERTURB_PRECISION_BITS: u32 = u32::MAX;
 /// l'orbite (golden_spider 319-357 px, e227 226-229, evolution_trees
 /// 241-250, dragon 6-8) ; avec +64 b elles rejoignent la vérité (0 px, 1 sur
 /// e227). Coût ~+10 % sur l'orbite à 500-800 b, plus que compensé par le
-/// fast-path d'itération (`orbit.rs::fast_sqr_scratch`, −35 %). Sans effet
-/// sous ~1e70 (plancher `precision_bits` = 256 b).
-pub(crate) const ORBIT_PRECISION_MARGIN_BITS: u64 = 64;
+/// fast-path d'itération (`orbit.rs::fast_sqr_scratch`, −35 %).
+///
+/// 64 → 112 b le 2026-12-26 : l'arrondi de la référence est ABSOLU, 2^-(24 +
+/// marge) pixel par pas, et le tier dd ne compte que le sien, 2⁻¹⁰² pixel. Avec
+/// 64 b la correction dd était plus précise que sa référence sans le savoir, et
+/// déclarait fiables des comptes faux. Le tier qd compte, lui, cet arrondi.
+pub(crate) const ORBIT_PRECISION_MARGIN_BITS: u64 = 112;
 
 pub(crate) fn compute_perturbation_precision_bits(params: &FractalParams) -> u32 {
     let minimum = if matches!(

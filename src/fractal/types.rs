@@ -985,6 +985,11 @@ pub struct SamplingParams {
     /// `#[serde(skip)]` : état de rendu, jamais dans les PNG.
     #[serde(skip)]
     pub aa_jitter: Option<(u64, f64)>,
+    /// Distance du centre de vue à la référence, en pixels : posée par le rendu
+    /// quand le nucleus finder a déplacé la référence, pour que les rayons BLA
+    /// couvrent les vrais `|dc|`. 0 sinon. État de rendu, jamais sérialisé.
+    #[serde(skip)]
+    pub reference_distance_px: f64,
 }
 
 /// Réglages du chemin perturbation : approximation bilinéaire, série de
@@ -1259,7 +1264,7 @@ fn default_interior_threshold() -> f64 { 0.001 }
 impl FractalParams {
     /// Formule GÉNÉRIQUE active : hybride multi-phase (`hybrid_phases`) OU
     /// formule opcodes F3 (`hybrid_opcodes`). Prédicat UNIQUE pour tous les
-    /// gates « pas z²+c hardcodé » (fast-path dd, atom-domain z²+c, Brent,
+    /// gates « pas z²+c hardcodé » (atom-domain z²+c, Brent,
     /// harmonic, GMP per-pixel `iterate_point_mpc`, GPU, série Taylor…) :
     /// une formule opcodes MÊME mono-phase peut contenir rot/abs/neg — aucun
     /// chemin spécialisé Mandelbrot ne doit s'y appliquer.
@@ -1555,6 +1560,7 @@ mod serde_tests {
             // survivre (cf. `transient_sampling_state_is_never_serialized`).
             aa_subpixel_offset: [0.25, -0.125],
             aa_jitter: Some((7, 0.5)),
+            reference_distance_px: 3.0,
         };
         p.engine = EngineParams {
             algorithm_mode: AlgorithmMode::ReferenceGmp,
@@ -1683,6 +1689,7 @@ mod serde_tests {
         let reread: FractalParams = serde_json::from_value(json).expect("relecture");
         assert_eq!(reread.sampling.aa_subpixel_offset, [0.0, 0.0]);
         assert!(reread.sampling.aa_jitter.is_none());
+        assert_eq!(reread.sampling.reference_distance_px, 0.0);
     }
 
     /// Les réglages regroupés restent SÉRIALISÉS À PLAT : les métadonnées PNG,

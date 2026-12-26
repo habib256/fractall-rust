@@ -121,9 +121,9 @@ automatique quand l'alternative rapide rend autre chose, et justesse du
 plafond choisi par la sonde d'itérations contre le rendu à 4N), **types**
 (les 33 types : vue d'accueil + vue de bord ×4096 figées dans
 `harness/type-scenes.json`, vitesse en ns/pixel·itération et juge GMP **par
-pixel** : quand 256 b ≠ 512 b sur la scène, un troisième rendu à 1024 b
-départage et la production est jugée sur les seuls pixels où les trois
-s'accordent sur un compte FINI ; `CHAOS` = moins de 5 % de pixels décidés).
+pixel** : quand 256 b ≠ 512 b sur la scène, sa précision DOUBLE jusqu'à
+l'accord ; à défaut, seuls sont jugés les pixels où les juges s'accordent sur un
+compte FINI ; `CHAOS` = moins de 5 % de pixels décidés).
 ⚠️ Jusqu'au 2026-12-04 un juge non convergé sur la scène ENTIÈRE valait
 `CHAOS` et ne produisait aucun gap : 11 scènes cachaient ainsi des défauts
 décidables — Multibrot bord (juge convergé dès 512 b sur 85 % de la scène,
@@ -189,6 +189,7 @@ src/
 │   ├── cycle.rs         # raccourci des cycles EXACTS (points intérieurs, boucles scalaires)
 │   ├── vsin.rs          # sin/cos/sinh/cosh f64 sans branchement, 1 ou 8 voies (types Sin)
 │   ├── jitter.rs        # AA : radical_inverse + triangle + burtle_hash décorr. par pixel (port F3)
+│   ├── work.rs          # budget de travail des corrections à précision croissante
 │   ├── xaos.rs          # G10.4 réutilisation pixels inter-frame (XaoS)
 │   ├── gmp.rs           # précision arbitraire (rug / mpc)
 │   ├── lyapunov.rs      # Lyapunov exponent
@@ -211,6 +212,7 @@ src/
 │   │   ├── bla_dual.rs     # BLA mat2 unifié via dual-numbers
 │   │   ├── pixel_loop.rs   # BLA + delta-form + rebasing F3 (f64)
 │   │   ├── pixel_loop_exp.rs # idem ComplexExp (tier exp, boucle FloatExp de référence)
+│   │   ├── pixel_loop_exp_family.rs # tier exp hors Mandelbrot (Julia, BS, Tricorn, hybrides)
 │   │   ├── pixel_loop_scaled.rs # tier exp en « double mis à l'échelle » (défaut)
 │   │   ├── pixel_loop_dd.rs # tier double-double ~106b (float128-like), opt-in
 │   │   ├── pixel_loop_dd_lanes.rs # tier dd en voies : 8 pixels de front (correction ET frame dd)
@@ -223,6 +225,7 @@ src/
 │       ├── orbit_par.rs    # itération GMP de l'orbite sur deux cœurs (bit-identique)
 │       ├── qd.rs           # arithmétique quad-double (QD « sloppy », ~210 b mesurés)
 │       ├── orbit_qd.rs     # orbite qd rejouée depuis les points de contrôle GMP
+│       ├── long_stages.rs  # étages directs longs (476 → 6 972 b, puis GMP tracé)
 │       ├── correct_qd.rs   # étage qd de l'escalade (dc en GMP exact, plafond)
 │       ├── nucleus.rs      # Atom-domain period + Newton (port F3)
 │       ├── bla.rs          # BlaTable conformal (path GMP deep zoom)
@@ -237,6 +240,8 @@ src/
 │   ├── scalar_phoenix*.rs # Phoenix : borne ellipsoïdale, étage dd scalaire puis en voies
 │   ├── scalar_lanes*.rs  # étages dd/td/qd en voies vectorielles (nombres, pas, pilote)
 │   ├── scalar_newton.rs  # Newton et Nova f64 tracés (borne, sorties pôle / convergence)
+│   ├── gmp_converge.rs   # dernier recours : GMP à précision croissante
+│   ├── scalar_pickover.rs # Pickover suivi
 │   ├── scalar_qd.rs      # étage quad-double scalaire et arrondi du point en GMP
 │   ├── dd_trig.rs        # sin/cos/exp en double-double (étage dd du sinus)
 │   ├── channels.rs / channel_replay.rs # canaux distance et pièges d'orbite, par rejeu après le rendu
@@ -715,7 +720,7 @@ un hybride genuine ([M,BS]) exige N orbites référence (la réf `p` itère
 m := 0`, `hybrid.cc:266-341`). Sans ça, tout rebase avec `n % N ≠ 0`
 désynchronise pas pixel/référence → image garbage (prouvé : [M,BS] @3e10
 uniforme). ⚠️ Un hybride porte `fractal_type == Mandelbrot` : TOUT chemin z²+c
-hardcodé est gaté `!is_hybrid` (fast-path dd de l'orbite, atom-domain
+hardcodé est gaté `!is_hybrid` (atom-domain
 `dZdC=2·Z·dz+1`, compresseur fantôme, Brent, `harmonic_candidate`) ; le cache
 d'orbite discrimine `hybrid_phases` (`is_valid_for`). Le GROUND TRUTH hybride =
 GMP par-pixel CYCLANT (`GmpInterpState`), PAS le f64-std (chaos : 4→85 % de
@@ -906,6 +911,57 @@ l'utilisateur (choix jugé inadapté, menu aussi) — retour à la case « XaoS 
 
 ### Détecteur de fiabilité par pixel (G9.6, `bytecode/reliability.rs`)
 
+**Règle unique depuis le 2026-12-26 : aucun compte faux sans avertissement.**
+Tout type, toute profondeur : une boucle suivie, puis des étages de précision
+croissante sur les seuls pixels signalés, jusqu'à un compte PROUVÉ. Une orbite
+chaotique qui s'évade au pas `n` exige `λ·n` bits (λ de 0,2 à 1) : le 256 b en
+dur, les plafonds en pixels et le mode `Budgeted` d'avant laissaient 73 à 88 %
+de pixels faux sur les bords à 5 000 itérations.
+- `perturbation/long_stages.rs` : virgule fixe de 476 à 6 972 bits puis GMP
+  tracé ; un échantillon de 256 pixels mesure les besoins de la vue et choisit la
+  suite de largeurs la moins chère (familles bytecode, Barnsley, `k + ½`).
+- `render/gmp_converge.rs` : dernier recours de tous les autres — précision
+  ×1,5 jusqu'à ce que deux précisions rendent le même compte ET le même z. ⚠️ Le
+  compte seul ne suffit pas : 512 et 1024 b s'accordent parfois sur un compte
+  faux.
+- `fractal/work.rs` : aucune limite de bits ni de pixels, un budget de TRAVAIL
+  (modèle fixe en ns·fil, ~4 min sur 16 fils), jamais de secondes écoulées :
+  l'image ne dépend pas de la machine. Au-delà, avertissement. Le choix
+  AUTOMATIQUE des itérations s'en tient à ~20 s (`AUTO_BUDGET`).
+- ⚠️ Un pixel posé SUR le cercle d'évasion ne converge à aucune précision : tout
+  doublement doit être borné (il a rempli la mémoire de la machine).
+- Pixels particuliers d'une image de dimensions IMPAIRES (invisibles en 640×360 ;
+  juger aussi en 41×25) : (1) le pixel central est la référence, son écart est nul
+  et sa borne restait à 0 — `delta::central_bound` suit pour lui l'arrondi de
+  l'orbite de référence (⚠️ la borne d'un pixel voisin ne dit rien : il quitte
+  l'orbite bien avant) ; (2) un pixel exactement SUR l'axe des branches (Barnsley,
+  `k + ½`) a une branche décidée par un zéro EXACT (`direct_fixed::on_axis`, zéro
+  vérifié en GMP). Verrous `central_pixel_on_the_reference_matches_gmp`,
+  `pixels_exactly_on_a_branch_axis_match_gmp`.
+- `--no-bytecode` n'est pas suivi : le CLI en avertit.
+- `delta::exit_undetermined` : à l'évasion, le pas de sortie ET le précédent
+  doivent être du bon côté de R à leur borne près (f64, exp, multi-phase).
+- `pixel_loop_dd::overshoots` : un saut BLA qui atterrit hors du cercle est
+  refusé. Une correction n'est jamais plus précise que sa RÉFÉRENCE : orbite
+  toujours en GMP (le raccourci dd des zooms 1e13 à 1e19 est retiré), marge 112 b.
+- Tier exp hors Mandelbrot : `pixel_loop_exp_family.rs`, tout en exposant étendu
+  (référence, BLA, tests de pli). ⚠️ Le rebase Julia n'y forme `Z[m] − Z[0]`
+  que si `|δ| ≥ |Z[0]|` : la différence a une erreur ABSOLUE de 1e-16.
+- Types scalaires : suivis aussi sous transformation de plan (`plane_error`
+  entre dans la borne du point) ; Multibrot à TOUTE puissance > 0
+  (`tracked_any_power`, `scalar_lanes_steps::any_power` : `exp(d·Log z)`, Log par
+  un pas de Newton, erreur vérifiée contre MPFR) ; Pickover
+  (`scalar_pickover.rs` : encadrement de la distance minimale aux axes).
+- Le prix est au bord : accueil 720p Buffalo 0,11 → 2,4 s, Burning Ship 0,06 →
+  0,28 ; bord Burning Ship 0,04 → 1,2 ; lethal_weapon 48×27 5 → 40 s (20 % de
+  pixels faux → 0).
+- Verrous `hunted_edge_views_match_gmp`, `very_deep_family_views_match_gmp`,
+  `any_power_and_plane_views_match_gmp`. ⚠️ Un juge GMP à précision fixe ne juge
+  pas un bord chaotique : le doubler jusqu'à l'accord, confirmer à 4096 b.
+
+Les paragraphes datés qui suivent gardent les mesures et les pièges ; en cas de
+contradiction (plafonds, opt-in, 980 b), la règle ci-dessus prime.
+
 Le fast-path f64 Mandelbrot rendait des comptes FAUX sans rien signaler
 (plancher de précision du δ : seahorse 1e8 max_diff 437, e50 23 px).
 **Traqueur de borne d'erreur** injecté par monomorphisation (`StepObserver` ;
@@ -947,8 +1003,8 @@ sous-estimait l'erreur réelle ~40× — e227 384 pixels faux non flaggés à
 256², golden_spider 169, dragon 36 à 128²) ; (2) une borne emballée doit
 être **collante** (au tier exp l'exposant i32 débordait et la borne
 retombait à « fiable ») ; (3) un pixel qui s'évade quand `E ≥ ||z|−R|`
-n'est pas déterminé (`escape_undetermined`, actif en exp, opt-in f64
-`FRACTALL_F64_MARGIN=1`).
+n'est pas déterminé (`delta::exit_undetermined`, f64 compris ;
+`FRACTALL_F64_MARGIN=0` le coupe).
 **Tier dd : même garde-fou un niveau au-dessus** (`ShadowTrackerDd`, unité
 2⁻¹⁰⁴) — le dd n'est PAS la vérité : seahorse 1e6, pixel (117,17), GMP
 convergé 1598, dd 1838. Pixel dd dont la borne s'emballe → second essai
@@ -960,19 +1016,14 @@ traqueur dd** : nu, il laissait des pixels dd faux (troncature l·ε) ; à
 2⁻¹⁰⁶ la table ne saute plus rien (+24-35 %) ; sous le traqueur un saut
 dont la troncature compte emballe la borne et le pixel est refait sans BLA
 — mêmes itérations que 2⁻¹⁰⁶ sur 75 cas du corpus. Ne jamais changer l'un
-sans l'autre. **Plafond de l'escalade GMP** : tout ou rien, ssi le
-nombre de pixels dd non fiables ≤ max(16, 0,1 % × pixels)
-(`gmp_escalation_allowed`, `FRACTALL_RELIABILITY_GMP_MAX_FRACTION`, ≥ 1 =
-illimité) ; au-delà, valeur dd de meilleur effort + avertissement stderr
-inconditionnel — lethal_weapon (1,6 M itérations, 17 % de pixels au-delà du
-dd) prendrait des heures sinon. **Tier quad-double (~212 b) entre le dd et
+sans l'autre. Ce que le qd refuse va à `gmp_converge`. **Tier quad-double (~212 b) entre le dd et
 le GMP** (2026-11-06, `pixel_loop_qd.rs` + `perturbation/{qd,orbit_qd,
 correct_qd}.rs`) : chaîne complète **f64 signalé → dd tracé → dd sans BLA →
 qd → GMP sous plafond**. Boucle en pas directs sans BLA, orbite qd rejouée
 EN PARALLÈLE depuis les points de contrôle GMP de la capture paresseuse, dc
 construit en GMP exact (K, jitter AA et `centre_vue − cref` compris), son
-propre plafond tout ou rien (`FRACTALL_QD_MAX_FRACTION`, défaut 1 % des
-pixels, plancher 16), domaine |dc| ≥ 2⁻⁸⁴⁰ (au-delà : GMP). Itérations
+propre plafond (`FRACTALL_QD_MAX_FRACTION`), en voies triple-double puis
+quad-double depuis le 2026-12-26 (`pixel_loop_qd_lanes.rs`), domaine |dc| ≥ 2⁻⁸⁴⁰ (au-delà : GMP). Itérations
 identiques au GMP pur sur e227 (7/7), golden_spider (16/16), rug,
 seahorse 1e6 ; e227 256² −25 % de cycles, golden_spider −20 %.
 `FRACTALL_QD=0`. ⚠️ **Piège payé par des pixels faux** : le traqueur qd doit
@@ -999,15 +1050,10 @@ détectés, 0 faux positif sur e13/e17/e18/e100. Suivis : fast-path f64
 Mandelbrot, Harmonic LA, tier exp Mandelbrot (boucle scaled), tier dd.
 **Julia : suivie par défaut** (fast-path f64, 2026-11-06 — 0,7 % de pixels
 faux non signalés sans elle, jusqu'à 812 itérations d'écart) ; pas de tier
-dd pour cette famille : pixels signalés recalculés en GMP pur
-(`iterate_point_mpc`) sous le plafond 0,1 % OU un budget de 5 % des
-itérations de la frame (`FAMILY_GMP_ITER_BUDGET`), valeur f64 + avertissement
-au-delà. Depuis le 2026-12-25 les étages DIRECTS (dd → td → virgule fixe) passent AVANT
-ce budget, qui ne vaut plus que pour ce qu'ils refusent (verrou
-`family_correction_runs_direct_stages_before_the_gmp_budget`). Tricorn est suivi
+dd pour cette famille : pixels signalés recalculés par les étages DIRECTS (dd →
+td → virgule fixe). Tricorn est suivi
 par défaut, Burning Ship aussi depuis le 2026-12-25 (bords 1e13 à 1e20 faux à
-55-60 % avant ; 720p 0,5 → 2,2 à 2,5 s ; `FRACTALL_RELIABILITY_FAMILY=0` coupe tout). **Sans suivi** :
-DE, Julia et hybrides au tier exp.
+55-60 % avant ; 720p 0,5 → 2,2 à 2,5 s ; `FRACTALL_RELIABILITY_FAMILY=0` coupe tout).
 **Perturbation multi-phase suivie et corrigée (2026-12-25)** — hybrides et
 opcodes, mono-phase compris (`multi_phase_loop<O: StepObserver>`, production
 bit-identique, crochet `StepObserver::phase` : multiplicateur et arrondi tirés
@@ -1036,10 +1082,7 @@ bit-identique) : `E' = E·(2√n + E) + 4u·(n + |c|₁)`, signalé si `E ≥ 1e
 OU, à l'évasion, `E ≥ |z| − R` ; les SEULS pixels signalés sont recalculés
 par `render/std_reliability.rs` — Mandelbrot / Julia par
 `perturbation::recompute_pixels_cpu` (perturbation tracée autour du centre
-HP → dd → qd → GMP), Mandelbrot/Julia tournés et, en opt-in
-`FRACTALL_RELIABILITY_STD=all`, BS / Tricorn / Celtic / Buffalo / PerpBS par
-GMP pur sous le plafond des familles (0,1 % des pixels OU 5 % des
-itérations). Mesuré (axe `truth`, volet `std:*`, 18 scènes 256×160) :
+HP → dd → qd → GMP), les autres par les étages directs. Mesuré (axe `truth`, volet `std:*`, 18 scènes 256×160) :
 5 FAIL + 4 WARN → 18 PASS, pixels faux seahorse 1e10 3179 → 3, éléphants
 1e10 1390 → 2 ; coût du traqueur seul +15-23 % (vues sans grand bord) à
 +31-35 % (spirales) sur la phase pixels, total avec correction ×1,4 (défaut
@@ -1047,8 +1090,8 @@ itérations). Mesuré (axe `truth`, volet `std:*`, 18 scènes 256×160) :
 perturbation. ⚠️ Un pixel corrigé est mal conditionné : son z final (pas son
 compte) dépend de la référence — deux vues dont les centres diffèrent au
 17e chiffre (chaîne HP vs f64) ne sont plus égales au bit près sur `zs`.
-Non suivis : détection d'intérieur (chemin scalaire), graine non nulle, types
-sans bytecode.
+Non suivis : détection d'intérieur (chemin scalaire), graine non nulle,
+`--no-bytecode`.
 **Canaux distance / pièges d'orbite : passe de REJEU (`render/channels.rs`,
 2026-12-25)** — demander un canal coupait le noyau par lots, le suivi ET la
 correction : jusqu'à 11 % de comptes faux, et un refus en vue profonde ou en
@@ -1093,9 +1136,7 @@ rechargée qu'au début du suivant. Forme d'une phase :
 `interp_batch::phase_shape` (degré, facteur κ, nombre de produits). Bords ×1e5
 faux avant : [M,BS] 82 %, [Celtic,PerpBS] 60 %, `sqr rot{30} add` 10 %. Sans
 pliage : corrigés, et 720p souvent PLUS rapide (noyau par lots : [M,Tricorn]
-bord 1,78 → 0,89 s). Avec pliage (`AbsX`/`AbsY`) : mode `Budgeted` (accueils
-justes, bords laissés en f64 avec avertissement ; `all` rend 0 pixel faux mais
-6 à 18 s en 720p). `--algorithm gmp` rend désormais un hybride en GMP pur qui
+bord 1,78 → 0,89 s). `--algorithm gmp` rend désormais un hybride en GMP pur qui
 cycle les phases (`gmp::iterate_formula_mpc`) : c'est son juge — avant, il
 retombait en silence sur le f64.
 **Vues PROFONDES des types sans perturbation (2026-12-25)** — le dispatcher ne
@@ -1103,9 +1144,7 @@ consulte le plan du sage que pour la famille perturbation : Celtic, Buffalo et
 Perp. BS rendaient à toute profondeur l'image f64 brute (85 à 100 % de pixels
 faux dès 1e14), la correction y renonçant au budget. Sous un pixel de 1e-13
 (`deep_view`) elles passent en `GmpCapped` ; les étages directs dépendent de la
-profondeur (`direct_stage_fits` : `bits ≥ −log2(pixel) + 32`), jusqu'au 980 b
-pour tous les pixels restants, puis GMP sans budget quand aucun étage ne porte
-assez loin. Plans ≠ Mu au-delà de 1e16 : ce même path au lieu du GMP de chaque
+profondeur (`direct_stage_fits` : `bits ≥ −log2(pixel) + 32`). Plans ≠ Mu au-delà de 1e16 : ce même path au lieu du GMP de chaque
 pixel (`std_certifies_deep_view`, lu par `wisdom::select_algorithm`). 720p,
 1 000 it., 1e20 : plan 4 18 → 1,1 s ; Celtic 1,2 s, Perp. BS 0,7 s, Buffalo
 7,7 s (orbites chaotiques menées au 980 b) — justes sur les vues structurées
@@ -1123,8 +1162,7 @@ d'évasion), avant le GMP pur (150 ns/itération). Conditions
 (`direct_dd_phase`) : formule mono-phase à opcodes simples, plan Mu, pixel
 à portée du 980 b, PAS le Mandelbrot non hybride (son tier dd de perturbation passe
 avant). Sortie identique au chemin tout-GMP ; Tricorn bord 128×80 :
-correction 0,17-0,27 s → 0,033 s. Burning Ship reste en opt-in : son bord
-est `CHAOS` (98 % de pixels signalés, juge 256 b ≠ 512 b).
+correction 0,17-0,27 s → 0,033 s.
 **Étage dd direct dans la correction `GmpCapped` du path standard
 (2026-11-19)** — `perturbation::direct_dd_pixels` (partagé avec
 `recompute_pixels_cpu`) passe AVANT le GMP pur pour Mandelbrot/Julia tournés
@@ -1132,29 +1170,7 @@ et les familles à pliage ; le plafond GMP ne s'applique plus qu'au reste
 (seahorse 1e7 tourné 30° : 310 px faux sans suivi → 0, correction 0,77 →
 0,065 s). Les opcodes abs n'exigent aucun test au pli : abs est
 1-lipschitzien, la borne absolue lui survit (verrou
-`direct_dd_stage_agrees_with_gmp_on_fold_families`). **Suivies par défaut** :
-variantes Julia de Burning Ship / Tricorn / Buffalo / Perp. BS (Perp. BS
-Julia bord 9 px faux → 0). **Accueils des familles à pliage suivis par défaut (2026-12-24)** — Burning
-Ship, Buffalo et Celtic rejoignent Perp. BS en mode `Budgeted`, seuil
-`FOLD_FLAG_BUDGET` 2 % → 12 % : pixels faux à l'accueil (96×60, 5000 it.,
-juges 256 = 512 = 1024 b) 47 → 2, 56 → 12, 32 → 0, pour +30 à +60 ms en 720p
-(×1,6 ; `all` coûtait ×6 à ×9 en menant les orbites PLAFONNÉES dans les étages
-dd/td/qd pour rien). Avant la frame, `budgeted_probe_gives_up` itère < 1 % des
-pixels et renonce au traqueur si la part signalée dépasse deux fois le budget :
-les vues ×8 à ×4096 ne paient que 0-6 % (elles restent fausses, avec
-avertissement) et le bord Perp. BS gagne 23 %. Verrous
-`fold_home_views_match_gmp_by_default`, `budgeted_probe_gives_up_only_on_edges`.
-**Mode `StdCorrection::Budgeted`** (Perp. BS
-Mandelbrot-like, accueil 2 px faux → 0) : rien n'est corrigé au-delà de 12 %
-de pixels signalés (`FOLD_FLAG_BUDGET`), seuls les pixels ÉVADÉS sont tentés
-(86 % des signalés sont des orbites chaotiques bornées que le dd ne garantit
-jamais : les tenter coûtait ×3 pour rien), GMP sous le seul plafond en
-pixels (le budget de 5 % des itérations y coûtait ×4). Reste en opt-in
-`all` : Celtic Julia (intérieur à attracteur chaotique borné : borne
-emballée sur 52 % du bord sans compte faux, ×7). **Le mode `Budgeted`
-avertit depuis le 2026-12-04** (`warn_budgeted_left`, stderr, UNE fois par
-processus) quand il laisse des pixels signalés en f64 — Perp. BS bord ×4096 :
-98 % ; il ne corrige rien de plus. ⚠️ Le z final d'un pixel
+`direct_dd_stage_agrees_with_gmp_on_fold_families`). ⚠️ Le z final d'un pixel
 corrigé par le dd n'est garanti qu'à `max(E_MAX, 0,01·|z|)` : un verrou ne
 compare à l'octet que les ITÉRATIONS.
 **Boucles scalaires suivies (`render/scalar_reliability.rs`, 2026-11-19)** —
@@ -1316,7 +1332,8 @@ chaque pixel (720p > 25 s). Newton / Nova : même carte, la dérivée exacte se 
 sur le pas déjà calculé (`F' = (d−1)·s/z`), et les trois sorties (évasion, pôle,
 convergence `|z'−z| < 1e-7`) sont jugées À CHAQUE pas contre leur erreur. Étages
 dd / td / qd en voies (`scalar_lanes_steps::newton_step`, degré dans `k`), GMP
-ensuite. Newton : degrés 2 à 64, pixel > 1e-45 (GMP au-delà). ⚠️ Le test de
+ensuite. Newton : degrés 2 à 64, pixel > 1e-45 (GMP au-delà) ; tout rayon d'évasion
+(Nova jusqu'à 1e30). ⚠️ Le test de
 convergence de Nova se forme en pleine précision dans les voies : sur les normes
 f64 une vue profonde traversée par le seuil partait ENTIÈRE au GMP. Coût 720p :
 accueils +20 à +30 ms, Newton 1e14 > 25 → 0,7 s, Nova 1e2 0,15 → 0,32 s, 1e9
@@ -1334,13 +1351,11 @@ norme f64 ne tranche pas l'évasion, `direct_fixed::side` la forme en entiers
 **Barnsley : précision du GMP final relevée (même jour)** — la carte est affine
 par morceaux, l'erreur croît d'exactement |c| par pas : un pixel sorti au pas n
 exige `n·log2|c| + 80` bits. Le GMP 256 b, non vérifié, rendait 5 à 7 % de pixels
-faux à 3000 it. (1e14, 1e20) ; `scalar_reliability::raise_barnsley_precision` les
-refait par paliers ×2 → 0. Aucun plafond de bits : un budget de TRAVAIL
-(`BARNSLEY_WORK_BUDGET`, ~400 s·cœur), avertissement au-delà. Verrou
+faux à 3000 it. (1e14, 1e20) : `long_stages` y pourvoit. Verrou
 `deep_barnsley_escalates_gmp_precision`.
 **Multibrot DEMI-entier suivi (2026-12-04)** — types 23 et 29, `d = k + ½`
-avec k ≥ 2 SEULEMENT (défaut 2,5 ; d = 1,5 et puissances non demi-entières :
-non suivies, `tracked_half_power`). Boucle f64 tracée bit-identique à
+avec k ≥ 2 (défaut 2,5, `tracked_half_power` ; autres puissances :
+`tracked_any_power`). Boucle f64 tracée bit-identique à
 `iterations::multibrot{,_julia}` (`cpow_half_int`) : multiplicateur =
 dérivée EXACTE `d·(|z| + E)^(d−1)`, majorée par convexité de `t^(d−1)`
 (`a^(d−1) + E·(d−1)·(a + 0,25)^(d−2)`, racines hors de la chaîne de `E`) ;
@@ -1354,9 +1369,7 @@ l'orbite GMP 512 b : le dd règle jusqu'à ~2⁹⁰, le qd ~2¹⁹⁰), mais la
 coupure replie le plan comme une famille à pliage : ~30 % des pixels sont
 des orbites bornées CHAOTIQUES (2²⁰⁰-2³⁵⁰) et le reste des évadés exige le
 qd ou le GMP hors budget (qd forcé sur ce bord : 12 → 114 s pour 17 % des
-pixels — rejeté). Pixels signalés PLAFONNÉS en f64 : tentés seulement s'ils
-tiennent sous le plafond en pixels du GMP, sinon gardés (même règle que
-`Budgeted` ; à 640×400 la vue d'accueil en a 411 > 256, gardés). Coût
+pixels — rejeté). Coût
 640×400 : traqueur +2 % ; accueil 0,16 → 0,40 s, bord 4,9 → 12,0 s (étage
 dd : 32 k pixels réglés sur 154 k tentés). Diagnostics `--ignored`
 `diag_multibrot_edge` (sensibilité par pixel), `diag_multibrot_wrong` ;
@@ -1369,9 +1382,7 @@ tard — la borne dd vaut alors une fraction de |z|, très loin de 1e30. Vallée
 des éléphants 1e7 au plafond de la sonde auto (60 000) : 1,17 % de pixels
 faux, tous des valeurs dd « fiables ». D'où le test d'évasion relatif
 (`E ≥ 0,01·|z|` ⇒ second essai sans BLA, puis qd / GMP) dans
-`correct_pixels_dd`, **en vue peu profonde seulement**
-(`shallow_dd_escape_rel`, pixel ≥ 1e-13) : en profond il ne change aucun
-pixel du corpus et coûte jusqu'à ×2. Le plafond FIXE (2500) de l'axe truth
+`correct_pixels_dd`, à toute profondeur depuis le 2026-12-26. Le plafond FIXE (2500) de l'axe truth
 ne pouvait pas le voir : c'est la scène à plafond auto qui l'a montré.
 **Vue peu profonde : corriger par itération DIRECTE dd puis qd, jamais par
 perturbation dd (2026-11-19)** — pixel ≥ 1e-13, Mandelbrot, dans
@@ -1383,10 +1394,7 @@ directe dd. Chaîne : perturbation f64 tracée → **dd direct** → **qd direct
 Éléphants 1e7, 60 000 it., 256×160 : GMP 1 848 px → 63, correction ÷2,5-3,
 pixels faux 12 → 6 ; perturbation FORCÉE sur la même vue 4,2 % de pixels
 faux → 6 px. Le qd direct règle ~98 % de ce que le dd refuse pour ~2,5×
-moins cher que le GMP 256 b ; pas de plafond en fraction de pixels sur le
-path standard (il ne remplace que du GMP), budget `SHALLOW_QD_ITER_BUDGET`
-(Σ itérations ≤ 0,5 × frame) en perturbation plein cadre. `GmpCapped` gagne
-le même étage qd. ⚠️ Au bord parabolique à fort plafond le traqueur NE
+moins cher que le GMP 256 b. ⚠️ Au bord parabolique à fort plafond le traqueur NE
 surestime PAS : 73 % des pixels signalés (12 944 / 17 747) sont réellement
 faux en f64 brut — le levier est le prix par pixel, pas le détecteur.
 **Référence de correction du path standard dans le cache d'orbite**
@@ -1443,8 +1451,7 @@ souvent faux. Nombre = N chiffres signés de 28 bits (un seul entier), 8 voies
 `i64`, trois carrés x², y², (x+y)² et une retenue par composante, borne
 d'erreur ABSOLUE (`step_ulps`, verrou contre GMP). Chaîne : dd → td → **224 b
 (à la place du qd, resté en repli hors domaine : un seul `Sqr`, bailout ≤
-1000)** → **476 b** → **980 b** (s'il reste ≤ 1 % des pixels) → GMP ; en mode
-`Budgeted` un pixel refusé garde sa valeur f64, le GMP 256 b n'y apprend rien.
+1000)** → **476 b** → **980 b** → plus large (`long_stages`) .
 ns/it. à un fil : 224 b 14, 476 b 42, 980 b 154 (qd 33, GMP 256 b ~150).
 Accueils 64×40 contre 512 = 1024 = 2048 b : Buffalo 11 → 2 px faux, Celtic
 11 → 3, Burning Ship 2 → 0 ; éléphants 1e7 640×360 contre GMP 1024 b : 21 → 0
@@ -1589,7 +1596,8 @@ Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
 | `FRACTALL_SCALAR_TD=0` | boucles Sin / Magnet / Alpha / Mandelbulb : pas d'étage triple-double, les pixels que le dd refuse vont droit au qd (coupé aussi par `FRACTALL_SCALAR_QD=0` et `FRACTALL_SIN_LANES=0`) |
 | `FRACTALL_SIN_LANES=0` | étages dd/qd de Sin, Magnet, Alpha, Mandelbulb, Barnsley, Multibrot 2,5 et Phoenix (dd) en boucle scalaire au lieu des voies vectorielles |
 | `FRACTALL_STD_BATCH=0` | path f64 standard : interpréteur scalaire au lieu du noyau par lots (bytecode ET boucles hors bytecode) |
-| `FRACTALL_RELIABILITY_STD=0\|all` | path f64 standard : `0` coupe le traqueur et la correction ; défaut Mandelbrot + Julia + Tricorn (correction par perturbation), variantes Julia à pliage, plans ≠ Mu, Multibrot entier, hybrides et opcodes (étages directs), et BS / Celtic / Buffalo / PerpBS / hybrides à pliage budgétés (≤ 12 % de signalés, pixels évadés seulement ; budget levé sous un pixel de 1e-13 pour Celtic / Buffalo / PerpBS) ; `all` lève ces budgets et ajoute Celtic Julia en vue peu profonde (suivie d'office sous un pixel de 1e-13) |
+| `FRACTALL_RELIABILITY_STD=0` | path f64 standard et boucles scalaires : coupe le traqueur et la correction |
+| `FRACTALL_DIRECT_WORK_BUDGET=x` | corrections à précision croissante : `x` fois le budget de travail d'une image (`inf` : aucun, `0` : pas de correction longue) |
 | `FRACTALL_STD_MARGIN=0` | path f64 standard : pas de test de détermination à l'évasion (emballement seul — moitié moins de pixels signalés, ~15× plus de pixels faux résiduels sur le volet `std:*`) |
 | `FRACTALL_STD_CYCLE=0` | path f64 standard (lots ET boucles scalaires) : pas de raccourci des cycles exacts — chaque point intérieur itère jusqu'au plafond |
 | `FRACTALL_ORBIT_PAR=0` | orbite de référence : itération GMP sur un seul cœur |
@@ -1609,9 +1617,10 @@ Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
 | `FRACTALL_QD=0` | pas de tier quad-double : les pixels au-delà du dd vont droit au GMP |
 | `FRACTALL_QD_MAX_FRACTION=f` | plafond du tier qd (défaut 0,01 ; plancher 16 pixels ; ≥ 1 = illimité) |
 | `FRACTALL_DD_RETRY_NOBLA=0` | pas de second essai dd sans BLA avant le GMP |
-| `FRACTALL_RELIABILITY_GMP_MAX_FRACTION=f` | plafond de l'escalade dd → GMP (défaut 0,001 ; ≥ 1 = illimité) |
+| `FRACTALL_RELIABILITY_GMP_MAX_FRACTION=f` | part de pixels admise d'office au GMP final (défaut 0,001) ; ≥ 1 lève aussi le budget de travail |
+| `FRACTALL_QD_LANES=0` | étages triple / quad-double de la perturbation : boucle mono-pixel |
 | `FRACTALL_DD_PROBE=1` | sonde dd avant l'escalade frame (opt-in) : scène dont la majorité des pixels non fiables échappe aussi au dd ⇒ f64 gardé avec avertissement, frame dd non rendue |
-| `FRACTALL_F64_MARGIN=1` | test de détermination à l'évasion au tier f64 (opt-in, +75-195 %) |
+| `FRACTALL_F64_MARGIN=0` | perturbation f64 : pas de test de détermination à l'évasion |
 | `FRACTALL_SHALLOW_DIRECT=0` | vues peu profondes : correction par perturbation dd/qd au lieu des étages directs dd puis qd (93 px faux sur éléphants 1e7 en perturbation forcée) |
 | `FRACTALL_SHALLOW_SKIP_F64=0` | vue peu profonde à référence courte : garde l'étage de perturbation f64 tracée avant le dd direct |
 | `FRACTALL_DIRECT_TD=0` | coupe l'étage triple-double direct (les pixels que le dd direct refuse vont droit au qd direct ; mêmes comptes, étages au-delà du dd plus lents) |
@@ -1619,8 +1628,7 @@ Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
 | `FRACTALL_FIXED_DESCENT=0` | étages en virgule fixe : toute l'orbite à pleine largeur (mêmes pixels garantis, étage 980 b +33 %) |
 | `FRACTALL_DIRECT_QD=0` | coupe l'étage direct qui suit le td : 224 b en virgule fixe, qd en repli (les pixels que le dd puis le td directs refusent partent au GMP) |
 | `FRACTALL_DIRECT_DD=0` | correction des familles sans tier dd (Julia, Tricorn) et correction `GmpCapped` du path standard : pas d'étage double-double direct, les pixels signalés partent droit au GMP pur (sortie identique, ×5-8 plus lent sur un bord) |
-| `FRACTALL_DD_ESCAPE_SHALLOW=0\|f` | correction dd des vues PEU PROFONDES (pixel ≥ 1e-13) : `0` coupe le test d'évasion relatif (défaut 0,01·\|z\|), une valeur le remplace. Sans lui, bord parabolique à fort plafond (éléphants 1e7, 60 000 it.) : 1,2 % de pixels faux |
-| `FRACTALL_DD_ESCAPE_REL=0.1` | tier dd : pixel non fiable si sa borne ≥ 0,1·\|z\| à l'évasion (opt-in — corrige le dernier pixel faux de seahorse-valley 256², coûte ×2 sur e227 pour 0 pixel changé) |
+| `FRACTALL_DD_ESCAPE_REL=x` | tiers dd / qd : pixel non fiable si sa borne ≥ `x`·\|z\| à l'évasion (défaut 0,01 ; `inf` coupe) |
 | `FRACTALL_DD_LANES=0` | tier dd de la perturbation : boucle mono-pixel au lieu des voies vectorielles |
 | `FRACTALL_DD_FAST=0` | boucle `DoubleDoubleExp` au lieu du chemin rapide dd |
 | `FRACTALL_LAZY_LO=0` | capture eager de la partie basse de l'orbite |
@@ -1631,7 +1639,7 @@ Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
 ### Précision GMP perturbation
 
 Formule C++ Fraktaler-3 : `bits = max(24, 24 + floor(log2(zoom * height)))`,
-**+ 64 bits de marge** (`ORBIT_PRECISION_MARGIN_BITS`, 2026-11-05) ; clamp
+**+ 112 bits de marge** (`ORBIT_PRECISION_MARGIN_BITS`, 64 jusqu'au 2026-12-26) ; clamp
 `[128, …]`. Cf. `compute_perturbation_precision_bits()` ; le champ
 utilisateur `precision_bits` sert de plancher. ⚠️ La formule F3 NUE laisse
 2-4 % de pixels FAUX sur des scènes du corpus (golden_spider, e227,
@@ -1744,7 +1752,7 @@ auto-ajustement, GUI), la boucle GMP reprend à la fin de l'orbite du cache
 au lieu de repartir de 0 — vue intérieure 1e300, sonde 76k → 304k → 1,2 M :
 10,2 → 7,6 s. Identique au bit près à une orbite fraîche (verrou
 `resumed_orbit_matches_fresh_orbit_bit_for_bit`). Périmètre : Mandelbrot non
-hybride, hors fast-path dd ≤ 96 b, sans orbite dense / compression / Brent.
+hybride, sans orbite dense / compression / Brent.
 ⚠️ La boucle GMP ne porte d'un tour à l'autre que z et dZ/dC : tout nouvel
 état porté par la boucle doit entrer dans `OrbitTail` (ou exclure la
 reprise). `FRACTALL_ORBIT_RESUME=0` (A/B).

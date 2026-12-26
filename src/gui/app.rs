@@ -1589,6 +1589,7 @@ impl FractallApp {
                                 }),
                                 approx_copies: xaos_approx,
                                 iteration_cap: pass_params.iteration_max,
+                                work: crate::fractal::work::take(),
                             }
                         });
 

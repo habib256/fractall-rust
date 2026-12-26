@@ -9,6 +9,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::fractal::work::affordable_cap;
 use crate::fractal::wisdom::{assess_iterations, IterationStats, IterationVerdict};
 
 /// Durée d'affichage d'un avis du sage dans la barre d'état.
@@ -35,6 +36,8 @@ pub struct FinalPassInfo {
     pub approx_copies: bool,
     /// `iteration_max` auquel la passe a été rendue.
     pub iteration_cap: u32,
+    /// Travail de correction exigé par la passe (`fractal::work`).
+    pub work: f64,
 }
 
 /// La passe peut-elle juger le plafond d'itérations ? Seulement une passe
@@ -121,9 +124,14 @@ pub fn decide_iterations(
         return IterAction::Keep;
     }
     let stats = IterationStats::from_iterations(iterations, info.iteration_cap);
+    let limit = affordable_cap(info.iteration_cap, info.work);
+    let affordable = |n: u32| if limit as f64 >= 1.25 * info.iteration_cap as f64 { n.min(limit) } else { 0 };
     match assess_iterations(&stats).verdict {
         IterationVerdict::Sufficient => IterAction::Keep,
-        IterationVerdict::Grow(n) if n > ctx.current_cap => {
+        // (Bord chaotique : pas de plafond dont les comptes seraient trop
+        // chers à garantir.)
+        IterationVerdict::Grow(n) if affordable(n) > ctx.current_cap => {
+            let n = affordable(n);
             if guard.try_grow(ctx.view_key) {
                 IterAction::GrowAndRender(n)
             } else {
@@ -183,6 +191,7 @@ mod tests {
             fresh_fraction: 1.0,
             approx_copies: false,
             iteration_cap: cap,
+            work: 0.0,
         }
     }
 

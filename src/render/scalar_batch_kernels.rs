@@ -9,6 +9,7 @@ use crate::fractal::bytecode::direct_simd::V;
 use crate::fractal::{FractalParams, FractalType};
 use crate::render::scalar_newton as nw;
 use crate::render::scalar_phoenix as ph;
+use crate::render::scalar_pickover::{undetermined, LOST};
 use crate::render::scalar_reliability::{
     self as sr, E_MAX, E_MAX_NL, MB_FLOOR, SIN_FLOOR, SPLIT_X, SPLIT_Y, U64,
 };
@@ -73,8 +74,8 @@ impl Ctx<'_> {
     fn stop<const L: usize>(&self, n2: V<L>) -> M<L> {
         lt(n2, k(self.b2)).not()
     }
-    fn tracked(&self, c: Complex64) -> (u32, Complex64, bool) {
-        sr::iterate_tracked(self.p, c)
+    fn tracked(&self, c: Complex64, extra: f64) -> (u32, Complex64, bool) {
+        sr::iterate_tracked_at(self.p, c, extra)
     }
 }
 
@@ -86,8 +87,8 @@ struct Magnet<'a>(Ctx<'a>, bool);
 impl<const L: usize> Kernel<L> for Magnet<'_> {
     const EACH: bool = true;
     #[inline(always)]
-    fn load(&self, s: &mut St<L>, l: usize, c: Complex64) {
-        let err = sr::pixel_error(self.0.p, c);
+    fn load(&self, s: &mut St<L>, l: usize, c: Complex64, extra: f64) {
+        let err = sr::pixel_error(self.0.p, c) + extra;
         let (z0, seed, e0, e_s) = if self.1 {
             (c, self.0.p.seed, err, 0.0)
         } else {
@@ -134,8 +135,8 @@ impl<const L: usize> Kernel<L> for Magnet<'_> {
             .or(sq_unreliable(s.n2, self.0.b2, self.0.two_r_emax_sq, e * e));
         (self.0.stop(s.n2), pole)
     }
-    fn scalar(&self, c: Complex64) -> (u32, Complex64, bool) {
-        self.0.tracked(c)
+    fn scalar(&self, c: Complex64, extra: f64) -> (u32, Complex64, bool) {
+        self.0.tracked(c, extra)
     }
 }
 
@@ -147,8 +148,8 @@ struct Sin<'a>(Ctx<'a>, bool);
 impl<const L: usize> Kernel<L> for Sin<'_> {
     const EACH: bool = true;
     #[inline(always)]
-    fn load(&self, s: &mut St<L>, l: usize, c: Complex64) {
-        let err = sr::pixel_error(self.0.p, c);
+    fn load(&self, s: &mut St<L>, l: usize, c: Complex64, extra: f64) {
+        let err = sr::pixel_error(self.0.p, c) + extra;
         let (z0, k, e0, e_k) =
             if self.1 { (c, self.0.p.seed, err, 0.0) } else { (self.0.p.seed, c, 0.0, err) };
         self.0.start(s, l, z0, e0, true);
@@ -175,8 +176,8 @@ impl<const L: usize> Kernel<L> for Sin<'_> {
         st.bad = st.bad.or(sq_unreliable(st.n2, self.0.b2, self.0.two_r_emax_sq, e * e));
         (self.0.stop(st.n2), M::NONE)
     }
-    fn scalar(&self, c: Complex64) -> (u32, Complex64, bool) {
-        self.0.tracked(c)
+    fn scalar(&self, c: Complex64, extra: f64) -> (u32, Complex64, bool) {
+        self.0.tracked(c, extra)
     }
 }
 
@@ -187,8 +188,8 @@ struct Alpha<'a>(Ctx<'a>, bool);
 impl<const L: usize> Kernel<L> for Alpha<'_> {
     const EACH: bool = false;
     #[inline(always)]
-    fn load(&self, s: &mut St<L>, l: usize, c: Complex64) {
-        let err = sr::pixel_error(self.0.p, c);
+    fn load(&self, s: &mut St<L>, l: usize, c: Complex64, extra: f64) {
+        let err = sr::pixel_error(self.0.p, c) + extra;
         let (z0, c, e0, e_c) =
             if self.1 { (c, self.0.p.seed, err, 0.0) } else { (self.0.p.seed, c, 0.0, err) };
         self.0.start(s, l, z0, e0, e0 > 0.0);
@@ -223,8 +224,8 @@ impl<const L: usize> Kernel<L> for Alpha<'_> {
         s.bad = s.bad.or(sq_unreliable(s.n2, self.0.b2, self.0.two_r_emax_sq, g));
         (self.0.stop(s.n2), M::NONE)
     }
-    fn scalar(&self, c: Complex64) -> (u32, Complex64, bool) {
-        self.0.tracked(c)
+    fn scalar(&self, c: Complex64, extra: f64) -> (u32, Complex64, bool) {
+        self.0.tracked(c, extra)
     }
 }
 
@@ -235,11 +236,11 @@ struct Bulb<'a>(Ctx<'a>);
 impl<const L: usize> Kernel<L> for Bulb<'_> {
     const EACH: bool = false;
     #[inline(always)]
-    fn load(&self, s: &mut St<L>, l: usize, c: Complex64) {
+    fn load(&self, s: &mut St<L>, l: usize, c: Complex64, extra: f64) {
         self.0.start(s, l, self.0.p.seed, 0.0, false);
         s.p[0].0[l] = c.re;
         s.p[1].0[l] = c.im;
-        s.p[2].0[l] = sr::pixel_error(self.0.p, c);
+        s.p[2].0[l] = sr::pixel_error(self.0.p, c) + extra;
     }
     #[inline(always)]
     fn step(&self, s: &mut St<L>) -> (M<L>, M<L>) {
@@ -262,8 +263,8 @@ impl<const L: usize> Kernel<L> for Bulb<'_> {
         s.bad = s.bad.or(sq_unreliable(s.n2, self.0.b2, self.0.two_r_emax_sq, g));
         (self.0.stop(s.n2), M::NONE)
     }
-    fn scalar(&self, c: Complex64) -> (u32, Complex64, bool) {
-        self.0.tracked(c)
+    fn scalar(&self, c: Complex64, extra: f64) -> (u32, Complex64, bool) {
+        self.0.tracked(c, extra)
     }
 }
 
@@ -274,8 +275,8 @@ struct Barnsley<'a>(Ctx<'a>, bool);
 impl<const L: usize> Kernel<L> for Barnsley<'_> {
     const EACH: bool = false;
     #[inline(always)]
-    fn load(&self, s: &mut St<L>, l: usize, z: Complex64) {
-        let err = sr::pixel_error(self.0.p, z);
+    fn load(&self, s: &mut St<L>, l: usize, z: Complex64, extra: f64) {
+        let err = sr::pixel_error(self.0.p, z) + extra;
         let (c, e_c) = if self.1 { (self.0.p.seed, 0.0) } else { (z, err) };
         self.0.start(s, l, z, err, true);
         s.p[0].0[l] = c.re;
@@ -303,8 +304,8 @@ impl<const L: usize> Kernel<L> for Barnsley<'_> {
         s.bad = s.bad.or(crossed).or(ring).or(lt(e, k(E_MAX)).not());
         (self.0.stop(s.n2), M::NONE)
     }
-    fn scalar(&self, c: Complex64) -> (u32, Complex64, bool) {
-        self.0.tracked(c)
+    fn scalar(&self, c: Complex64, extra: f64) -> (u32, Complex64, bool) {
+        self.0.tracked(c, extra)
     }
 }
 
@@ -315,8 +316,8 @@ struct Multibrot<'a>(Ctx<'a>, bool);
 impl<const L: usize> Kernel<L> for Multibrot<'_> {
     const EACH: bool = true;
     #[inline(always)]
-    fn load(&self, s: &mut St<L>, l: usize, zp: Complex64) {
-        let err = sr::pixel_error(self.0.p, zp);
+    fn load(&self, s: &mut St<L>, l: usize, zp: Complex64, extra: f64) {
+        let err = sr::pixel_error(self.0.p, zp) + extra;
         let (z0, c, e0, e_c) =
             if self.1 { (zp, self.0.p.seed, err, 0.0) } else { (self.0.p.seed, zp, 0.0, err) };
         self.0.start(s, l, z0, e0, true);
@@ -368,8 +369,8 @@ impl<const L: usize> Kernel<L> for Multibrot<'_> {
         s.bad = s.bad.or(sq_unreliable(s.n2, self.0.b2, self.0.two_r_emax_sq, e * e));
         (self.0.stop(s.n2), special)
     }
-    fn scalar(&self, c: Complex64) -> (u32, Complex64, bool) {
-        self.0.tracked(c)
+    fn scalar(&self, c: Complex64, extra: f64) -> (u32, Complex64, bool) {
+        self.0.tracked(c, extra)
     }
 }
 
@@ -382,8 +383,8 @@ impl<const L: usize> Kernel<L> for Phoenix<'_> {
     const EACH: bool = false;
     const HAS_Y: bool = true;
     #[inline(always)]
-    fn load(&self, s: &mut St<L>, l: usize, c: Complex64) {
-        let e0 = sr::pixel_error(self.0.p, c);
+    fn load(&self, s: &mut St<L>, l: usize, c: Complex64, extra: f64) {
+        let e0 = sr::pixel_error(self.0.p, c) + extra;
         self.0.start(s, l, c, e0, true);
         s.e.0[l] = e0 * e0;
     }
@@ -429,17 +430,12 @@ impl<const L: usize> Kernel<L> for Phoenix<'_> {
         let bad = s.bad.0[l] != 0 || !(s.x[4].0[l] < E_MAX_NL * E_MAX_NL) || s.e.0[l].is_nan();
         (i, bad)
     }
-    fn scalar(&self, c: Complex64) -> (u32, Complex64, bool) {
-        self.0.tracked(c)
+    fn scalar(&self, c: Complex64, extra: f64) -> (u32, Complex64, bool) {
+        self.0.tracked(c, extra)
     }
 }
 
 /// `iterations::iterate_point` d'un type non suivi.
-fn untracked(p: &FractalParams, c: Complex64) -> (u32, Complex64, bool) {
-    let r = crate::fractal::iterations::iterate_point(p, c);
-    (r.iteration, r.z, false)
-}
-
 /// `iterations::nova` (p = 3). `p` = le pixel.
 #[derive(Clone, Copy)]
 struct Nova<'a>(&'a FractalParams);
@@ -449,14 +445,14 @@ impl<const L: usize> Kernel<L> for Nova<'_> {
     const COUNTS_EXIT: bool = false;
     const TESTS_START: bool = false;
     #[inline(always)]
-    fn load(&self, s: &mut St<L>, l: usize, c: Complex64) {
+    fn load(&self, s: &mut St<L>, l: usize, c: Complex64, extra: f64) {
         s.zr.0[l] = 1.0;
         s.zi.0[l] = 0.0;
         s.n2.0[l] = 1.0;
         s.e.0[l] = 0.0;
         s.p[0].0[l] = c.re;
         s.p[1].0[l] = c.im;
-        s.p[2].0[l] = sr::pixel_error(self.0, c);
+        s.p[2].0[l] = sr::pixel_error(self.0, c) + extra;
     }
     #[inline(always)]
     fn step(&self, s: &mut St<L>) -> (M<L>, M<L>) {
@@ -505,8 +501,8 @@ impl<const L: usize> Kernel<L> for Nova<'_> {
         s.n2 = n2;
         (converged.or(lt(k(self.0.bailout * self.0.bailout), n2)), flat)
     }
-    fn scalar(&self, c: Complex64) -> (u32, Complex64, bool) {
-        sr::iterate_tracked(self.0, c)
+    fn scalar(&self, c: Complex64, extra: f64) -> (u32, Complex64, bool) {
+        sr::iterate_tracked_at(self.0, c, extra)
     }
 }
 
@@ -517,54 +513,67 @@ struct Pickover<'a>(&'a FractalParams, f64);
 impl<const L: usize> Kernel<L> for Pickover<'_> {
     const EACH: bool = false;
     #[inline(always)]
-    fn load(&self, s: &mut St<L>, l: usize, c: Complex64) {
+    fn load(&self, s: &mut St<L>, l: usize, c: Complex64, extra: f64) {
         s.zr.0[l] = self.0.seed.re;
         s.zi.0[l] = self.0.seed.im;
         s.n2.0[l] = self.0.seed.norm_sqr();
+        s.e.0[l] = 0.0;
         s.p[0].0[l] = c.re;
         s.p[1].0[l] = c.im;
-        s.x[0].0[l] = 1e10;
+        s.p[2].0[l] = (sr::pixel_error(self.0, c) + extra) + 2.0 * U64 * (c.re.abs() + c.im.abs());
+        for x in &mut s.x[..3] {
+            x.0[l] = 1e10;
+        }
     }
     #[inline(always)]
     fn step(&self, s: &mut St<L>) -> (M<L>, M<L>) {
         let (qr, qi) = csqr(s.zr, s.zi);
         s.zr = qr + s.p[0];
         s.zi = qi + s.p[1];
+        let e = s.e * (k(2.0) * s.n2.sqrt() + s.e) + (k(2.0 * U64) * s.n2 + s.p[2]);
+        s.e = e;
         s.n2 = norm2(s.zr, s.zi);
         // Une composante NaN : `f64::min` rend l'autre — l'ordre des deux
         // sélections fait de même sur les seules sorties non finies.
-        let (a, b, m) = (s.zr.abs(), s.zi.abs(), s.x[0]);
-        let m = select(lt(a, m), a, m);
-        s.x[0] = select(lt(b, m), b, m);
+        let (a, b) = (s.zr.abs(), s.zi.abs());
+        let min = |x: V<L>, m: V<L>| select(lt(x, m), x, m);
+        s.x[0] = min(b, min(a, s.x[0]));
+        let t = min(a, b);
+        s.x[1] = min(t - e, s.x[1]);
+        s.x[2] = min(t + e, s.x[2]);
+        let near = lt(e * (k(2.0 * self.0.bailout) + e), (s.n2 - k(self.1)).abs()).not();
+        s.bad = s.bad.or(lt(e, k(LOST)).not()).or(near);
         (lt(s.n2, k(self.1)).not(), M::NONE)
     }
     #[inline(always)]
     fn finish(&self, s: &St<L>, l: usize, _i: u32) -> (u32, bool) {
-        (crate::fractal::iterations::pickover_value(s.x[0].0[l], self.0.iteration_max), false)
+        let n = self.0.iteration_max;
+        let bad = s.bad.0[l] != 0 || undetermined(s.x[1].0[l], s.x[2].0[l], n);
+        (crate::fractal::iterations::pickover_value(s.x[0].0[l], n), bad)
     }
-    fn scalar(&self, c: Complex64) -> (u32, Complex64, bool) {
-        untracked(self.0, c)
+    fn scalar(&self, c: Complex64, extra: f64) -> (u32, Complex64, bool) {
+        sr::iterate_tracked_at(self.0, c, extra)
     }
 }
 
-pub(super) fn dispatch(p: &FractalParams, points: &[Complex64], out: &mut [(u32, Complex64, bool)]) {
+pub(super) fn dispatch(p: &FractalParams, pts: (&[Complex64], &[f64]), out: &mut [(u32, Complex64, bool)]) {
     let r = p.bailout;
     let c = Ctx { p, b2: r * r, two_r_emax_sq: (2.0 * r + E_MAX_NL) * (2.0 * r + E_MAX_NL) };
     match p.fractal_type {
-        FractalType::MagnetJulia => run(Magnet(c, true), points, p, out),
-        FractalType::MagnetMandelbrot => run(Magnet(c, false), points, p, out),
-        FractalType::AlphaMandelbrot => run(Alpha(c, false), points, p, out),
-        FractalType::AlphaMandelbrotJulia => run(Alpha(c, true), points, p, out),
-        FractalType::MandelbrotSin => run(Sin(c, false), points, p, out),
-        FractalType::JuliaSin => run(Sin(c, true), points, p, out),
-        FractalType::Mandelbulb => run(Bulb(c), points, p, out),
-        FractalType::BarnsleyJulia => run(Barnsley(c, true), points, p, out),
-        FractalType::BarnsleyMandelbrot => run(Barnsley(c, false), points, p, out),
-        FractalType::Multibrot => run(Multibrot(c, false), points, p, out),
-        FractalType::MultibrotJulia => run(Multibrot(c, true), points, p, out),
-        FractalType::Phoenix => run(Phoenix(c), points, p, out),
-        FractalType::Nova => run(Nova(p), points, p, out),
-        FractalType::PickoverStalks => run(Pickover(p, r * r), points, p, out),
+        FractalType::MagnetJulia => run(Magnet(c, true), pts, p, out),
+        FractalType::MagnetMandelbrot => run(Magnet(c, false), pts, p, out),
+        FractalType::AlphaMandelbrot => run(Alpha(c, false), pts, p, out),
+        FractalType::AlphaMandelbrotJulia => run(Alpha(c, true), pts, p, out),
+        FractalType::MandelbrotSin => run(Sin(c, false), pts, p, out),
+        FractalType::JuliaSin => run(Sin(c, true), pts, p, out),
+        FractalType::Mandelbulb => run(Bulb(c), pts, p, out),
+        FractalType::BarnsleyJulia => run(Barnsley(c, true), pts, p, out),
+        FractalType::BarnsleyMandelbrot => run(Barnsley(c, false), pts, p, out),
+        FractalType::Multibrot => run(Multibrot(c, false), pts, p, out),
+        FractalType::MultibrotJulia => run(Multibrot(c, true), pts, p, out),
+        FractalType::Phoenix => run(Phoenix(c), pts, p, out),
+        FractalType::Nova => run(Nova(p), pts, p, out),
+        FractalType::PickoverStalks => run(Pickover(p, r * r), pts, p, out),
         other => unreachable!("{other:?} : type sans noyau par voies (`supported`)"),
     }
 }

@@ -239,6 +239,9 @@ pub trait StepObserverExp: Copy {
     /// Pas direct : `z` = `Z[m] + δ_old`, `two_z_delta` = `2·Z[m]·δ_old`.
     #[inline(always)]
     fn direct(&mut self, _z: ComplexExp, _two_z_delta: ComplexExp, _delta_old: ComplexExp) {}
+    /// Pas direct d'une phase quelconque (cf. [`StepObserver::phase`]).
+    #[inline(always)]
+    fn phase(&mut self, _shape: &PhaseShape, _z: ComplexExp, _delta_old: ComplexExp) {}
     /// Saut BLA accepté `δ' = A·δ + B·dc` de `l` itérations (matrices et
     /// opérandes bruts : la boucle de production ne calcule rien de plus pour
     /// l'observateur nul).
@@ -279,6 +282,12 @@ impl ShadowTrackerExp {
             dc_l1: l1_exp(dc),
             bla_epsilon,
         }
+    }
+
+    /// Erreur d'arrondi du δ de départ (Julia : δ₀ = pixel − centre).
+    pub fn with_start(mut self, delta0: ComplexExp) -> Self {
+        self.err = l1_exp(delta0) * GAMMA;
+        self
     }
 
     /// Borne finale saturée en f32 (`+∞` au-delà) — même canal et même seuil
@@ -324,6 +333,28 @@ impl StepObserverExp for ShadowTrackerExp {
         let z_abs = z.norm_sqr_fexp().sqrt();
         let local = (l1_exp(two_z_delta) + delta_old.norm_sqr_fexp() + self.dc_l1) * GAMMA;
         self.err = self.err * (z_abs * 2.0 + self.err) + local;
+        self.saturate();
+    }
+
+    /// Même borne que [`ShadowTracker::phase`].
+    #[inline(always)]
+    fn phase(&mut self, shape: &PhaseShape, z: ComplexExp, delta_old: ComplexExp) {
+        let z = z.norm_sqr_fexp().sqrt();
+        let d = delta_old.norm_sqr_fexp().sqrt();
+        let (ze, zd) = (z + self.err, z + d * 2.0);
+        let (mut lip, mut mag) = (FloatExp::from_f64(shape.scale * shape.degree as f64), d);
+        if shape.degree == 2 {
+            lip = (z + ze) * shape.scale;
+            mag = mag * zd * 2.0;
+        } else {
+            for _ in 1..shape.degree {
+                lip = lip * ze;
+                mag = mag * zd;
+            }
+            mag = mag * shape.degree as f64;
+        }
+        let gamma = GAMMA * shape.products as f64;
+        self.err = self.err * lip + mag * (gamma * shape.scale) + self.dc_l1 * GAMMA;
         self.saturate();
     }
 

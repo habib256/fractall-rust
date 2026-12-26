@@ -28,6 +28,7 @@ pub mod pixel_loop;
 pub mod pixel_loop_dd;
 pub mod pixel_loop_qd;
 pub mod pixel_loop_exp;
+pub mod pixel_loop_exp_family;
 pub mod pixel_loop_gmp;
 pub mod pixel_loop_scaled;
 pub mod reliability;

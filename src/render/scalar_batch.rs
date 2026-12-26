@@ -91,7 +91,8 @@ trait Kernel<const L: usize>: Copy {
     /// La boucle teste-t-elle `|z| < R` avant le premier pas ?
     const TESTS_START: bool = true;
     /// Charge le pixel `c` dans la voie `l` (`y`, `x`, `bad` déjà à zéro).
-    fn load(&self, s: &mut St<L>, l: usize, c: Complex64);
+    /// `extra` : cf. `scalar_reliability::iterate_tracked_at`.
+    fn load(&self, s: &mut St<L>, l: usize, c: Complex64, extra: f64);
     /// Un pas : `(sorties, voies à refaire en scalaire)`.
     fn step(&self, s: &mut St<L>) -> (M<L>, M<L>);
     /// Valeur d'itération et drapeau du pixel sorti après `i` pas.
@@ -100,7 +101,7 @@ trait Kernel<const L: usize>: Copy {
         (i, s.bad.0[l] != 0)
     }
     /// Boucle scalaire de référence.
-    fn scalar(&self, c: Complex64) -> (u32, Complex64, bool);
+    fn scalar(&self, c: Complex64, extra: f64) -> (u32, Complex64, bool);
 }
 
 /// Itère `points` par `k`. `out` reçoit `(itérations, z, non_fiable)`.
@@ -111,6 +112,7 @@ trait Kernel<const L: usize>: Copy {
 fn drive<K: Kernel<L>, const L: usize>(
     k: K,
     points: &[Complex64],
+    extra: &[f64],
     iteration_max: u32,
     b2: f64,
     out: &mut [(u32, Complex64, bool)],
@@ -152,7 +154,7 @@ fn drive<K: Kernel<L>, const L: usize>(
                     v.0[l] = 0.0;
                 }
                 s.bad.0[l] = 0;
-                k.load(&mut s, l, c);
+                k.load(&mut s, l, c, extra.get(next).copied().unwrap_or(0.0));
                 if iteration_max == 0 || (K::TESTS_START && !(s.n2.0[l] < b2)) {
                     let (i, bad) = k.finish(&s, l, 0);
                     out[next] = (i, Complex64::new(s.zr.0[l], s.zi.0[l]), bad);
@@ -201,7 +203,7 @@ fn drive<K: Kernel<L>, const L: usize>(
             let z = Complex64::new(s.zr.0[l], s.zi.0[l]);
             let mut leave = None;
             if special.0[l] != 0 {
-                leave = Some(k.scalar(points[idx[l]]));
+                leave = Some(k.scalar(points[idx[l]], extra.get(idx[l]).copied().unwrap_or(0.0)));
             } else if stop.0[l] != 0 {
                 let (i, bad) = k.finish(&s, l, it[l] - (!K::COUNTS_EXIT) as u32);
                 leave = Some((i, z, bad));
@@ -245,21 +247,22 @@ fn drive<K: Kernel<L>, const L: usize>(
 fn drive_avx2<K: Kernel<L>, const L: usize>(
     k: K,
     points: &[Complex64],
+    extra: &[f64],
     iteration_max: u32,
     b2: f64,
     out: &mut [(u32, Complex64, bool)],
 ) {
-    drive::<K, L>(k, points, iteration_max, b2, out)
+    drive::<K, L>(k, points, extra, iteration_max, b2, out)
 }
 
-fn run<K: Kernel<LANES>>(k: K, points: &[Complex64], p: &FractalParams, out: &mut [(u32, Complex64, bool)]) {
+fn run<K: Kernel<LANES>>(k: K, (points, extra): (&[Complex64], &[f64]), p: &FractalParams, out: &mut [(u32, Complex64, bool)]) {
     let b2 = p.bailout * p.bailout;
     #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
     if crate::fractal::eft::avx2_fma_dispatch() {
         // SAFETY : `avx2` et `fma` présents (détection `cpuid`, lue une fois).
-        return unsafe { drive_avx2::<K, LANES>(k, points, p.iteration_max, b2, out) };
+        return unsafe { drive_avx2::<K, LANES>(k, points, extra, p.iteration_max, b2, out) };
     }
-    drive::<K, LANES>(k, points, p.iteration_max, b2, out)
+    drive::<K, LANES>(k, points, extra, p.iteration_max, b2, out)
 }
 
 /// Ce rendu passe-t-il par les voies ? Mêmes conditions que la boucle
@@ -294,9 +297,11 @@ pub(crate) fn supported(params: &FractalParams) -> bool {
 /// Itère `points` ([`supported`] doit être vrai) : `(itérations, z, non
 /// fiable)` par point, identiques à `scalar_reliability::iterate_tracked`
 /// (types suivis) ou `iterations::iterate_point` (Pickover).
-pub(crate) fn iterate(params: &FractalParams, points: &[Complex64]) -> Vec<(u32, Complex64, bool)> {
+/// `extra` (vide : aucune) : erreur de chaque point au-delà de l'arrondi du
+/// pixel.
+pub(crate) fn iterate(params: &FractalParams, points: &[Complex64], extra: &[f64]) -> Vec<(u32, Complex64, bool)> {
     let mut out = vec![(0u32, Complex64::new(0.0, 0.0), false); points.len()];
-    kernels::dispatch(params, points, &mut out);
+    kernels::dispatch(params, (points, extra), &mut out);
     out
 }
 

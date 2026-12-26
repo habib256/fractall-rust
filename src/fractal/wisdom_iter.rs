@@ -60,6 +60,7 @@ use std::time::{Duration, Instant};
 use crate::fractal::perturbation::{compute_perturbation_precision_bits, log2_zoom, ReferenceOrbitCache};
 use crate::fractal::types::{FractalParams, FractalType, OutColoringMode};
 use crate::fractal::wisdom::{select_algorithm, Algorithm, Device};
+use crate::fractal::work;
 use crate::fractal::xaos::{build_refine_map, params_fingerprint, view_strings, XaosMap, XaosSourceFrame};
 use crate::render::{render_request, RenderRequest};
 use num_complex::Complex64;
@@ -600,6 +601,8 @@ pub struct AutoIterResult {
     pub ceiling_hit: bool,
     /// Aucun pixel ne s'est évadé, même après croissance (vue intérieure).
     pub no_escape: bool,
+    /// Plafond limité par le travail qu'exige l'exactitude (bord chaotique).
+    pub work_limited: bool,
     /// Journal des tours (plafond, durée, pixels plafonnés / recalculés) :
     /// diagnostic (`FRACTALL_AUTO_ITER_DEBUG=1`) et verrous du TRAVAIL de
     /// la sonde (le temps mural est trop bruité pour en juger).
@@ -639,6 +642,9 @@ impl AutoIterResult {
         }
         if self.no_escape {
             s.push_str(", no pixel escaped: interior view");
+        }
+        if self.work_limited {
+            s.push_str(", chaotic edge: more would be too costly to compute exactly");
         }
         s.push(')');
         s
@@ -773,6 +779,7 @@ pub fn auto_iterations_with(
     let first_cap = cap;
     let mut no_escape_growths = 0u32;
     let mut rounds = 0u32;
+    let mut needed = 0.0f64;
     let mut round_log: Vec<ProbeRound> = Vec::new();
     // Buffers du tour précédent et son plafond (sonde incrémentale).
     let mut previous: Option<(Arc<Vec<u32>>, Arc<Vec<Complex64>>, u32)> = None;
@@ -791,6 +798,11 @@ pub fn auto_iterations_with(
             request = request.with_xaos(map);
         }
         let out = render_request(request, orbit_cache).ok_or(AutoIterError::Cancelled)?;
+        // Travail de correction, ramené à l'image entière : un tour
+        // incrémental ne mesure que ses pixels, d'où le maximum.
+        let scale = (params.width as f64 * params.height as f64) / (w as f64 * h as f64);
+        needed = needed.max(work::take() * scale);
+        let affordable = work::affordable_cap(cap, needed);
         if cancel.load(Ordering::Relaxed) {
             return Err(AutoIterError::Cancelled);
         }
@@ -830,6 +842,7 @@ pub fn auto_iterations_with(
             predicted_change: pred,
             ceiling_hit,
             no_escape,
+            work_limited: false,
             round_log: log.clone(),
         };
 
@@ -865,6 +878,13 @@ pub fn auto_iterations_with(
         if advice.heavy_tail && rounds >= 2 && advice.predicted_change <= GROW_THRESHOLD {
             return Ok(finish(cap, false, false, advice.predicted_change));
         }
+        // Bord chaotique : des comptes plus longs seraient hors budget, donc
+        // faux. Mieux vaut un plafond dont tous les comptes sont garantis.
+        if (affordable as f64) < 1.25 * cap as f64 {
+            let chosen = affordable.clamp(MIN_ITERATIONS, cap);
+            let result = finish(chosen, false, false, predicted_change(&stats, chosen));
+            return Ok(AutoIterResult { work_limited: true, ..result });
+        }
         if last_round {
             return Ok(finish(cap, cap >= ceiling, false, advice.predicted_change));
         }
@@ -873,7 +893,7 @@ pub fn auto_iterations_with(
         if advice.heavy_tail {
             next = next.min(cap.saturating_mul(HEAVY_TAIL_GROWTH));
         }
-        cap = next.min(ceiling);
+        cap = next.min(ceiling).min(affordable);
     }
 }
 
