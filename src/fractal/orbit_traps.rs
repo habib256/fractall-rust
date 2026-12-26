@@ -47,30 +47,42 @@ impl OrbitTrapType {
 /// écrasait la moyenne, et l'image se réduisait au compte d'itérations.
 pub(crate) const WINGS_RADIUS_SQR: f64 = 4.0;
 
-/// `sinh²(x) = t·P(t)`, `t = x²` (série `2^(2k−1)·t^k/(2k)!`, degré décroissant) :
-/// erreur absolue < 1e-12 sur le disque Wings, sans appel de bibliothèque.
-pub(crate) const WINGS_SINH2: [f64; 14] = [
-    4.40219281491167e-22,
-    8.320144420183056e-20,
-    1.3520234682797467e-17,
-    1.8657923862260506e-15,
-    2.1549902060910883e-13,
-    2.0472406957865337e-11,
-    1.5661391322766984e-09,
-    9.39683479366019e-08,
-    4.275559831115387e-06,
-    0.00014109347442680775,
-    0.0031746031746031746,
-    0.044444444444444446,
-    0.3333333333333333,
+/// `sinh²(x) = t·P(t)`, `t = x²` (série `2^(2k−1)·t^k/(2k)!`) : erreur < 3e-10 sur
+/// le disque Wings (valeurs jusqu'à 13). Par paires : évaluée à la file, la série
+/// coûtait autant que l'orbite.
+const WINGS_SINH2: [f64; 11] = [
     1.0,
+    0.3333333333333333,
+    0.044444444444444446,
+    0.0031746031746031746,
+    0.00014109347442680775,
+    4.275559831115387e-06,
+    9.39683479366019e-08,
+    1.5661391322766984e-09,
+    2.0472406957865337e-11,
+    2.1549902060910883e-13,
+    1.8657923862260506e-15,
 ];
+
+/// `sinh²(x)` d'après `t = x²`, sur un flottant ou des voies (mêmes bits).
+#[inline(always)]
+pub(crate) fn wings_sinh2<T>(t: T, k: impl Fn(f64) -> T) -> T
+where
+    T: Copy + std::ops::Add<Output = T> + std::ops::Mul<Output = T>,
+{
+    let c = |i: usize| k(WINGS_SINH2[i]);
+    let pair = |i: usize| c(i) + c(i + 1) * t;
+    let t2 = t * t;
+    let t4 = t2 * t2;
+    let low = (pair(0) + pair(2) * t2) + (pair(4) + pair(6) * t2) * t4;
+    (low + (pair(8) + c(10) * t2) * (t4 * t4)) * t
+}
 
 fn wings_term(z: Complex64) -> Option<f64> {
     if z.norm_sqr() > WINGS_RADIUS_SQR || !z.is_finite() {
         return None;
     }
-    let sinh2 = |x: f64| WINGS_SINH2.iter().fold(0.0, |p, c| p * (x * x) + c) * (x * x);
+    let sinh2 = |x: f64| wings_sinh2(x * x, |c| c);
     Some((sinh2(z.re) + sinh2(z.im)).sqrt())
 }
 

@@ -152,13 +152,15 @@ fn distance_matches_the_gradient_of_the_smooth_count() {
 /// pas pour les pièges) contre l'itération directe en quad-double.
 #[test]
 fn deep_channels_match_direct_iteration() {
-    for (ft, x, y, zoom) in [
+    for (ft, x, y, zoom, cap) in [
         // Misiurewicz (c = i), bord de Julia, bord de Burning Ship.
-        (FractalType::Mandelbrot, "0", "1", 1e20),
-        (FractalType::Julia, "1.42279534109440317773666336881783446850630340e-1", "5.17774645170123477959332321568757233266599329e-1", 1e15),
-        (FractalType::BurningShip, "-0.1472730050513292597407604032", "0.2040116744315017501377189468", 1e18),
+        (FractalType::Mandelbrot, "0", "1", 1e20, 3000),
+        // Orbites longues : sauts BLA et rebases.
+        (FractalType::Mandelbrot, "-0.743643887037158704752191506114774", "0.131825904205311970493132056385139", 1e16, 20_000),
+        (FractalType::Julia, "1.42279534109440317773666336881783446850630340e-1", "5.17774645170123477959332321568757233266599329e-1", 1e15, 3000),
+        (FractalType::BurningShip, "-0.1472730050513292597407604032", "0.2040116744315017501377189468", 1e18, 3000),
     ] {
-        let mut p = view(ft, 40, 25, x, y, zoom, 3000);
+        let mut p = view(ft, 40, 25, x, y, zoom, cap);
         if ft == FractalType::Julia {
             p.seed = Complex64::new(-0.8, 0.156);
         }
@@ -182,4 +184,34 @@ fn deep_channels_match_direct_iteration() {
             assert!(seen > 200, "{ft:?}: {seen}");
         }
     }
+}
+
+/// Accueil Burning Ship : des orbites chaotiques s'y évadent au millième pas. Un
+/// rejeu trop peu précis suit une AUTRE orbite, et rend un autre piège.
+#[test]
+fn chaotic_replays_follow_the_rendered_orbit() {
+    let mut p = default_params_for_type(FractalType::BurningShip, 240, 135);
+    p.iteration_max = 3000;
+    let p = with_channels(&p, TRAPS[2]);
+    let out = render(&p);
+    let formula = formula_for_params(&p).unwrap();
+    // (Un centre à 256 bits arrondirait le point : une autre orbite.)
+    let prec = 6000;
+    let (cx, cy) = (rug::Float::with_val(prec, p.center_x), rug::Float::with_val(prec, p.center_y));
+    let long: Vec<usize> =
+        (0..out.iterations.len()).filter(|&i| (500..p.iteration_max).contains(&out.iterations[i])).collect();
+    assert!(long.len() > 20, "{}", long.len());
+    let wrong = long.par_iter().filter(|&&i| {
+        let (re, im) = direct_point(&p, &cx, &cy, &DcGmpContext::new(&p, prec), i, 240);
+        let c = rug::Complex::with_val(prec, (re, im));
+        let mut state = GmpInterpState::new(prec, rug::Complex::with_val(prec, (0, 0)));
+        let mut trap = f64::INFINITY;
+        for _ in 0..out.iterations[i] {
+            state.step(&formula, &c);
+            trap = trap.min(state.z.real().to_f64().abs()).min(state.z.imag().to_f64().abs());
+        }
+        (trap - out.orbits[i].as_ref().unwrap().min_distance).abs() > 1e-3 * trap
+    });
+    let wrong = wrong.count();
+    assert!(wrong == 0, "{wrong} / {}", long.len());
 }

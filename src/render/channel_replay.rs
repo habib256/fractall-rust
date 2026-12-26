@@ -9,7 +9,7 @@ use num_complex::Complex64;
 
 use crate::fractal::bytecode::direct_simd::{LaneNum, V};
 use crate::fractal::bytecode::{Op, Phase};
-use crate::fractal::orbit_traps::{OrbitTrapType, WINGS_RADIUS_SQR, WINGS_SINH2};
+use crate::fractal::orbit_traps::{wings_sinh2, OrbitTrapType, WINGS_RADIUS_SQR};
 
 /// Voies du rejeu.
 pub(super) const LANES: usize = 8;
@@ -182,13 +182,7 @@ impl<const L: usize, const D: u8, const T: bool> Acc<L, D, T> {
         }
         // Wings : moyenne de √(sinh²x + sinh²y) sur les points du disque |z| ≤ 2.
         let (x2, y2) = (x * x, y * y);
-        let sinh2 = |t: V<L>| {
-            let mut p = V::splat(WINGS_SINH2[0]);
-            for &c in &WINGS_SINH2[1..] {
-                p = p * t + V::splat(c);
-            }
-            p * t
-        };
+        let sinh2 = |t: V<L>| wings_sinh2(t, V::splat);
         let inside = (x2 + y2).map(|n| if n <= WINGS_RADIUS_SQR { 1.0 } else { 0.0 });
         let s = (sinh2(x2) + sinh2(y2)).sqrt().zip(inside, |s, i| if i != 0.0 { s } else { 0.0 });
         self.wsum = self.wsum + s;

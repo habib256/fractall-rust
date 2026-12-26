@@ -748,6 +748,17 @@ impl F64LanesFrame {
     }
 }
 
+/// Donne à `f` la table BLA f64 d'un rendu `z² + c` (`None` : pas de table).
+/// À appeler hors de toute tâche rayon : elle peut être à bâtir.
+pub(crate) fn with_square_table<R>(
+    params: &FractalParams,
+    ref_orbit: &ReferenceOrbit,
+    f: impl FnOnce(Option<&BlaTableUnified>) -> R,
+) -> R {
+    let entry = get_or_build_bla_entry(params, ref_orbit, bla_c_norm(params), None);
+    f(entry.as_ref().and_then(|e| e.tables.first()))
+}
+
 /// `FRACTALL_F64_LANES=0` : boucle mono-pixel (mêmes bits).
 fn f64_lanes_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

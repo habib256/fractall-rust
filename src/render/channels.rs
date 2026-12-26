@@ -18,11 +18,14 @@ use std::sync::Arc;
 use num_complex::Complex64;
 use rayon::prelude::*;
 
+use super::channel_perturb::Reference;
 use super::channel_replay::{conformal, replay_dd, replay_f64, replay_qd, Acc, Orbit, Replayed, Want};
 use super::output::RenderOutput;
 use super::std_reliability::GmpPointContext;
 use crate::fractal::bytecode::delta_form::DeltaState;
 use crate::fractal::bytecode::interp_gmp::GmpInterpState;
+use crate::fractal::bytecode::pixel_loop_scaled::is_plain_mandelbrot;
+use crate::fractal::perturbation::delta::with_square_table;
 use crate::fractal::bytecode::{direct_dd, formula_for_params, Formula};
 use crate::fractal::orbit_traps::OrbitData;
 use crate::fractal::perturbation::dd::DoubleDouble;
@@ -99,20 +102,35 @@ pub(crate) fn fill(
 
     let mut left: Vec<usize> = (0..n).filter(|&i| pass.out.iterations[i] < params.iteration_max).collect();
     let mut stages = [0usize; 6];
+    let mut times = [0f64; 4];
+    let mut lap = std::time::Instant::now();
+    let mut mark = |k: usize| {
+        times[k] = lap.elapsed().as_secs_f64();
+        lap = std::time::Instant::now();
+    };
     if effective_pixel_size(params) > 1e-15 {
         left = pass.f64_stage(&formula, left);
         stages[0] = left.len();
+        mark(0);
         if approximate {
             left = pass.recounted_stage(&formula, left);
         }
     }
     if algorithm == Algorithm::Perturbation && !left.is_empty() && !pass.cancelled() {
-        left = if want.trap.is_none() && conformal(&formula.phases) {
+        if !approximate && is_plain_mandelbrot(&formula) {
+            left = pass.lanes_stage(left, orbit_cache.as_deref());
+        }
+        // (Ce qu'ils laissent est au-delà du f64, sauf vue ou référence hors de
+        // leur domaine.)
+        left = if left.len() < n / 8 {
+            left
+        } else if want.trap.is_none() && conformal(&formula.phases) {
             pass.bla_stage(left, orbit_cache)?
         } else {
             pass.perturbed_stage(&formula, left, orbit_cache.as_deref())
         };
         stages[1] = left.len();
+        mark(1);
     }
     if !left.is_empty() && !pass.cancelled() {
         let ctx = GmpPointContext::new(pass.params);
@@ -121,21 +139,31 @@ pub(crate) fn fill(
             left = pass.direct_stage(&formula, left, &ctx, seed, direct_dd::dd_from_gmp, replay_dd, Trust::SameZ);
         }
         stages[2] = left.len();
+        mark(2);
         if direct_stage_fits(params, 212.0) && !left.is_empty() && !pass.cancelled() {
             let seed = (Qd::from_f64(params.seed.re), Qd::from_f64(params.seed.im));
             left = pass.direct_stage(&formula, left, &ctx, seed, direct_dd::qd_from_gmp, replay_qd, Trust::SameCount);
         }
         stages[3] = left.len();
-        for shift in 0..3 {
-            if left.is_empty() || pass.cancelled() {
-                break;
+        mark(3);
+        // Orbite chaotique : jusqu'à ~1 bit par pas. La précision double tant que
+        // des pixels ne s'évadent pas au pas du rendu.
+        let need = left.iter().map(|&i| pass.out.iterations[i]).max().unwrap_or(0);
+        let refused = direct_stage_fits(params, 212.0);
+        let mut prec = if refused { ctx.prec.max(512) } else { ctx.prec };
+        while !left.is_empty() && !pass.cancelled() {
+            let last = prec >= ctx.prec.saturating_add(need);
+            let before = left.len();
+            left = pass.gmp_stage(&formula, left, prec, last);
+            if crate::fractal::perturbation::perf_enabled() {
+                eprintln!("[CHANNELS-GMP] bits={prec} px={before} left={}", left.len());
             }
-            left = pass.gmp_stage(&formula, left, ctx.prec << shift, shift == 2);
+            prec = prec.saturating_mul(2);
         }
     }
     if crate::fractal::perturbation::perf_enabled() {
         eprintln!(
-            "[CHANNELS] px={n} left: f64={} perturbation={} dd={} qd={} time={:.3}s",
+            "[CHANNELS] px={n} left: f64={} perturbation={} dd={} qd={} times={times:.3?} time={:.3}s",
             stages[0],
             stages[1],
             stages[2],
@@ -250,6 +278,33 @@ impl Pass<'_> {
             })
             .collect();
         self.keep(&pixels, Some(&steps), parts.concat(), Trust::All)
+    }
+
+    /// Vue profonde, `z² + c` : perturbation f64 par voies.
+    fn lanes_stage(&mut self, pixels: Vec<usize>, cache: Option<&ReferenceOrbitCache>) -> Vec<usize> {
+        let Some(cache) = cache.filter(|_| effective_pixel_size(self.params) > 1e-280) else {
+            return pixels;
+        };
+        let p = self.params;
+        let ctx = DcGmpContext::with_reference(p, compute_perturbation_precision_bits(p), cache);
+        let width = p.width.max(1) as usize;
+        let (iterations, want) = (&self.out.iterations, self.want);
+        let replayed = with_square_table(p, &cache.orbit, |table| {
+            let r = Reference::new(&cache.orbit, table.filter(|_| want.trap.is_none()), self.julia)?;
+            Some(self.chunks(&pixels, |px| {
+                let dc = |&i: &usize| {
+                    let dc = ctx.compute_dc_ref(i % width, i / width);
+                    Complex64::new(dc.real().to_f64(), dc.imag().to_f64())
+                };
+                let dcs: Vec<_> = px.iter().map(dc).collect();
+                let steps: Vec<u32> = px.iter().map(|&i| iterations[i]).collect();
+                r.replay(&dcs, &steps, want, self.cancel)
+            }))
+        });
+        match replayed {
+            Some(replayed) => self.keep(&pixels, None, replayed, Trust::SameZ),
+            None => pixels,
+        }
     }
 
     /// Vue profonde, distance seule, formule conforme : la boucle de
@@ -395,6 +450,7 @@ impl Pass<'_> {
         let width = params.width.max(1) as usize;
         let seed = rug::Complex::with_val(prec, (params.seed.re, params.seed.im));
         let iterations = &self.out.iterations;
+        let escape = params.bailout * params.bailout;
         let one = |&i: &usize| {
             let (re, im) = direct_point(&params, &cx, &cy, &dc_ctx, i, width);
             let point = rug::Complex::with_val(prec, (re, im));
@@ -414,6 +470,10 @@ impl Pass<'_> {
                 state.step(formula, &c);
                 before = z;
                 z = f64s(&state.z);
+                // Évadée avant l'heure : pas l'orbite du rendu.
+                if !last && k + 1 < iterations[i] && z.norm_sqr() >= escape {
+                    return Replayed { z: Complex64::new(f64::NAN, f64::NAN), ..Default::default() };
+                }
                 acc.point(lane(z.re), lane(z.im), self.want.trap, true);
             }
             acc.finish(0, before, z, self.want.trap)

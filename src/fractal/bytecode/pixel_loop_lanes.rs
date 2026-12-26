@@ -44,17 +44,24 @@ impl LaneReference {
         if z.len() < 4 || orbit.cycle_period != 0 || z[0] != Complex64::new(0.0, 0.0) {
             return None;
         }
-        let mut at: Vec<[f64; 4]> = z.iter().map(|z| [z.re, z.im, -1.0, 0.0]).collect();
-        // Mêmes niveaux que `lookup` : tous ceux qui sont alignés sur l'indice.
-        for (level, nodes) in bla.levels.iter().enumerate().skip(BLA_SKIP_LEVELS) {
-            for (k, node) in nodes.iter().enumerate() {
-                if let Some(a) = at.get_mut(k << level) {
-                    a[2] = a[2].max(node.r2);
-                }
+        Some(Self { at: reach_by_index(z, Some(bla)), atom_truncated: orbit.atom_truncated })
+    }
+}
+
+/// Orbite et plus grand r² d'un saut par indice : `[re, im, r²max, 0]` (`−1` :
+/// aucun saut).
+pub(crate) fn reach_by_index(z: &[Complex64], bla: Option<&BlaTableUnified>) -> Vec<[f64; 4]> {
+    let mut at: Vec<[f64; 4]> = z.iter().map(|z| [z.re, z.im, -1.0, 0.0]).collect();
+    let levels = bla.map_or(&[][..], |b| &b.levels);
+    // Mêmes niveaux que `lookup` : tous ceux qui sont alignés sur l'indice.
+    for (level, nodes) in levels.iter().enumerate().skip(BLA_SKIP_LEVELS) {
+        for (k, node) in nodes.iter().enumerate() {
+            if let Some(a) = at.get_mut(k << level) {
+                a[2] = a[2].max(node.r2);
             }
         }
-        Some(Self { at, atom_truncated: orbit.atom_truncated })
     }
+    at
 }
 
 /// Réglages communs aux pixels d'un appel.
