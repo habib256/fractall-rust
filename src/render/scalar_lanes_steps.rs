@@ -3,7 +3,7 @@
 //! `e`, et renvoie `|z'|` par voie ; même propagation que les pas scalaires
 //! `*_dd_step` de `scalar_reliability`, en unités `N::U`.
 
-use super::{div, Exit, SinNum};
+use super::{div, exp_pm, sin_cos, Exit, SinNum, HYP_MAX_ARG};
 use crate::render::scalar_newton::{Bound, NEWTON_POLE, NOVA_CONV, NOVA_POLE};
 use crate::render::scalar_reliability::{E_MAX, MB_FLOOR, MB_SQRT_ERR};
 use crate::fractal::bytecode::direct_simd::V;
@@ -389,6 +389,96 @@ where
         let prop = if cut { 2.0 * (t * t) * st } else { 2.5 * el * t * st };
         let rnd = rho * (a * a) * a.sqrt() + u * (p_abs[l] + c_abs[l]) + e_k[l] + MB_FLOOR;
         e[l] = (prop + rnd) * (1.0 + 1e-12);
+    }
+    abs_hi(x.hi(), y.hi())
+}
+
+/// `z^d = exp(d·Log z)` par voie, `d > 0` non entier (coupure de `Log` :
+/// l'axe réel négatif), et l'erreur relative en unités `N::U`
+/// (`lane_any_power_matches_mpfr`). `Log z` = la valeur f64 `w₀` corrigée par
+/// `u = z·e^(−w₀) − 1` (~2⁻⁵¹ : `u − u²/2 + u³/3` à 2⁻²⁰⁴ près).
+/// Voie à 0 ou hors du domaine des fonctions : erreur infinie.
+#[inline(always)]
+pub(super) fn any_power<N: SinNum<L>, const L: usize>(x: N, y: N, d: f64) -> (N, N, [f64; L])
+where
+    N::Scalar: Send + Sync + 'static,
+{
+    let (xh, yh) = (x.hi(), y.hi());
+    let (mut lm, mut th, mut rho) = ([0.0; L], [0.0; L], [f64::INFINITY; L]);
+    for l in 0..L {
+        let n2 = xh.0[l] * xh.0[l] + yh.0[l] * yh.0[l];
+        if !(1e-280..1e280).contains(&n2) {
+            continue;
+        }
+        let (a, t) = (0.5 * n2.ln(), yh.0[l].atan2(xh.0[l]));
+        if a.abs() * d.max(1.0) >= HYP_MAX_ARG - 1.0 {
+            continue;
+        }
+        (lm[l], th[l]) = (a, t);
+        // e^±a : HYP_ERR sur (sh, ch), le double sur leur somme ; sin et cos.
+        let f = |a: f64, t: f64| 2.0 * N::HYP_ERR * (1.0 + a) + 2.0 * N::SIN_ERR * (1.0 + t) + 4.0;
+        let (a, t) = (a.abs(), t.abs());
+        rho[l] = d * (f(a, t) + 4.0 * (1.0 + a + t)) + f(d * a, d * t);
+    }
+    let (w0, t0) = (N::from_hi(V(lm)), N::from_hi(V(th)));
+    let (_, m) = exp_pm::<N, L>(w0);
+    let (s, c, _) = sin_cos::<N, L>(t0);
+    // z·e^(−w₀) = (x + iy)·m·(c − is).
+    let ur = x.mul(c).add_fast(y.mul(s)).mul(m).sub(N::from_hi(V::splat(1.0)));
+    let ui = y.mul(c).sub_fast(x.mul(s)).mul(m);
+    let u2r = ur.sqr().sub_fast(ui.sqr());
+    let u2i = ur.mul(ui).scale(V::splat(2.0));
+    let half = V::splat(0.5);
+    let third = N::from_hi(V::splat(1.0 / 3.0));
+    let u3r = u2r.mul(ur).sub_fast(u2i.mul(ui)).mul(third);
+    let u3i = u2r.mul(ui).add_fast(u2i.mul(ur)).mul(third);
+    let dv = N::from_hi(V::splat(d));
+    let wr = w0.add(ur.sub(u2r.scale(half)).add(u3r)).mul(dv);
+    let wi = t0.add(ui.sub(u2i.scale(half)).add(u3i)).mul(dv);
+    let (p, _) = exp_pm::<N, L>(wr);
+    let (s, c, _) = sin_cos::<N, L>(wi);
+    (p.mul(c), p.mul(s), rho)
+}
+
+/// Pas Multibrot `z' = z^d + c`, `d > 0` non entier quelconque : même
+/// propagation que `scalar_reliability::multibrot_any_dd_step`.
+#[inline(always)]
+pub(super) fn any_power_step<N: SinNum<L>, const L: usize>(
+    x: &mut N,
+    y: &mut N,
+    kx: &N,
+    ky: &N,
+    e: &mut [f64; L],
+    e_k: &[f64; L],
+    d: f64,
+) -> [f64; L]
+where
+    N::Scalar: Send + Sync + 'static,
+{
+    let u = N::U;
+    let (xh, yh) = (x.hi(), y.hi());
+    let a = abs_hi(xh, yh);
+    let c_abs = abs_hi(kx.hi(), ky.hi());
+    let (px, py, rho) = any_power::<N, L>(*x, *y, d);
+    let zero: [bool; L] = std::array::from_fn(|l| xh.0[l] == 0.0 && yh.0[l] == 0.0);
+    let z0 = N::from_hi(V::splat(0.0));
+    let (px, py) = (N::select(&zero, z0, px), N::select(&zero, z0, py));
+    let p_abs = abs_hi(px.hi(), py.hi());
+    *x = px.add_fast(*kx);
+    *y = py.add_fast(*ky);
+    for l in 0..L {
+        let el = e[l];
+        let up = a[l] * (1.0 + 1e-14);
+        let cut = yh.0[l].abs() * (1.0 - 1e-14) <= el && xh.0[l] < el + xh.0[l].abs() * 1e-14;
+        let prop = if cut {
+            2.0 * (up + el).powf(d)
+        } else if d < 1.0 {
+            el * d * (a[l] * (1.0 - 1e-13) - el).max(0.0).powf(d - 1.0)
+        } else {
+            el * d * (up + el).powf(d - 1.0)
+        };
+        let rnd = if zero[l] { 0.0 } else { rho[l] * u * p_abs[l] };
+        e[l] = (prop + rnd + u * (p_abs[l] + c_abs[l]) + e_k[l] + MB_FLOOR) * (1.0 + 1e-9);
     }
     abs_hi(x.hi(), y.hi())
 }

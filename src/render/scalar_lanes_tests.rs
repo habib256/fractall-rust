@@ -132,7 +132,7 @@ fn sin_lanes_trig_matches_mpfr_within_bounds() {
     assert!(s < 0.125 && h < 0.125, "qd : {s} {h}");
 }
 
-const ALL: [LaneKind; 9] = [
+const ALL: [LaneKind; 10] = [
     LaneKind::Newton,
     LaneKind::Nova,
     LaneKind::Sin,
@@ -142,6 +142,7 @@ const ALL: [LaneKind; 9] = [
     LaneKind::Barnsley,
     LaneKind::BarnsleyM,
     LaneKind::Multibrot,
+    LaneKind::AnyPower(2.3f64.to_bits()),
 ];
 
 /// Graine et points déterministes autour d'un bord ×2600 du type `kind`
@@ -156,6 +157,7 @@ fn edge_scene(kind: LaneKind, n: usize) -> (f64, Vec<(f64, f64)>) {
         LaneKind::Newton => (8.0, 0.8724154049002685, 0.4727265746632915),
         LaneKind::Nova => (1.0, -0.3334581113270145, -0.148941798617368),
         LaneKind::Multibrot => (0.0, -0.484954833984375, -0.594500732421875),
+        LaneKind::AnyPower(_) => (0.0, -0.44681344120842453, 0.613842607606342),
     };
     let pts = (0..n)
         .map(|i| {
@@ -307,4 +309,57 @@ fn lane_multibrot_power_matches_mpfr() {
     );
     eprintln!("z^2,5 en voies : pire erreur / borne : dd {d:.5}, td {t:.5}, qd {q:.5}");
     assert!(d < 0.125 && t < 0.125 && q < 0.125, "dd {d} td {t} qd {q}");
+}
+
+/// `z^d`, `d` quelconque, contre MPFR 700 b : l'erreur reste sous la borne du
+/// pas (composantes nulles, voisinage de la coupure et du cercle unité compris).
+#[test]
+fn lane_any_power_matches_mpfr() {
+    use rug::Complex;
+    const P: u32 = 700;
+    fn worst<N: SinNum<L>, const L: usize>(conv: impl Fn(&Float) -> N::Scalar) -> f64
+    where
+        N::Scalar: Send + Sync + 'static,
+    {
+        let mut w = 0.0f64;
+        for k in 0..1500u32 {
+            let d = [2.3, 1.2, 0.7, 4.1, 1.5, 7.9][k as usize % 6];
+            let mut x = N::splat(conv(&Float::with_val(P, 0)));
+            let mut y = x;
+            for l in 0..L {
+                let t = (k as usize * L + l) as f64;
+                let m = 10f64.powf(-6.0 + 7.4 * (t * 0.618_033_988_7).fract());
+                let th = Float::with_val(P, (t * 2.399_963).sin() * 3.141);
+                let m = if k % 7 == 0 { 1.0 } else { m };
+                let (mut a, mut b) = (Float::with_val(P, th.cos_ref()) * m, Float::with_val(P, th.sin_ref()) * m);
+                // Opérandes à 1, 2 ou toutes les composantes ; axe réel.
+                let bits = [53, 106, 700, 159][(k as usize + l) % 4];
+                a = Float::with_val(P, Float::with_val(bits, &a));
+                b = Float::with_val(P, Float::with_val(bits, &b));
+                if k % 11 == 0 {
+                    b *= 1e-20;
+                }
+                x.set_lane(l, conv(&a));
+                y.set_lane(l, conv(&b));
+            }
+            let (re, im, rho) = super::steps::any_power::<N, L>(x, y, d);
+            for l in 0..L {
+                let z = Complex::with_val(P, (lane_float::<N, L>(&x, l), lane_float::<N, L>(&y, l)));
+                let want = crate::fractal::gmp::pow_f64_mpc(&z, d, P);
+                let got = Complex::with_val(P, (lane_float::<N, L>(&re, l), lane_float::<N, L>(&im, l)));
+                let wabs = Float::with_val(P, want.abs_ref()).to_f64();
+                let err = Float::with_val(P, Complex::with_val(P, &got - &want).abs_ref()).to_f64();
+                assert!(rho[l].is_finite());
+                w = w.max(err / wabs / (rho[l] * N::U));
+            }
+        }
+        w
+    }
+    let (d, t, q) = (
+        worst::<DdV<8>, 8>(dd_from_gmp),
+        worst::<TdV<8>, 8>(td_from_gmp),
+        worst::<QdV<4>, 4>(qd_from_gmp),
+    );
+    eprintln!("z^d en voies : pire erreur / borne : dd {d:.5}, td {t:.5}, qd {q:.5}");
+    assert!(d < 0.25 && t < 0.25 && q < 0.25, "dd {d} td {t} qd {q}");
 }

@@ -47,14 +47,14 @@ use crate::fractal::perturbation::dd::DoubleDouble as Dd;
 use crate::fractal::perturbation::qd::Qd;
 use crate::fractal::{FractalParams, FractalType};
 use crate::render::scalar_qd::{step_ok, Cqd, UQ};
-use crate::render::scalar_reliability::tracked_half_power;
+use crate::render::scalar_reliability::{tracked_any_power, tracked_half_power};
 
 #[path = "scalar_lanes_num.rs"]
 mod num;
 pub(crate) use num::{div, SinNum};
 #[path = "scalar_lanes_steps.rs"]
 mod steps;
-use steps::{alpha_step, barnsley_step, newton_step, magnet_step, mandelbulb_step, multibrot_step};
+use steps::{alpha_step, any_power_step, barnsley_step, newton_step, magnet_step, mandelbulb_step, multibrot_step};
 
 const SIN_MAX_ARG: f64 = 1e9;
 const HYP_MAX_ARG: f64 = 700.0;
@@ -230,9 +230,9 @@ where
     (sj.mul(c).add_fast(cj.mul(s)), cj.mul(c).sub_fast(sj.mul(s)), ok)
 }
 
-/// `(exp a, exp −a)` par voie, `0 ≤ a < 700`.
+/// `(exp a, exp −a)` par voie, `|a| < 700`.
 #[inline(always)]
-fn exp_pm<N: SinNum<L>, const L: usize>(a: N) -> (N, N)
+pub(crate) fn exp_pm<N: SinNum<L>, const L: usize>(a: N) -> (N, N)
 where
     N::Scalar: Send + Sync + 'static,
 {
@@ -365,6 +365,7 @@ fn drive<N, const L: usize, const KIND: u8>(
     julia: bool,
     iteration_max: u32,
     bailout: f64,
+    power: f64,
 ) -> Vec<(usize, (u32, Complex64, bool))>
 where
     N: SinNum<L>,
@@ -451,6 +452,7 @@ where
             ALPHA => alpha_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
             BARNSLEY | BARNSLEY_M => barnsley_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
             MULTIBROT => multibrot_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
+            ANY_POWER => any_power_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k, power),
             NEWTON => newton_step::<N, L, false>(&mut x, &mut y, &kx, &ky, &mut e, &e_k, &mut exit),
             NOVA => newton_step::<N, L, true>(&mut x, &mut y, &kx, &ky, &mut e, &e_k, &mut exit),
             _ => mandelbulb_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
@@ -516,6 +518,8 @@ pub(crate) enum LaneKind {
     BarnsleyM,
     /// Puissance 2,5.
     Multibrot,
+    /// Puissance `d > 0` non entière quelconque (bits de `d`).
+    AnyPower(u64),
     /// `k` = le degré.
     Newton,
     Nova,
@@ -531,6 +535,7 @@ const BARNSLEY_M: u8 = 5;
 const MULTIBROT: u8 = 6;
 const NEWTON: u8 = 7;
 const NOVA: u8 = 8;
+const ANY_POWER: u8 = 9;
 
 /// [`drive`] sans aiguillage. ⚠️ UNE fonction par pas (jamais tous les pas
 /// inlinés dans une même copie : la compilation baseline en était 3× plus
@@ -543,12 +548,13 @@ fn drive_base<N, const L: usize, const KIND: u8>(
     julia: bool,
     iteration_max: u32,
     bailout: f64,
+    power: f64,
 ) -> Vec<(usize, (u32, Complex64, bool))>
 where
     N: SinNum<L>,
     N::Scalar: Send + Sync + 'static,
 {
-    drive::<N, L, KIND>(points, queue, other, julia, iteration_max, bailout)
+    drive::<N, L, KIND>(points, queue, other, julia, iteration_max, bailout, power)
 }
 
 /// [`drive`] compilée avec `avx2,fma` (binaire baseline sur CPU récent),
@@ -562,12 +568,13 @@ fn drive_avx2<N, const L: usize, const KIND: u8>(
     julia: bool,
     iteration_max: u32,
     bailout: f64,
+    power: f64,
 ) -> Vec<(usize, (u32, Complex64, bool))>
 where
     N: SinNum<L>,
     N::Scalar: Send + Sync + 'static,
 {
-    drive::<N, L, KIND>(points, queue, other, julia, iteration_max, bailout)
+    drive::<N, L, KIND>(points, queue, other, julia, iteration_max, bailout, power)
 }
 
 /// Itération tracée des points de `queue` par le pas `kind` (cf. [`drive`]).
@@ -584,9 +591,10 @@ where
     N: SinNum<L>,
     N::Scalar: Send + Sync + 'static,
 {
+    let power = if let LaneKind::AnyPower(d) = kind { f64::from_bits(d) } else { 0.0 };
     macro_rules! go {
         ($kind:expr) => {
-            drive_base::<N, L, { $kind }>(points, queue, other, julia, iteration_max, bailout)
+            drive_base::<N, L, { $kind }>(points, queue, other, julia, iteration_max, bailout, power)
         };
     }
     match kind {
@@ -597,6 +605,7 @@ where
         LaneKind::Barnsley => go!(BARNSLEY),
         LaneKind::BarnsleyM => go!(BARNSLEY_M),
         LaneKind::Multibrot => go!(MULTIBROT),
+        LaneKind::AnyPower(_) => go!(ANY_POWER),
         LaneKind::Newton => go!(NEWTON),
         LaneKind::Nova => go!(NOVA),
     }
@@ -620,10 +629,11 @@ where
     N: SinNum<L>,
     N::Scalar: Send + Sync + 'static,
 {
+    let power = if let LaneKind::AnyPower(d) = kind { f64::from_bits(d) } else { 0.0 };
     macro_rules! go {
         ($kind:expr) => {
             // SAFETY : condition de cette fonction.
-            unsafe { drive_avx2::<N, L, { $kind }>(points, queue, other, julia, iteration_max, bailout) }
+            unsafe { drive_avx2::<N, L, { $kind }>(points, queue, other, julia, iteration_max, bailout, power) }
         };
     }
     match kind {
@@ -634,6 +644,7 @@ where
         LaneKind::Barnsley => go!(BARNSLEY),
         LaneKind::BarnsleyM => go!(BARNSLEY_M),
         LaneKind::Multibrot => go!(MULTIBROT),
+        LaneKind::AnyPower(_) => go!(ANY_POWER),
         LaneKind::Newton => go!(NEWTON),
         LaneKind::Nova => go!(NOVA),
     }
@@ -674,9 +685,13 @@ pub(crate) fn kind_for(params: &FractalParams) -> Option<(LaneKind, bool, Comple
         FractalType::BarnsleyJulia => (LaneKind::Barnsley, true, params.seed),
         FractalType::BarnsleyMandelbrot => (LaneKind::BarnsleyM, true, params.seed),
         FractalType::Multibrot | FractalType::MultibrotJulia => {
-            // Seule la puissance 2,5 (défaut) a son pas en voies.
+            // Les demi-entières autres que 2,5 (défaut) restent en scalaire.
             let julia = params.fractal_type == FractalType::MultibrotJulia;
-            (tracked_half_power(params) == Some(2)).then_some((LaneKind::Multibrot, julia, params.seed))?
+            let kind = match tracked_any_power(params) {
+                Some(d) => LaneKind::AnyPower(d.to_bits()),
+                None => (tracked_half_power(params) == Some(2)).then_some(LaneKind::Multibrot)?,
+            };
+            (kind, julia, params.seed)
         }
         _ => return None,
     })

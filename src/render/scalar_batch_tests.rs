@@ -78,17 +78,17 @@ fn batch_matches_scalar_loops_bit_for_bit() {
         let (mut flagged, mut distinct) = (0usize, std::collections::BTreeSet::new());
         for (mut p, pts) in views(ft) {
             assert!(supported(&p), "{ft:?}");
-            let got = iterate(&p, &pts);
+            let got = iterate(&p, &pts, &[]);
             assert_same(&p, &pts, &got, "3000 it.");
             flagged += got.iter().filter(|g| g.2).count();
             distinct.extend(got.iter().map(|g| g.0));
             for max in [0, 1, 7, 8, 9, 100] {
                 p.iteration_max = max;
-                assert_same(&p, &pts[..400], &iterate(&p, &pts[..400]), &format!("{max} it."));
+                assert_same(&p, &pts[..400], &iterate(&p, &pts[..400], &[]), &format!("{max} it."));
             }
             p.iteration_max = 700;
             FORCE_OFF.with(|f| f.set(true));
-            let off = iterate(&p, &pts[..400]);
+            let off = iterate(&p, &pts[..400], &[]);
             assert_same(&p, &pts[..400], &off, "sans raccourci de cycle");
             FORCE_OFF.with(|f| f.set(false));
         }
@@ -119,7 +119,7 @@ fn batch_matches_scalar_loops_on_degenerate_points() {
         p.iteration_max = 200;
         for seed in [p.seed, Complex64::new(0.0, 0.0), Complex64::new(2.0, 0.0)] {
             p.seed = seed;
-            let got = iterate(&p, &pts);
+            let got = iterate(&p, &pts, &[]);
             for (&c, g) in pts.iter().zip(&got) {
                 let r = sr::iterate_tracked(&p, c);
                 // NaN : la charge utile (signe compris) n'est pas spécifiée.

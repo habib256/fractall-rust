@@ -29,6 +29,9 @@ pub(crate) struct Converged {
 pub(crate) fn step_ns(params: &FractalParams, bits: u32) -> f64 {
     let at_256 = match params.fractal_type {
         FractalType::MandelbrotSin | FractalType::JuliaSin => 15_000.0,
+        // Puissance quelconque : `pow`, `atan2`, `sin`, `cos` MPFR à chaque pas.
+        FractalType::Multibrot | FractalType::MultibrotJulia
+            if crate::render::scalar_reliability::tracked_any_power(params).is_some() => 60_000.0,
         FractalType::Multibrot | FractalType::MultibrotJulia => 1_500.0,
         FractalType::MagnetJulia
         | FractalType::MagnetMandelbrot

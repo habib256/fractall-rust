@@ -2996,7 +2996,6 @@ pub fn optimize_reference_center(
 #[cfg(test)]
 mod dd_orbit_tests {
     use super::*;
-    use crate::fractal::perturbation::dd::ComplexDDExp;
     use crate::fractal::{default_params_for_type, FractalType};
 
     /// Verrou robustesse : la pré-réservation d'orbite est bornée. `iteration_max`

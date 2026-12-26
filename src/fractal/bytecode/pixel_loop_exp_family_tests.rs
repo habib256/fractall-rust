@@ -26,7 +26,7 @@ fn view(t: FractalType, cx: f64, cy: f64, zoom: u32) -> FractalParams {
 /// f64 ; rebase Julia sur une différence perdue sous l'arrondi).
 #[test]
 fn very_deep_family_views_match_gmp() {
-    let mut julia = |zoom| {
+    let julia = |zoom| {
         let mut p = view(FractalType::Julia, 0.0, -1.0, zoom);
         p.seed = num_complex::Complex64::new(0.0, 1.0);
         p
