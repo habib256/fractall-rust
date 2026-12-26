@@ -37,9 +37,11 @@ const ROOT_WIDEST: usize = 28;
 const TARGET: Duration = Duration::from_millis(8);
 /// Pas entre deux lectures de la carte.
 const ROUND: u32 = 128;
-/// Pixels en vol au plus, et octets d'un tampon de chiffres.
+/// Pixels en vol au plus, et octets d'un tampon de chiffres. Au-delà de ~170 Mio
+/// la carte (RTX 4060 Ti, 16 Gio) tombe d'un coup à un dixième de sa vitesse :
+/// 737 000 pixels à 98 chiffres, 87 s par lots de 196 Mio, 7 s par lots de 128.
 const MAX_SLOTS: usize = 1 << 18;
-const MAX_BYTES: usize = 256 << 20;
+const MAX_BYTES: usize = 128 << 20;
 /// Travail (ns·fil) sous lequel réveiller la carte ne vaut pas la peine, la
 /// première fois puis ensuite.
 const WORTH_START: f64 = 1.2e10;
