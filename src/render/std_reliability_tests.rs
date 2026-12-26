@@ -702,6 +702,30 @@ fn hunted_edge_views_match_gmp() {
     }
 }
 
+/// Dimensions impaires : le pixel central EST la référence. Son écart est nul,
+/// sa borne d'erreur restait à 0 et il recopiait la pseudo-orbite de référence,
+/// fausse sur ces vues (672 au lieu de 662 pour la première).
+#[test]
+fn central_pixel_on_the_reference_matches_gmp() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (w, h) = (41u32, 25u32);
+    for (x, y, zoom) in [
+        ("-0.9048154639027902001911548149", "-0.6237401566088907825660170464", "1.29807421463370691e+33"),
+        ("0.004845828160340276063559058339", "-1.021697089560516852675527180", "2.02824096036516704e+31"),
+    ] {
+        let mut p = default_params_for_type(FractalType::BurningShip, w, h);
+        crate::fractal::ViewHp::from_center_and_zoom(x, y, zoom, w, h, 256).unwrap().write_to_params(&mut p);
+        p.iteration_max = 1000;
+        let out = crate::render::render_escape_time(&p);
+        let centre = (h / 2 * w + w / 2) as usize;
+        let mut q = p.clone();
+        q.engine.precision_bits = 2048;
+        let gmp = gmp_pixels(&q, &GmpPointContext::new(&q), &cancel, &[centre]).unwrap();
+        assert!(gmp[0].1 < p.iteration_max);
+        assert_eq!(out.iterations[centre], gmp[0].1, "{zoom}");
+    }
+}
+
 /// Vue profonde traversée par le cercle d'évasion : `||z| − R|` y est sous
 /// l'arrondi f64, la perturbation non corrigée décale d'une itération jusqu'à
 /// la moitié des pixels. Axe réel, `z_12 = R` résolu en GMP : la même vue vaut

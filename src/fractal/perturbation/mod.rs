@@ -804,8 +804,13 @@ fn correct_pixels_dd(
     Some(
         indices
             .iter()
-            .zip(&results)
-            .map(|(&idx, &(iteration, z_final, bound, ref_exhausted))| {
+            .zip(results.iter().zip(&dcs))
+            .map(|(&idx, (&(iteration, z_final, bound, ref_exhausted), dc))| {
+                let bound = if track_dd {
+                    bound.max(delta::dd_central_bound(params, &base.orbit, dc, iteration, z_final))
+                } else {
+                    bound
+                };
                 let status = if ref_exhausted {
                     DdFix::RefExhausted
                 } else if !(bound < runaway) {

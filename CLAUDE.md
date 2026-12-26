@@ -930,6 +930,15 @@ de pixels faux sur les bords à 5 000 itérations.
   AUTOMATIQUE des itérations s'en tient à ~20 s (`AUTO_BUDGET`).
 - ⚠️ Un pixel posé SUR le cercle d'évasion ne converge à aucune précision : tout
   doublement doit être borné (il a rempli la mémoire de la machine).
+- Pixels particuliers d'une image de dimensions IMPAIRES (invisibles en 640×360 ;
+  juger aussi en 41×25) : (1) le pixel central est la référence, son écart est nul
+  et sa borne restait à 0 — `delta::central_bound` suit pour lui l'arrondi de
+  l'orbite de référence (⚠️ la borne d'un pixel voisin ne dit rien : il quitte
+  l'orbite bien avant) ; (2) un pixel exactement SUR l'axe des branches (Barnsley,
+  `k + ½`) a une branche décidée par un zéro EXACT (`direct_fixed::on_axis`, zéro
+  vérifié en GMP). Verrous `central_pixel_on_the_reference_matches_gmp`,
+  `pixels_exactly_on_a_branch_axis_match_gmp`.
+- `--no-bytecode` n'est pas suivi : le CLI en avertit.
 - `delta::exit_undetermined` : à l'évasion, le pas de sortie ET le précédent
   doivent être du bon côté de R à leur borne près (f64, exp, multi-phase).
 - `pixel_loop_dd::overshoots` : un saut BLA qui atterrit hors du cercle est
@@ -1323,7 +1332,8 @@ chaque pixel (720p > 25 s). Newton / Nova : même carte, la dérivée exacte se 
 sur le pas déjà calculé (`F' = (d−1)·s/z`), et les trois sorties (évasion, pôle,
 convergence `|z'−z| < 1e-7`) sont jugées À CHAQUE pas contre leur erreur. Étages
 dd / td / qd en voies (`scalar_lanes_steps::newton_step`, degré dans `k`), GMP
-ensuite. Newton : degrés 2 à 64, pixel > 1e-45 (GMP au-delà). ⚠️ Le test de
+ensuite. Newton : degrés 2 à 64, pixel > 1e-45 (GMP au-delà) ; tout rayon d'évasion
+(Nova jusqu'à 1e30). ⚠️ Le test de
 convergence de Nova se forme en pleine précision dans les voies : sur les normes
 f64 une vue profonde traversée par le seuil partait ENTIÈRE au GMP. Coût 720p :
 accueils +20 à +30 ms, Newton 1e14 > 25 → 0,7 s, Nova 1e2 0,15 → 0,32 s, 1e9
@@ -1341,7 +1351,6 @@ norme f64 ne tranche pas l'évasion, `direct_fixed::side` la forme en entiers
 **Barnsley : précision du GMP final relevée (même jour)** — la carte est affine
 par morceaux, l'erreur croît d'exactement |c| par pas : un pixel sorti au pas n
 exige `n·log2|c| + 80` bits. Le GMP 256 b, non vérifié, rendait 5 à 7 % de pixels
-faux à 3000 it. (1e14, 1e20) ; `scalar_reliability::raise_barnsley_precision` les
 faux à 3000 it. (1e14, 1e20) : `long_stages` y pourvoit. Verrou
 `deep_barnsley_escalates_gmp_precision`.
 **Multibrot DEMI-entier suivi (2026-12-04)** — types 23 et 29, `d = k + ½`

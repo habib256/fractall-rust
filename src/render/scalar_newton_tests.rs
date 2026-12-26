@@ -11,6 +11,13 @@ fn tracked_newton_and_nova_are_bit_identical_to_production_loops() {
         p.seed.re = d;
         cases.push((p, format!("Newton {d}")));
     }
+    // Tout rayon est suivi : Nova l'était de 1,5 à 1e3, Newton jusqu'à 16.
+    for (k, r) in [(0, 0.5), (0, 1e10), (2, 0.5), (2, 1e10), (4, 1e6)] {
+        let (mut p, name) = cases[k].clone();
+        p.bailout = r;
+        assert!(tracked_degree(&p).is_some(), "{name} R={r}");
+        cases.push((p, format!("{name} R={r}")));
+    }
     for (mut p, name) in cases {
         for max in [1, 2, 7, 40, 301] {
             p.iteration_max = max;

@@ -1068,6 +1068,10 @@ fn resolve_params(cli: &Cli) -> Result<Resolved, CliError> {
     // Moteur d'itération bytecode (Fraktaler-3 style)
     // Activé par défaut depuis Session E. --no-bytecode pour désactiver.
     if cli.no_bytecode {
+        eprintln!(
+            "Warning: --no-bytecode is a debugging path without reliability tracking: \
+             some iteration counts may be wrong."
+        );
         params.engine.use_bytecode_engine = false;
     }
     let _ = cli.bytecode; // legacy flag, no-op (default already true)

@@ -131,28 +131,39 @@ fn fixed_maps_match_gmp() {
 }
 
 /// Colonne centrale d'une vue Barnsley centrée : `Re z = 0` exactement, pile sur
-/// la limite des deux branches. Toute borne > 0 l'y disait indécidable : ces
+/// la limite des deux branches ; rangée centrale d'un Multibrot demi-entier : pile
+/// sur la coupure de `√z`. Toute borne > 0 l'y disait indécidable : ces
 /// pixels gardaient leur valeur f64, parfois fausse, avec avertissement.
 #[test]
-fn barnsley_column_on_the_branch_axis_matches_gmp() {
-    let (w, h) = (85usize, 48usize);
-    for ty in [FractalType::BarnsleyJulia, FractalType::BarnsleyMandelbrot] {
+fn pixels_exactly_on_a_branch_axis_match_gmp() {
+    let (w, h) = (45usize, 29usize);
+    for (ty, map) in [
+        (FractalType::BarnsleyJulia, Map::Barnsley),
+        (FractalType::BarnsleyMandelbrot, Map::Barnsley),
+        (FractalType::Multibrot, Map::HalfPower(2)),
+        (FractalType::MultibrotJulia, Map::HalfPower(2)),
+    ] {
+        let cut = !matches!(map, Map::Barnsley);
         let mut p = default_params_for_type(ty, w as u32, h as u32);
-        p.iteration_max = 2500;
-        let axis: Vec<usize> = (0..h).map(|j| j * w + w / 2).collect();
-        let map = Map::Barnsley;
+        p.iteration_max = 1200;
+        let axis: Vec<usize> = if cut {
+            (h / 2 * w..h / 2 * w + w).collect()
+        } else {
+            (0..h).map(|j| j * w + w / 2).collect()
+        };
+        let probe = axis[1];
         let (kept, left) = long_stages(&p, map, axis, &AtomicBool::new(false));
         assert!(left.is_empty(), "{ty:?} : {} laissés", left.len());
         let mut q = p.clone();
         q.engine.algorithm_mode = crate::fractal::AlgorithmMode::ReferenceGmp;
         q.engine.use_gmp = true;
-        q.engine.precision_bits = 4096;
+        q.engine.precision_bits = 2048;
         let judge = crate::render::render_escape_time(&q).iterations;
         assert!(kept.iter().all(|k| k.1 == judge[k.0]), "{ty:?}");
         // À 1e-400 de l'axe, l'abscisse n'est nulle qu'une fois arrondie.
-        p.center_x_hp = Some("-1e-400".into());
-        let near = Job { params: &p, map, julia: ty == FractalType::BarnsleyJulia };
-        let r = near.fixed(13, &[w / 2], &AtomicBool::new(false));
+        *(if cut { &mut p.center_y_hp } else { &mut p.center_x_hp }) = Some("-1e-400".into());
+        let near = Job { params: &p, map, julia: matches!(ty, FractalType::BarnsleyJulia | FractalType::MultibrotJulia) };
+        let r = near.fixed(13, &[probe], &AtomicBool::new(false));
         assert!(!r[0].reliable, "{ty:?} : signe deviné");
     }
 }

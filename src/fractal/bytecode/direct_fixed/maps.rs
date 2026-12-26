@@ -81,7 +81,8 @@ fn split(v: f64) -> [i64; 3] {
 /// troncature de `s₀`.
 ///
 /// Propagation : cf. `render::scalar_reliability::multibrot_half_f64` (dérivée
-/// exacte ; disque touchant la coupure de `√` : refusé).
+/// exacte ; disque touchant la coupure de `√` : refusé, sauf un départ
+/// EXACTEMENT dessus — `on_axis`, premier pas seulement, racine `+i√|x|`).
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(super) fn half_power_step<const N: usize, V: Lanes>(
@@ -90,6 +91,7 @@ pub(super) fn half_power_step<const N: usize, V: Lanes>(
     y: &mut [V; N],
     c: (&[V; N], &[V; N]),
     e: &mut [f64; LANES],
+    on_axis: &mut [bool; LANES],
     unit: f64,
     lo: usize,
     work: &mut Work<V::Half, N>,
@@ -192,7 +194,7 @@ pub(super) fn half_power_step<const N: usize, V: Lanes>(
         if xv[l] == 0.0 && yv[l] == 0.0 && c.0[N - 1].store()[l] == 0 && e[l] == 0.0 {
             continue; // voie libre
         }
-        let cut = yv[l].abs() <= err + UNREAD && xv[l] < err + UNREAD;
+        let cut = !on_axis[l] && yv[l].abs() <= err + UNREAD && xv[l] < err + UNREAD;
         let root = a.sqrt();
         // η et δ − η, à l'échelle 2^−bits/2.
         let eta = 0.51 * rn[l] / a;
@@ -212,4 +214,5 @@ pub(super) fn half_power_step<const N: usize, V: Lanes>(
         let spread = (k as f64 + 0.5) * t.powi(k as i32 - 1) * t.sqrt();
         e[l] = (e[l] * spread + e_pow * (root + e_root * unit) + pow * e_root + 2.0 * local) * (1.0 + 1e-12);
     }
+    *on_axis = [false; LANES];
 }

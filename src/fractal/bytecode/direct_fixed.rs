@@ -830,7 +830,7 @@ fn drive<const N: usize, const MAPS: bool, V: Lanes>(job: &Job, queue: &Queue, l
     let near = |n: f64, e: f64| n * (1.0 + NORM_REL) + TAIL + e >= bailout;
 
     let phase = if let Map::Phases(p) = map { p } else { &[] };
-    // Départ exactement sur l'axe des branches de Barnsley.
+    // Départ exactement sur l'axe où la carte change de branche.
     let mut on_axis = [false; L];
     let mut c_abs = [0.0f64; L];
     let mut work = Work::new();
@@ -897,8 +897,18 @@ fn drive<const N: usize, const MAPS: bool, V: Lanes>(job: &Job, queue: &Queue, l
                     // La racine ne part pas de 0 : premier pas fait d'office.
                     let first = matches!(map, Map::HalfPower(_)) && z0.0.iter().chain(z0.1).all(|&d| d == 0);
                     let z0 = if first { c } else { z0 };
+                    // `c = z₀ = 0` exactement : point fixe des deux cartes.
+                    let nil = |v: &(&[i64], &[i64])| v.0.iter().chain(v.1).all(|&d| d == 0);
+                    if !matches!(map, Map::Phases(_)) && nil(&c) && nil(&z0) {
+                        out.push((k, res(iteration_max, 0.0, 0.0, true)));
+                        continue;
+                    }
                     it0 = first as u32;
-                    on_axis[l] = matches!(map, Map::Barnsley) && z0.0.iter().all(|&d| d == 0);
+                    on_axis[l] = match map {
+                        Map::Barnsley => z0.0.iter().all(|&d| d == 0),
+                        Map::HalfPower(_) => (first || julia) && z0.1.iter().all(|&d| d == 0),
+                        Map::Phases(_) => false,
+                    };
                     set_top(&mut x, l, z0.0, lo);
                     set_top(&mut y, l, z0.1, lo);
                 }
@@ -927,7 +937,7 @@ fn drive<const N: usize, const MAPS: bool, V: Lanes>(job: &Job, queue: &Queue, l
             Map::Barnsley => maps::barnsley_step(&mut x, &mut y, (&cx, &cy), &c_abs, &mut e, &mut on_axis, unit, lo),
             Map::HalfPower(k) => {
                 if N <= maps::MID {
-                    maps::half_power_step(k, &mut x, &mut y, (&cx, &cy), &mut e, unit, lo, &mut work, &mut scratch);
+                    maps::half_power_step(k, &mut x, &mut y, (&cx, &cy), &mut e, &mut on_axis, unit, lo, &mut work, &mut scratch);
                 }
             }
         }

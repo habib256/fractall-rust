@@ -274,13 +274,20 @@ impl Job<'_> {
         let (width, height) = (p.width.max(1) as usize, p.height.max(1) as usize);
         let point = |idx: usize| direct_point(p, &cx, &cy, &dc, idx, width);
         let digits = |v: &Float| fx::digits_of(v, w);
-        // Barnsley choisit sa branche au signe de `Re z` : une abscisse nulle une
-        // fois arrondie doit l'être vraiment (deux précisions), sinon refus.
+        // Barnsley choisit sa branche au signe de `Re z`, `√z` au signe de `Im z` :
+        // une coordonnée nulle une fois arrondie doit l'être vraiment (deux
+        // précisions), sinon refus.
         let exact = self.frame(2 * (fx::frac_bits(w) + 64));
+        let phases = matches!(self.map, Map::Phases(_));
+        let true_zero = |i: usize, d: &[i64], ordinate: bool| {
+            let point = || direct_point(p, &exact.0, &exact.1, &exact.2, i, width);
+            d.iter().any(|&d| d != 0) || if ordinate { point().1 } else { point().0 }.is_zero()
+        };
         let abscissa = |i: usize, x: &Float| {
-            let d = digits(x)?;
-            let on_axis = matches!(self.map, Map::Barnsley) && d.iter().all(|&d| d == 0);
-            (!on_axis || direct_point(p, &exact.0, &exact.1, &exact.2, i, width).0.is_zero()).then_some(d)
+            digits(x).filter(|d| phases || true_zero(i, d, false))
+        };
+        let ordinate = |i: usize, y: &Float| {
+            digits(y).filter(|d| phases || true_zero(i, d, true))
         };
         let separable = p.plane_transform == PlaneTransform::Mu && dc.rot.is_none() && dc.aa_jitter.is_none();
         // Une abscisse par colonne et une ordonnée par ligne, sinon un point
@@ -288,10 +295,10 @@ impl Job<'_> {
         let (xs, ys): (Vec<_>, Vec<_>) = if separable && pixels.len() > width + height {
             (
                 (0..width).into_par_iter().map(|i| abscissa(i, &point(i).0)).collect(),
-                (0..height).into_par_iter().map(|j| digits(&point(j * width).1)).collect(),
+                (0..height).into_par_iter().map(|j| ordinate(j * width, &point(j * width).1)).collect(),
             )
         } else {
-            pixels.par_iter().map(|&i| (i, point(i))).map(|(i, (x, y))| (abscissa(i, &x), digits(&y))).unzip()
+            pixels.par_iter().map(|&i| (i, point(i))).map(|(i, (x, y))| (abscissa(i, &x), ordinate(i, &y))).unzip()
         };
         let by_line = separable && pixels.len() > width + height;
         let at = |k: usize| if by_line { (pixels[k] % width, pixels[k] / width) } else { (k, k) };

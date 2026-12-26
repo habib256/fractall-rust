@@ -589,6 +589,7 @@ pub(crate) struct DdLanesFrame {
     z_ref: Vec<[f64; 4]>,
     entry: Arc<BlaUnifiedCacheEntry>,
     limits: crate::fractal::bytecode::pixel_loop::PixelLoopLimits,
+    params: FractalParams,
 }
 
 impl DdLanesFrame {
@@ -601,7 +602,7 @@ impl DdLanesFrame {
             return None;
         }
         let entry = get_or_build_bla_entry(params, ref_orbit, bla_c_norm(params), None)?;
-        Some(Self { z_ref: lanes::plain_orbit(&ref_orbit.z_ref_dd), entry: Arc::clone(&entry), limits })
+        Some(Self { z_ref: lanes::plain_orbit(&ref_orbit.z_ref_dd), entry: Arc::clone(&entry), limits, params: params.clone() })
     }
 
     /// Pixels de `dcs` sur le fil appelant : `(itérations, z, borne dd)`.
@@ -615,7 +616,11 @@ impl DdLanesFrame {
         use crate::fractal::bytecode::pixel_loop_dd as pdd;
         let table = self.entry.dd_table.as_ref();
         if pdd::lanes::supported(ref_orbit, dcs, &self.limits) {
-            return pdd::lanes::iterate(&self.z_ref, table, dcs, &self.limits, false);
+            let mut out = pdd::lanes::iterate(&self.z_ref, table, dcs, &self.limits, false);
+            for (r, dc) in out.iter_mut().zip(dcs) {
+                r.2 = r.2.max(dd_central_bound(&self.params, ref_orbit, dc, r.0, r.1));
+            }
+            return out;
         }
         dcs.iter()
             .map(|&dc| {
@@ -623,10 +628,24 @@ impl DdLanesFrame {
                 let (r, bound) = pdd::iterate_pixel_unified_ddexp_mandelbrot_tracked(
                     ref_orbit, table, dc, zero, self.limits, true,
                 );
-                (r.iteration, r.z_final, bound)
+                (r.iteration, r.z_final, bound.max(dd_central_bound(&self.params, ref_orbit, &dc, r.iteration, r.z_final)))
             })
             .collect()
     }
+}
+
+/// Tier dd : [`central_bound`] pour un `dc` nul, 0 sinon.
+pub(crate) fn dd_central_bound(
+    params: &FractalParams,
+    ref_orbit: &ReferenceOrbit,
+    dc: &crate::fractal::perturbation::dd::ComplexDDExp,
+    iteration: u32,
+    z_final: Complex64,
+) -> f32 {
+    if dc.re.mantissa.hi != 0.0 || dc.im.mantissa.hi != 0.0 {
+        return 0.0;
+    }
+    central_bound(params, ref_orbit, iteration, z_final, U_DD)
 }
 
 /// Tente le path bytecode unifié si toutes les conditions sont remplies.
@@ -2380,6 +2399,55 @@ impl<'a> PerturbPixelRequest<'a> {
     }
 }
 
+const U_F64: f64 = 1.0 / (1u64 << 53) as f64;
+pub(crate) const U_DD: f64 = U_F64 * U_F64;
+
+/// Borne d'erreur du pixel posé SUR la référence (centre d'une image de
+/// dimensions impaires). Son écart est nul : rien ne s'y arrondit, le traqueur
+/// reste à 0 et le pixel recopie la pseudo-orbite de référence, fausse dès que
+/// la vue est plus sensible que la marge de sa précision (Burning Ship 1e33 :
+/// compte faux sans avertissement, chasse du 2026-12-26). On suit donc ici
+/// l'arrondi de la référence, pas à pas, pour ce seul pixel. Au rebase de fin de
+/// référence l'écart cesse d'être nul : le traqueur prend le relais, à condition
+/// que l'erreur héritée soit sous l'arrondi `unit` qu'il y compte.
+pub(crate) fn central_bound(
+    params: &FractalParams,
+    ref_orbit: &ReferenceOrbit,
+    iteration: u32,
+    z_final: Complex64,
+    unit: f64,
+) -> f32 {
+    let z = &ref_orbit.z_ref_f64;
+    if z.is_empty() {
+        return f32::INFINITY; // orbite compressée : rien ne prouve ce pixel
+    }
+    let Some(formula) = crate::fractal::bytecode::formula_for_params(params) else { return 0.0 };
+    let shapes: Option<Vec<PhaseShape>> =
+        formula.phases.iter().map(crate::fractal::bytecode::interp_batch::phase_shape).collect();
+    let Some(shapes) = shapes.filter(|s| !s.is_empty() && z.len() > 1) else { return 0.0 };
+    let c = if Formula::is_julia_for(params.fractal_type) { params.seed } else { ref_orbit.cref };
+    let prec = crate::fractal::perturbation::compute_perturbation_precision_bits(params);
+    let u = 2f64.powi(2 - prec.min(1000) as i32);
+    let steps = (iteration as usize).min(z.len() - 1);
+    let mut e = 0.0f64;
+    for m in 0..steps {
+        let s = &shapes[m % shapes.len()];
+        let d = s.degree as f64 * s.scale;
+        e = d * (z[m].norm() + e).powi(s.degree as i32 - 1) * e + u * (z[m + 1].norm() + c.norm());
+        if !(e < 1e30) {
+            return f32::INFINITY;
+        }
+    }
+    if iteration as usize > steps {
+        return if e < unit * z[steps].norm() { 0.0 } else { f32::INFINITY };
+    }
+    if iteration >= params.iteration_max {
+        return 0.0;
+    }
+    let last = shapes[iteration.saturating_sub(1) as usize % shapes.len()];
+    exit_undetermined(e as f32, z_final, c, params.bailout, last)
+}
+
 pub fn iterate_pixel_with_dd(request: PerturbPixelRequest<'_>) -> DeltaResult {
     let PerturbPixelRequest {
         params,
@@ -2398,9 +2466,15 @@ pub fn iterate_pixel_with_dd(request: PerturbPixelRequest<'_>) -> DeltaResult {
     // Supporte désormais distance/interior/orbit_traps via ddelta tracking.
     // Si activé et type supporté, dispatch vers le pixel loop unifié.
     if params.engine.use_bytecode_engine {
-        if let Some(result) =
+        if let Some(mut result) =
             try_bytecode_unified_path(params, ref_orbit, &delta0, &dc, dc_dd.as_ref())
         {
+            let null = |c: &ComplexExp| c.re.mantissa == 0.0 && c.im.mantissa == 0.0;
+            if null(&dc) && null(&delta0) {
+                let unit = if crate::fractal::wisdom::dd_requested(params) && ref_orbit.has_dd() { U_DD } else { U_F64 };
+                let own = central_bound(params, ref_orbit, result.iteration, result.z_final, unit);
+                result.error_bound = result.error_bound.max(own);
+            }
             return result;
         }
     }

@@ -41,17 +41,18 @@ pub(super) fn degree(params: &FractalParams) -> u32 {
 }
 
 /// Degré suivi de Newton, 3 pour Nova ; `None` si la boucle de production
-/// passe par ses pas de secours (`|z|` ou degré hors plage), si le rayon est
-/// dégénéré, ou si la vue dépasse le quad-double (Newton y est rendu en GMP).
+/// passe par ses pas de secours (`|q|² > 1e150` ou degré hors plage), ou si la vue dépasse le quad-double (Newton y est rendu en GMP).
 pub(crate) fn tracked_degree(params: &FractalParams) -> Option<u32> {
     let r = params.bailout;
     match params.fractal_type {
         FractalType::Newton => {
             let d = degree(params);
             let pixel = crate::fractal::perturbation::effective_pixel_size(params);
-            ((2..=64).contains(&d) && r > 1.5 && r <= 16.0 && pixel > 1e-45).then_some(d)
+            // `|z| < R` avant chaque pas : `|q|² ≤ d²·R^(2(d−1))`.
+            let q2 = 2.0 * (f64::from(d).log10() + f64::from(d - 1) * r.max(1.0).log10());
+            ((2..=64).contains(&d) && r > 0.0 && q2 < 149.0 && pixel > 1e-45).then_some(d)
         }
-        FractalType::Nova => (r > 1.5 && r <= 1e3).then_some(3),
+        FractalType::Nova => (r > 0.0 && r <= 1e30).then_some(3),
         _ => None,
     }
 }
