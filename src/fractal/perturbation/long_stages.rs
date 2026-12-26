@@ -41,9 +41,11 @@ const CHUNK: usize = 32_768;
 const MAX_PASSES: u32 = 5;
 /// Pixels de l'échantillon.
 const SAMPLE: usize = 256;
+/// Au moins autant, quoi qu'il en coûte.
+const MIN_SAMPLE: usize = 48;
 
 /// Travail au-delà duquel la correction s'annonce (~15 s sur 16 fils).
-const NOTICE_WORK: f64 = 2.5e11;
+pub(super) const NOTICE_WORK: f64 = 2.5e11;
 
 /// Pixels garantis et pixels laissés.
 pub(crate) type Out = (Vec<(usize, u32, Complex64)>, Vec<usize>);
@@ -239,6 +241,22 @@ fn most_work(params: &FractalParams, map: Map, w: usize, pixels: usize) -> f64 {
 /// Garantit les pixels `flagged` à la précision que chacun exige. Rend aussi
 /// ceux que le budget laisse.
 pub(crate) fn long_stages(params: &FractalParams, map: Map, flagged: Vec<usize>, cancel: &AtomicBool) -> Out {
+    long_stages_within(params, map, flagged, work::frame_budget(), cancel)
+}
+
+/// Coût modèle d'un pas à la plus petite de ces largeurs.
+pub(super) fn first_width_cost(map: Map) -> f64 {
+    step_cost(map, WIDTHS[0] as f64)
+}
+
+/// [`long_stages`], pour ce qui reste du budget de l'image.
+pub(super) fn long_stages_within(
+    params: &FractalParams,
+    map: Map,
+    flagged: Vec<usize>,
+    mut left: f64,
+    cancel: &AtomicBool,
+) -> Out {
     let all = if matches!(map, Map::Phases(_)) { &WIDTHS[..] } else { &MAP_WIDTHS[..] };
     let fits = |w: &usize| *w <= map.widest() && direct_stage_fits(params, fx::frac_bits(*w) as f64);
     let widths: Vec<usize> = all.iter().copied().filter(fits).collect();
@@ -250,14 +268,18 @@ pub(crate) fn long_stages(params: &FractalParams, map: Map, flagged: Vec<usize>,
     // Ordre des tuiles : dépend des fils. L'échantillon, donc le plan, non.
     rest.sort_unstable();
     // Échantillon régulier, mené par toutes les largeurs.
-    let stride = (rest.len() / SAMPLE).max(1);
+    // Plafond de plusieurs millions : 256 pixels coûteraient déjà une image.
+    let cap = params.iteration_max as f64;
+    let affordable = 0.1 * left / (cap * step_cost(map, widths[0] as f64));
+    let stride = (rest.len() / (affordable as usize).clamp(MIN_SAMPLE, SAMPLE)).max(1);
     let sample: Vec<usize> = rest.iter().copied().step_by(stride).collect();
     let (mut needs, mut todo) = (Vec::with_capacity(sample.len()), sample);
     let mut done = std::collections::HashSet::new();
     // Bits par itération, mesurés sur les refus (la largeur y est épuisée).
     let (mut spent_bits, mut spent_its) = (0.0, 0.0);
     for &w in &widths {
-        if todo.is_empty() || cancel.load(Ordering::Relaxed) {
+        let cost = todo.len() as f64 * cap * step_cost(map, w as f64);
+        if todo.is_empty() || cost > 0.3 * left || cancel.load(Ordering::Relaxed) {
             break;
         }
         let mut next = Vec::new();
@@ -286,7 +308,6 @@ pub(crate) fn long_stages(params: &FractalParams, map: Map, flagged: Vec<usize>,
             Need { n, digits: digits(n).clamp(floor.min(w as f64), w as f64) }
         })
         .collect();
-    let cap = params.iteration_max as f64;
     needs.extend(todo.iter().map(|_| Need { n: cap, digits: digits(cap).max(fx::WIDEST as f64 + 1.0) }));
     rest.retain(|i| !done.contains(i));
     if rest.is_empty() {
@@ -297,7 +318,6 @@ pub(crate) fn long_stages(params: &FractalParams, map: Map, flagged: Vec<usize>,
     work::report(total);
     // Budget : les largeurs qui tiennent, dans l'ordre — donc les pixels les
     // moins chers d'abord.
-    let mut left = work::frame_budget();
     let scale = rest.len() as f64 / needs.len() as f64;
     if total > left {
         plan = widest_reach(map, &needs, &widths, left / scale);

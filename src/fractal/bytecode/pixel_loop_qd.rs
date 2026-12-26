@@ -473,6 +473,7 @@ mod tests {
             let c_max = 1.0001 * 0.5 * span.to_f64() * 2f64.sqrt();
             let tables = [lanes::TD_EPSILON, lanes::QD_EPSILON].map(|e| lanes::jumps(&zq.z, c_max, e));
             assert!(tables.iter().all(|t| t.is_some()));
+            let steps = std::sync::atomic::AtomicU64::new(0);
             let step_by_step = lanes::Stage {
                 z: &zq.z,
                 points: &points,
@@ -481,6 +482,7 @@ mod tests {
                 bailout: 25.0,
                 cancel: &cancel,
                 jumps: None,
+                steps: &steps,
             };
             // Pas à pas, puis par sauts du second ordre.
             for (name, jump) in [("td", false), ("td", true), ("qd", false), ("qd", true)] {
@@ -563,6 +565,7 @@ mod tests {
         );
         assert!(b.is_infinite() || b >= 1e30, "borne {b:e}");
         let cancel = std::sync::atomic::AtomicBool::new(false);
+        let steps = std::sync::atomic::AtomicU64::new(0);
         let st = lanes::Stage {
             z: &zq,
             points: &[(dq, s)],
@@ -571,6 +574,7 @@ mod tests {
             bailout: 25.0,
             cancel: &cancel,
             jumps: None,
+            steps: &steps,
         };
         assert!(lanes::td_stage(&st)[0].2.is_infinite() && lanes::qd_stage(&st)[0].2.is_infinite());
     }

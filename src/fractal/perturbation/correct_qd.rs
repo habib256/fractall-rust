@@ -6,7 +6,7 @@
 //! mis à l'échelle 2^s par décalage exact, puis arrondi en qd. Orbite qd
 //! rejouée depuis les points de contrôle GMP (`orbit_qd`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use num_complex::Complex64;
@@ -15,25 +15,38 @@ use rayon::prelude::*;
 use super::orbit::ReferenceOrbitCache;
 use super::orbit_qd::build_qd_orbit;
 use super::qd::ComplexQd;
+use super::perf_enabled;
 use super::sampling::DcGmpContext;
 use crate::fractal::bytecode::pixel_loop::PixelLoopLimits;
 use crate::fractal::bytecode::pixel_loop_qd::{iterate_pixel_qd_mandelbrot, lanes, qd_scale_for};
-use crate::fractal::FractalParams;
+use crate::fractal::{work, FractalParams};
 
 /// Résultat qd d'un pixel : `(index, itérations, z_final, fiable)`. Un pixel
 /// non fiable (borne qd emballée, ou hors domaine d'échelle du qd) n'a pas de
 /// valeur exploitable : l'appelant le passe au GMP (sous plafond).
 pub(super) type QdFix = (usize, u32, Complex64, bool);
 
-/// Corrige `indices` en qd. `None` si annulé ou si l'orbite qd n'a pu être
-/// bâtie.
+/// Pixels essayés d'abord : ils disent ce que l'étage coûterait à tous.
+const SAMPLE: usize = 256;
+
+/// Corrige `indices` en td puis qd. Un étage dont le travail, mesuré sur
+/// [`SAMPLE`] pixels, passe `budget` n'est pas mené : ses pixels restent non
+/// fiables. `None` si annulé, si l'orbite qd n'a pu être bâtie, ou si le budget est
+/// borné et que les voies ne savent pas lire l'orbite. `direct_ns` : coût par
+/// itération de l'étage qui suit ; un étage qui coûte plus qu'il ne lui épargne
+/// (sauts trop courts, trop de refus) lui laisse la place.
 pub(super) fn correct_pixels_qd(
     params: &FractalParams,
     cache: &ReferenceOrbitCache,
     cancel: &AtomicBool,
     indices: &[usize],
+    budget: &mut f64,
+    direct_ns: f64,
 ) -> Option<Vec<QdFix>> {
     let t0 = Instant::now();
+    // L'ordre reçu dépend des fils ; l'échantillon, non.
+    let mut indices = indices.to_vec();
+    indices.sort_unstable();
     let orbit = &cache.orbit;
     let n = if !orbit.z_ref.is_empty() {
         orbit.z_ref.len()
@@ -74,7 +87,11 @@ pub(super) fn correct_pixels_qd(
         .collect();
     let mut res: Vec<QdFix> = indices.iter().map(|&i| (i, 0, Complex64::new(0.0, 0.0), false)).collect();
     let mut td_kept = 0;
-    if lanes::supported(orbit, &zq.z) {
+    let by_lanes = lanes::supported(orbit, &zq.z);
+    if !by_lanes && budget.is_finite() {
+        return None;
+    }
+    if by_lanes {
         // Triple-double d'abord : la plupart des refus du dd n'ont besoin que
         // de quelques dizaines de bits de plus.
         for (k, stage) in [lanes::td_stage, lanes::qd_stage].into_iter().enumerate() {
@@ -87,20 +104,58 @@ pub(super) fn correct_pixels_qd(
             let c_max = points.iter().map(size).fold(0.0, f64::max);
             let epsilon = [lanes::TD_EPSILON, lanes::QD_EPSILON][k];
             let jumps = super::delta::quad_enabled().then(|| lanes::jumps(&zq.z, c_max * 1.0001, epsilon)).flatten();
-            let got = stage(&lanes::Stage {
-                z: &zq.z,
-                points: &points,
-                ref_prec: zq.prec,
-                iteration_max: limits.iteration_max,
-                bailout: limits.bailout,
-                cancel,
-                jumps: jumps.as_ref(),
-            });
-            for (&i, r) in todo.iter().zip(got) {
-                let (it, z, ok) = judge(r);
-                res[i] = (indices[i], it, z, ok);
-                td_kept += (ok && k == 0) as usize;
+            // Renvoie (pixels garantis, travail, itérations).
+            let mut run = |picked: &[usize]| {
+                let points: Vec<_> = picked.iter().map(|&p| points[p]).collect();
+                let steps = AtomicU64::new(0);
+                let got = stage(&lanes::Stage {
+                    z: &zq.z,
+                    points: &points,
+                    ref_prec: zq.prec,
+                    iteration_max: limits.iteration_max,
+                    bailout: limits.bailout,
+                    cancel,
+                    jumps: jumps.as_ref(),
+                    steps: &steps,
+                });
+                let (mut kept, mut done) = (0, 0.0);
+                for (&p, r) in picked.iter().zip(got) {
+                    let (i, (it, z, ok)) = (todo[p], judge(r));
+                    res[i] = (indices[i], it, z, ok);
+                    kept += ok as usize;
+                    done += it as f64;
+                }
+                td_kept += if k == 0 { kept } else { 0 };
+                (kept, steps.into_inner() as f64 * lanes::STEP_NS[k], done)
+            };
+            let stride = todo.len().div_ceil(SAMPLE);
+            let (sample, rest): (Vec<_>, Vec<_>) = (0..todo.len()).partition(|p| p % stride == 0);
+            let (kept, spent, done) = run(&sample);
+            // Ce que l'étage suivant dépenserait pour les pixels garantis ici.
+            let saved = if kept == 0 { 0.0 } else { direct_ns * done * kept as f64 / sample.len() as f64 };
+            if (kept == 0 && sample.len() >= SAMPLE / 4) || spent > saved {
+                work::report(spent);
+                *budget -= spent;
+                continue;
             }
+            let ahead = spent * rest.len() as f64 / sample.len() as f64;
+            work::report(spent + ahead);
+            *budget -= spent + ahead;
+            if perf_enabled() {
+                eprintln!("[RELIABILITY-QD] stage={k} px={} work={:.2e} left={budget:.2e}", todo.len(), spent + ahead);
+            }
+            if ahead.min(*budget) > super::long_stages::NOTICE_WORK {
+                eprintln!(
+                    "[RELIABILITY-QD] {} pixels beyond the dd tier's precision: exact correction under way, about {:.0} s on {} threads (FRACTALL_DIRECT_WORK_BUDGET=0 skips it)",
+                    rest.len(),
+                    ahead * 1e-9 / rayon::current_num_threads() as f64,
+                    rayon::current_num_threads()
+                );
+            }
+            if *budget < 0.0 {
+                break;
+            }
+            run(&rest);
         }
     } else {
         res.par_iter_mut().zip(&scaled).for_each(|(out, point)| {
@@ -115,7 +170,7 @@ pub(super) fn correct_pixels_qd(
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    if super::perf_enabled() {
+    if perf_enabled() {
         eprintln!(
             "[RELIABILITY-QD] px={} td_kept={td_kept} qd_runaway={} orbit_prec={} orbit={:.3}s pixels={:.3}s",
             indices.len(),
@@ -129,9 +184,9 @@ pub(super) fn correct_pixels_qd(
 }
 
 /// Étape qd de l'escalade : `unreliable` = pixels dont la borne dd s'emballe
-/// (second essai sans BLA compris). Si le tier qd est actif
-/// (`FRACTALL_QD`) et que leur nombre passe le plafond qd, les pixels que le
-/// qd rend fiables reçoivent leur valeur ; renvoie les pixels RESTANTS (pour
+/// (second essai sans BLA compris). Si le tier qd est actif (`FRACTALL_QD`), les
+/// pixels qu'il rend fiables dans le budget de travail (sans budget sous le
+/// plafond qd en pixels) reçoivent leur valeur ; renvoie les pixels RESTANTS (pour
 /// la politique GMP). `None` = annulation.
 pub(super) fn qd_stage(
     params: &FractalParams,
@@ -149,25 +204,42 @@ pub(super) fn qd_stage(
         || params.seed.re != 0.0
         || params.seed.im != 0.0
         || !q::qd_enabled()
-        || !(q::qd_escalation_allowed(unreliable.len(), frame_pixels, q::qd_max_fraction())
-            || crate::render::gmp_converge::affordable(params, &unreliable, iterations))
     {
         return Some(unreliable);
     }
-    let Some(fixed) = correct_pixels_qd(params, cache, cancel, &unreliable) else {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        return Some(unreliable);
-    };
+    let free = q::qd_escalation_allowed(unreliable.len(), frame_pixels, q::qd_max_fraction())
+        || crate::render::gmp_converge::affordable(params, &unreliable, iterations);
+    let mut budget = if free { f64::INFINITY } else { work::frame_budget() };
+    let phases = super::direct_dd_phases(params, true).filter(|p| super::direct_fixed_applies(params, p));
+    let map = phases.as_deref().map(crate::fractal::bytecode::direct_fixed::Map::Phases);
+    let direct_ns = map.map_or(f64::INFINITY, super::long_stages::first_width_cost);
     let mut rest = Vec::new();
-    for (idx, it, z, ok) in fixed {
-        if ok {
+    match correct_pixels_qd(params, cache, cancel, &unreliable, &mut budget, direct_ns) {
+        Some(fixed) => {
+            for (idx, it, z, ok) in fixed {
+                if ok {
+                    iterations[idx] = it;
+                    zs[idx] = z;
+                } else {
+                    rest.push(idx);
+                }
+            }
+        }
+        None => rest = unreliable,
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    // Au-delà du qd : itération directe en virgule fixe, bien moins chère que le
+    // GMP.
+    if let Some(map) = map.filter(|_| !rest.is_empty()) {
+        let left = budget.clamp(0.0, work::frame_budget());
+        let (fixed, left) = super::long_stages::long_stages_within(params, map, rest, left, cancel);
+        for (idx, it, z) in fixed {
             iterations[idx] = it;
             zs[idx] = z;
-        } else {
-            rest.push(idx);
         }
+        rest = left;
     }
-    Some(rest)
+    (!cancel.load(Ordering::Relaxed)).then_some(rest)
 }

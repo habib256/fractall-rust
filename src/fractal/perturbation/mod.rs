@@ -1064,9 +1064,10 @@ pub(crate) fn recompute_pixels_with(
             use crate::fractal::bytecode::pixel_loop_qd as q;
             if !escalate.is_empty()
                 && q::qd_enabled()
-                && q::qd_escalation_allowed(escalate.len(), width * params.height.max(1) as usize, q::qd_max_fraction())
             {
-                if let Some(fixed) = correct_qd::correct_pixels_qd(params, cache, &cancel, &escalate) {
+                let free = q::qd_escalation_allowed(escalate.len(), width * params.height.max(1) as usize, q::qd_max_fraction());
+                let mut budget = if free { f64::INFINITY } else { crate::fractal::work::frame_budget() };
+                if let Some(fixed) = correct_qd::correct_pixels_qd(params, cache, &cancel, &escalate, &mut budget, f64::INFINITY) {
                     escalate.clear();
                     for (idx, it, z, ok) in fixed {
                         if ok {

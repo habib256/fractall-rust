@@ -8,7 +8,7 @@
 //! branchement. L'unité d'arrondi de chaque arithmétique (`LaneNum::UNIT`) est
 //! vérifiée contre MPFR dans `direct_simd`.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use num_complex::Complex64;
 use rayon::prelude::*;
@@ -74,6 +74,8 @@ pub(crate) struct Stage<'a> {
     pub cancel: &'a AtomicBool,
     /// Sauts du second ordre ; `None` : pas à pas.
     pub jumps: Option<&'a QuadTable<ComplexQd>>,
+    /// Pas et sauts faits, tous pixels confondus : ne dépend pas des fils.
+    pub steps: &'a AtomicU64,
 }
 
 /// ε des sauts de chaque étage : seize bits au-dessus de son unité d'arrondi, la
@@ -110,7 +112,7 @@ fn drive<N: PertNum>(st: &Stage, queue: &AtomicUsize) -> Vec<(usize, LaneResult)
     let (mut n, mut m, mut idx) = ([0u32; L], [0usize; L], [FREE; L]);
     let mut drained = false;
     let mut out = Vec::new();
-    let mut turns = 0u32;
+    let (mut turns, mut steps) = (0u32, 0u64);
     loop {
         turns = turns.wrapping_add(1);
         if turns & 0xfff == 0 && st.cancel.load(Ordering::Relaxed) {
@@ -148,6 +150,7 @@ fn drive<N: PertNum>(st: &Stage, queue: &AtomicUsize) -> Vec<(usize, LaneResult)
         if idx.iter().all(|&k| k == FREE) {
             break;
         }
+        steps += idx.iter().filter(|&&k| k != FREE).count() as u64;
         let (mut zr, mut zi) = (zero, zero);
         for l in 0..L {
             let w = &z[m[l]];
@@ -278,6 +281,7 @@ fn drive<N: PertNum>(st: &Stage, queue: &AtomicUsize) -> Vec<(usize, LaneResult)
         }
         (dr, di) = (nr, ni);
     }
+    st.steps.fetch_add(steps, Ordering::Relaxed);
     out
 }
 
@@ -309,6 +313,10 @@ fn stage<N: PertNum, NF: PertNum>(st: &Stage) -> Vec<LaneResult> {
     }
     out
 }
+
+/// ns·fil d'un pas, saut ou direct, des étages td et qd (machine de référence,
+/// tous fils pris).
+pub(crate) const STEP_NS: [f64; 2] = [75.0, 180.0];
 
 /// Étage triple-double (~159 b).
 pub(crate) fn td_stage(st: &Stage) -> Vec<LaneResult> {
