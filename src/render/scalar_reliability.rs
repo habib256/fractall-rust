@@ -2273,13 +2273,12 @@ mod tests {
         assert_eq!(changed_wrong, 0, "bord : pixels corrigés ≠ GMP 512 b");
     }
 
-    /// Seules les puissances demi-entières k + ½, k ≥ 2, sont suivies
-    /// (entières = bytecode, autres = boucle `powf` non suivie).
+    /// Toute puissance non entière > 0 est suivie (entières = bytecode).
     #[test]
     fn multibrot_tracking_scope() {
         let mut p = default_params_for_type(FractalType::Multibrot, 32, 20);
         assert_eq!(plan_for(&p, ReliabilityMode::Escalate, false), Some(true));
-        for (d, tracked) in [(2.5, true), (3.5, true), (1.5, false), (2.0, false), (2.7, false)] {
+        for (d, tracked) in [(2.5, true), (3.5, true), (1.5, true), (2.7, true), (2.0, false), (-1.5, false)] {
             p.formula.multibrot_power = d;
             assert_eq!(plan_for(&p, ReliabilityMode::Escalate, false).is_some(), tracked, "d = {d}");
         }

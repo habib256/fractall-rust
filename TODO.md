@@ -81,16 +81,23 @@ goldens (natif ET baseline x86-64), verrous du harness verts ; micro
   réfuté (descente de précision le long de l'orbite, cf. CLAUDE.md).
 - **CHAOS** : juge par pixel — 11 CHAOS → 8 FAIL connus + 2 WARN + 1 PASS.
 
-**Ouverts, à DÉCIDER (par priorité)** :
-1. ✅ (2026-12-24) **Buffalo / Burning Ship / Celtic à l'accueil** : suivis par
-   défaut en mode `Budgeted` (seuil 12 %, sonde préalable) — 47 → 2, 56 → 12,
-   32 → 0 pixels faux à 96×60, +30 à +60 ms en 720p.
-2. ✅ Multibrot demi-entier suivi ; son bord reste faux à 63 %.
-3. Bords ×8 à ×4096 des familles à pliage : 80 à 86 % des pixels décidés faux.
-   Plus de 24 % de pixels signalés : la sonde renonce, f64 gardé avec
-   avertissement. `all` divise les faux par 3 à 7 pour ×5 à ×14. Levier : le
-   prix des orbites chaotiques, pas le détecteur.
-4. ✅ Étage triple-double livré ; restent les voies du traqueur Phoenix.
+**Fermé le 2026-12-26** : les bords chaotiques sont EXACTS (accueils et bords à
+pliage, hybrides, Barnsley, Multibrot à toute puissance, plans transformés,
+tier exp des familles) — cf. CLAUDE.md « Règle unique ». Chasses au hasard
+contre GMP convergé : 0 compte faux. Impasses, à ne pas retenter :
+- un nombre de bits FIXE (256, 512, 1024) comme dernier recours ou comme juge ;
+- un plafond en pixels : tout ou rien, il laissait 20 % de lethal_weapon faux ;
+- doubler la précision sans borne : un pixel posé sur le cercle d'évasion ne
+  converge jamais et remplit la mémoire.
+
+**Ouverts, par priorité** :
+1. **Prix des bords** : Buffalo à l'accueil 0,11 → 2,4 s en 720p, bord Burning
+   Ship ×28, lethal_weapon 48×27 40 s. Levier : le produit en virgule fixe de
+   476 à 2 000 bits (GPU entier ?), pas le détecteur.
+2. Multibrot de puissance quelconque au-delà du qd : `pow` MPFR, ~60 µs par
+   itération (puissance 1.2, vue ×64, 2 500 it. : ~90 s).
+3. Non suivis : `--no-bytecode`, détection d'intérieur, graine non nulle.
+4. Voies du traqueur Phoenix.
 5. `cargo fmt --check` : 1 120 écarts, `clippy` non mesuré — pas de gate
    possible sans un commit de formatage dédié.
 

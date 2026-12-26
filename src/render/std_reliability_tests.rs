@@ -685,19 +685,23 @@ fn hunted_edge_views_match_gmp() {
         let mut p = default_params_for_type(ft, w, h);
         crate::fractal::ViewHp::from_center_and_zoom(x, y, zoom, w, h, 256).unwrap().write_to_params(&mut p);
         p.iteration_max = iters;
-        let mut cache = None;
-        let out = crate::render::render_request(crate::render::RenderRequest::new(&p, &cancel), &mut cache).unwrap();
-        let judge = |bits: u32| {
-            let mut q = p.clone();
-            q.engine.precision_bits = bits;
-            gmp_pixels(&q, &GmpPointContext::new(&q), &cancel, &all).unwrap()
-        };
-        let (a, b) = (judge(2048), judge(3072));
-        assert!(a.iter().zip(&b).all(|(a, b)| a.1 == b.1), "{ft:?} : juge non convergé");
-        let wrong = b.iter().filter(|g| out.iterations[g.0] != g.1).count();
-        let distinct = b.iter().map(|g| g.1).collect::<std::collections::HashSet<_>>().len();
-        println!("{ft:?} {zoom} : {wrong} faux, {distinct} comptes");
-        assert!(distinct > 12 && wrong == 0, "{ft:?} {zoom} : {wrong} pixels faux, {distinct} comptes");
+        for jitter in [None, Some((3, 1.0))] {
+            // Anticrénelage : la correction doit garder le point décalé du pixel.
+            p.sampling.aa_jitter = jitter;
+            let mut cache = None;
+            let out = crate::render::render_request(crate::render::RenderRequest::new(&p, &cancel), &mut cache).unwrap();
+            let judge = |bits: u32| {
+                let mut q = p.clone();
+                q.engine.precision_bits = bits;
+                gmp_pixels(&q, &GmpPointContext::new(&q), &cancel, &all).unwrap()
+            };
+            let (a, b) = (judge(2048), judge(3072));
+            assert!(a.iter().zip(&b).all(|(a, b)| a.1 == b.1), "{ft:?} : juge non convergé");
+            let wrong = b.iter().filter(|g| out.iterations[g.0] != g.1).count();
+            let distinct = b.iter().map(|g| g.1).collect::<std::collections::HashSet<_>>().len();
+            println!("{ft:?} {zoom} : {wrong} faux, {distinct} comptes");
+            assert!(distinct > 12 && wrong == 0, "{ft:?} {zoom} : {wrong} pixels faux, {distinct} comptes");
+        }
     }
 }
 

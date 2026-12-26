@@ -421,23 +421,31 @@ where
         rho[l] = d * (f(a, t) + 4.0 * (1.0 + a + t)) + f(d * a, d * t);
     }
     let (w0, t0) = (N::from_hi(V(lm)), N::from_hi(V(th)));
-    let (_, m) = exp_pm::<N, L>(w0);
-    let (s, c, _) = sin_cos::<N, L>(t0);
-    // z·e^(−w₀) = (x + iy)·m·(c − is).
-    let ur = x.mul(c).add_fast(y.mul(s)).mul(m).sub(N::from_hi(V::splat(1.0)));
-    let ui = y.mul(c).sub_fast(x.mul(s)).mul(m);
-    let u2r = ur.sqr().sub_fast(ui.sqr());
-    let u2i = ur.mul(ui).scale(V::splat(2.0));
     let half = V::splat(0.5);
     let third = N::from_hi(V::splat(1.0 / 3.0));
-    let u3r = u2r.mul(ur).sub_fast(u2i.mul(ui)).mul(third);
-    let u3i = u2r.mul(ui).add_fast(u2i.mul(ur)).mul(third);
     let dv = N::from_hi(V::splat(d));
-    let wr = w0.add(ur.sub(u2r.scale(half)).add(u3r)).mul(dv);
-    let wi = t0.add(ui.sub(u2i.scale(half)).add(u3i)).mul(dv);
-    let (p, _) = exp_pm::<N, L>(wr);
-    let (s, c, _) = sin_cos::<N, L>(wi);
-    (p.mul(c), p.mul(s), rho)
+    let (mut wr, mut wi) = (w0.neg(), t0.neg());
+    // Deux exponentielles complexes, e^(−w₀) puis z^d : en boucle, pour que
+    // leur corps (énorme en qd) ne soit compilé qu'une fois.
+    for last in [false, true] {
+        let (p, _) = exp_pm::<N, L>(wr);
+        let (s, c, _) = sin_cos::<N, L>(wi);
+        let (re, im) = (p.mul(c), p.mul(s));
+        if last {
+            (wr, wi) = (re, im);
+            break;
+        }
+        // u = z·e^(−w₀) − 1.
+        let ur = x.mul(re).sub_fast(y.mul(im)).sub(N::from_hi(V::splat(1.0)));
+        let ui = y.mul(re).add_fast(x.mul(im));
+        let u2r = ur.sqr().sub_fast(ui.sqr());
+        let u2i = ur.mul(ui).scale(V::splat(2.0));
+        let u3r = u2r.mul(ur).sub_fast(u2i.mul(ui)).mul(third);
+        let u3i = u2r.mul(ui).add_fast(u2i.mul(ur)).mul(third);
+        wr = w0.add(ur.sub(u2r.scale(half)).add(u3r)).mul(dv);
+        wi = t0.add(ui.sub(u2i.scale(half)).add(u3i)).mul(dv);
+    }
+    (wr, wi, rho)
 }
 
 /// Pas Multibrot `z' = z^d + c`, `d > 0` non entier quelconque : même

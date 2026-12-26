@@ -275,9 +275,11 @@ le plus juste sur TOUS les types, l'axe `types`
   familles bytecode par lots) ; alimente les leviers.
 - **Correction** : production contre `--algorithm gmp` à 64×40. Un écart
   déclenche un second juge à 512 b ; juges concordants sur la scène ⇒ la
-  production est FAUSSE (sév. 1). Juges discordants ⇒ **juge par pixel**
-  (2026-12-04) : troisième rendu à 1024 b, puis `classify_pixels` —
-  *décidé évadé* (les trois juges rendent le même compte fini), *décidé
+  production est FAUSSE (sév. 1). Juges discordants ⇒ la précision du juge
+  DOUBLE jusqu'à l'accord (2026-12-26 : une orbite chaotique qui s'évade au pas
+  n exige ~λ·n bits, un juge à précision fixe y est faux) ; s'il ne converge
+  pas, **juge par pixel**, `classify_pixels` —
+  *décidé évadé* (tous les juges rendent le même compte fini), *décidé
   plafonné* (tous au plafond : ne décide rien, une orbite chaotique bornée
   peut fuir — écarts comptés en « fuites », hors verdict), *indécis*. Le
   verdict porte sur la fraction de pixels faux parmi les décidés évadés
