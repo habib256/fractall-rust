@@ -922,7 +922,8 @@ mod tests {
             r.iteration_max
         );
         assert!(r.iteration_max >= 5_000, "plafond trop bas ({})", r.iteration_max);
-        assert!(r.predicted_change <= GROW_THRESHOLD, "{}", r.predicted_change);
+        // Critère atteint, ou arrêt DÉCLARÉ au budget des comptes garantis.
+        assert!(r.work_limited || r.predicted_change <= GROW_THRESHOLD, "{}", r.predicted_change);
     }
 
     /// `heavy_tail` suit le ratio de masse par octave de la queue.

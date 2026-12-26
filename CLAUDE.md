@@ -973,6 +973,11 @@ de pixels faux sur les bords à 5 000 itérations.
   de latence. ⚠️ Tous fils pris, la puissance du processeur borne : ×2 à un fil n'y
   vaut que ×1,3 — juger une optimisation de noyau en régime SOUTENU, sur le
   binaire `lto = "fat"`.
+  ⚠️ Barnsley et Multibrot n'ont PAS d'étage GMP derrière la virgule fixe : la
+  suite de largeurs doit couvrir tous les besoins de l'échantillon
+  (`cheapest_plan`), sinon des pixels restent non garantis bien avant le budget
+  (bord Barnsley ×5 : 4,9 % → 0, pour ~25 % de temps en plus ; la sonde
+  d'itérations s'y arrête plus tôt, `work_limited`).
 - Le prix est au bord : accueil 720p Buffalo 0,18 → 1,0 s, Burning Ship 0,14 →
   0,5 ; bord Burning Ship 0,04 → 1,2 ; lethal_weapon 48×27 5 → 40 s (20 % de
   pixels faux → 0).
