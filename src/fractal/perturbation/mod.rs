@@ -593,6 +593,55 @@ pub(crate) fn direct_stages(
     (fixed, rest)
 }
 
+/// Résultats f64 d'un pixel sur [`Coarse::STEP`]², à la place de tous : la
+/// plupart sont faux, les étages directs les referaient.
+struct Coarse {
+    wide: usize,
+    pixels: Vec<(u32, Complex64)>,
+}
+
+impl Coarse {
+    const STEP: usize = 16;
+    /// Part de pixels non fiables à partir de laquelle l'étage f64 est sauté. Il
+    /// coûte autant par pixel que les étages directs : la moitié suffit.
+    const USELESS: f64 = 0.6;
+
+    /// `None` : l'étage f64 sert, ou rien ne le remplacerait. `pixel` : compte,
+    /// `z` et borne d'erreur.
+    fn instead_of_f64(
+        params: &FractalParams,
+        pixel: impl Fn(usize, usize) -> (u32, Complex64, f32) + Sync,
+    ) -> Option<Self> {
+        use crate::fractal::bytecode::reliability::{reliability_mode, reliability_runaway, ReliabilityMode};
+        let (width, height) = (params.width as usize, params.height as usize);
+        let family = params.is_hybrid_formula()
+            || matches!(params.fractal_type, FractalType::Julia | FractalType::BurningShip | FractalType::Tricorn);
+        if !family
+            || width * height < 128 * Self::STEP * Self::STEP
+            || !uses_bytecode_path(params)
+            || reliability_mode() != ReliabilityMode::Escalate
+            || params.channels.enable_interior_detection
+            || params.channels.enable_distance_estimation
+            || direct_dd_phases(params, false).is_none()
+        {
+            return None;
+        }
+        let (wide, high) = (width.div_ceil(Self::STEP), height.div_ceil(Self::STEP));
+        let mid = |k: usize, n: usize| (k * Self::STEP + Self::STEP / 2).min(n - 1);
+        let all: Vec<_> =
+            (0..wide * high).into_par_iter().map(|k| pixel(mid(k % wide, width), mid(k / wide, height))).collect();
+        let runaway = reliability_runaway() as f32;
+        let wrong = all.iter().filter(|r| !(r.2 < runaway)).count();
+        (wrong as f64 >= Self::USELESS * all.len() as f64)
+            .then(|| Coarse { wide, pixels: all.into_iter().map(|r| (r.0, r.1)).collect() })
+    }
+
+    /// Valeur provisoire du pixel : celle de son carreau.
+    fn at(&self, i: usize, j: usize) -> (u32, Complex64) {
+        self.pixels[j / Self::STEP * self.wide + i / Self::STEP]
+    }
+}
+
 /// Mandelbrot : refait par les étages directs les pixels dont le dernier `|z|`
 /// (ou l'avant-dernier) tombe sur le cercle d'évasion à [`delta::CIRCLE_BAND`]
 /// près. Une vue profonde peut être traversée par ce cercle : l'arrondi — f64,
@@ -1604,6 +1653,112 @@ pub fn render_perturbation_with_cache(
     let cache_ref = Arc::clone(&cache);
 
     let t_pixels_start = Instant::now();
+    // dc dd du pixel. AA par pixel en dd : ajoute jx·(span/width),
+    // jy·(span/height), gaté → dd non-AA bit-identique.
+    let dc_dd_at = |i: usize, j: usize| {
+        use crate::fractal::perturbation::dd::DoubleDoubleExp as DdE;
+        let (mut re, mut im) = (dc_re_dd[i], dc_im_dd[j]);
+        if let Some((k, scale)) = aa_jit {
+            let (jx, jy) = crate::fractal::jitter::pixel_offset(img_w, i, j, k, scale);
+            re = re.add(jit_re_dd.mul(DdE::from_f64(jx)));
+            im = im.add(jit_im_dd.mul(DdE::from_f64(jy)));
+        }
+        crate::fractal::perturbation::dd::ComplexDDExp { re, im }
+    };
+    // dc du pixel : décalage AA, rotation K et écart à la référence compris.
+    let dc_at = |i: usize, j: usize| -> ComplexExp {
+        let dc_im = dc_im_fexp[j];
+
+        // AA par pixel (Cranley-Patterson F3) : offset décorrélé du
+        // pixel, en unités de pixel. `(0,0)` hors AA per-pixel.
+        let (jx, jy) = match aa_jit {
+            Some((k, scale)) => {
+                crate::fractal::jitter::pixel_offset(img_w, i, j, k, scale)
+            }
+            None => (0.0, 0.0),
+        };
+
+        // dc précalculé (base séparable non-jitterée). L'offset AA
+        // par pixel (converti en c-space via l'échelle pixel→c) n'est
+        // ajouté QUE si l'AA per-pixel est actif → hors AA, `dc` est
+        // l'expression d'origine bit-identique (goldens verrouillés).
+        let mut dc = ComplexExp {
+            re: dc_re_fexp[i],
+            im: dc_im,
+        };
+        if aa_jit.is_some() {
+            dc.re = dc.re + jit_re_fexp * jx;
+            dc.im = dc.im + jit_im_fexp * jy;
+        }
+
+        // Rotation : dc' = K * dc (aligné F3 hybrid.cc:265).
+        // Cas dominant rot=None : no-op. Sinon, mélange re/im en restant
+        // sur FloatExp pour préserver l'exposant étendu en deep zoom.
+        let dc = match rot {
+            Some((a, b, c, d)) => ComplexExp {
+                re: dc.re * a + dc.im * b,
+                im: dc.re * c + dc.im * d,
+            },
+            None => dc,
+        };
+        match after_k {
+            Some((re, im)) => ComplexExp { re: dc.re + re, im: dc.im + im },
+            None => dc,
+        }
+    };
+    // Un pixel par la boucle mono-pixel.
+    let pixel_at = |i: usize, j: usize| {
+        let dc = dc_at(i, j);
+
+        // Initialisation du delta selon le type de fractale:
+        // - Mandelbrot: z_0 = 0, donc delta0 = 0, et c = dc dans la formule
+        // - Julia: z_0 = c (le point C du pixel), donc delta0 = dc, et pas de terme c
+        let (delta0, dc_term) = if params.fractal_type == FractalType::Julia {
+            // Julia: delta initial = dc (car z_0 = C + c pour Julia)
+            (dc, ComplexExp::zero())
+        } else {
+            // Mandelbrot: delta initial = 0 (car z_0 = 0), terme c = dc
+            (ComplexExp::zero(), dc)
+        };
+
+        // Hybrid BLA: use the appropriate reference for the current phase
+        // For a hybrid loop with multiple phases, you need multiple references, one starting at
+        // each phase in the loop. Rebasing switches to the reference for the current phase.
+        // You need one BLA table per reference.
+        // Tier dd : `dc` du pixel en ~106 b (Mandelbrot, précompute plus
+        // haut). `None` → le dispatch retombe sur le dc ComplexExp 53 b.
+        let dc_dd = build_dc_dd.then(|| dc_dd_at(i, j));
+        if let Some(ref hybrid) = cache_ref.hybrid_refs {
+            iterate_pixel_hybrid_bla(
+                params,
+                hybrid,
+                cache_ref.series_table.as_ref(),
+                delta0,
+                dc_term,
+            )
+        } else {
+            iterate_pixel_with_dd(delta::PerturbPixelRequest {
+                params,
+                ref_orbit: &cache_ref.orbit,
+                bla_table: &cache_ref.conformal_bla,
+                series_table: cache_ref.series_table.as_ref(),
+                delta0,
+                dc: dc_term,
+                dc_dd,
+                current_phase: None,
+                hybrid_refs: None,
+            })
+        }
+    };
+    // Familles sans tier dd : étage f64 sauté si un échantillon le montre inutile.
+    let coarse = if f64_lanes.is_none() && dd_lanes.is_none() && !cancel.load(Ordering::Relaxed) {
+        Coarse::instead_of_f64(params, |i, j| {
+            let r = pixel_at(i, j);
+            (r.iteration, r.z_final, r.error_bound)
+        })
+    } else {
+        None
+    };
     // G10.5 : file de tuiles priorité-centre (remplace le chunking linéaire).
     // La granularité {64,32,16} de TileGrid vise ≥ 8 tuiles/thread — même
     // objectif d'équilibrage que l'ancien chunking (les lignes entières
@@ -1653,59 +1808,6 @@ pub fn render_perturbation_with_cache(
                     }
                 }
                 None
-            };
-            // dc dd du pixel. AA par pixel en dd : ajoute jx·(span/width),
-            // jy·(span/height), gaté → dd non-AA bit-identique.
-            let dc_dd_at = |i: usize, j: usize| {
-                use crate::fractal::perturbation::dd::DoubleDoubleExp as DdE;
-                let (mut re, mut im) = (dc_re_dd[i], dc_im_dd[j]);
-                if let Some((k, scale)) = aa_jit {
-                    let (jx, jy) = crate::fractal::jitter::pixel_offset(img_w, i, j, k, scale);
-                    re = re.add(jit_re_dd.mul(DdE::from_f64(jx)));
-                    im = im.add(jit_im_dd.mul(DdE::from_f64(jy)));
-                }
-                crate::fractal::perturbation::dd::ComplexDDExp { re, im }
-            };
-            // dc du pixel : décalage AA, rotation K et écart à la référence compris.
-            let dc_at = |i: usize, j: usize| -> ComplexExp {
-                let dc_im = dc_im_fexp[j];
-
-                // AA par pixel (Cranley-Patterson F3) : offset décorrélé du
-                // pixel, en unités de pixel. `(0,0)` hors AA per-pixel.
-                let (jx, jy) = match aa_jit {
-                    Some((k, scale)) => {
-                        crate::fractal::jitter::pixel_offset(img_w, i, j, k, scale)
-                    }
-                    None => (0.0, 0.0),
-                };
-
-                // dc précalculé (base séparable non-jitterée). L'offset AA
-                // par pixel (converti en c-space via l'échelle pixel→c) n'est
-                // ajouté QUE si l'AA per-pixel est actif → hors AA, `dc` est
-                // l'expression d'origine bit-identique (goldens verrouillés).
-                let mut dc = ComplexExp {
-                    re: dc_re_fexp[i],
-                    im: dc_im,
-                };
-                if aa_jit.is_some() {
-                    dc.re = dc.re + jit_re_fexp * jx;
-                    dc.im = dc.im + jit_im_fexp * jy;
-                }
-
-                // Rotation : dc' = K * dc (aligné F3 hybrid.cc:265).
-                // Cas dominant rot=None : no-op. Sinon, mélange re/im en restant
-                // sur FloatExp pour préserver l'exposant étendu en deep zoom.
-                let dc = match rot {
-                    Some((a, b, c, d)) => ComplexExp {
-                        re: dc.re * a + dc.im * b,
-                        im: dc.re * c + dc.im * d,
-                    },
-                    None => dc,
-                };
-                match after_k {
-                    Some((re, im)) => ComplexExp { re: dc.re + re, im: dc.im + im },
-                    None => dc,
-                }
             };
             // Par voies : pixels à calculer de la tuile, les autres sont copiés.
             let by_lanes = dd_lanes.is_some() || f64_lanes.is_some();
@@ -1793,47 +1895,13 @@ pub fn render_perturbation_with_cache(
                         *z = zc;
                         continue;
                     }
-                    let dc = dc_at(i, j);
-
-                    // Initialisation du delta selon le type de fractale:
-                    // - Mandelbrot: z_0 = 0, donc delta0 = 0, et c = dc dans la formule
-                    // - Julia: z_0 = c (le point C du pixel), donc delta0 = dc, et pas de terme c
-                    let (delta0, dc_term) = if params.fractal_type == FractalType::Julia {
-                        // Julia: delta initial = dc (car z_0 = C + c pour Julia)
-                        (dc, ComplexExp::zero())
-                    } else {
-                        // Mandelbrot: delta initial = 0 (car z_0 = 0), terme c = dc
-                        (ComplexExp::zero(), dc)
-                    };
-
-                    // Hybrid BLA: use the appropriate reference for the current phase
-                    // For a hybrid loop with multiple phases, you need multiple references, one starting at
-                    // each phase in the loop. Rebasing switches to the reference for the current phase.
-                    // You need one BLA table per reference.
-                    // Tier dd : `dc` du pixel en ~106 b (Mandelbrot, précompute plus
-                    // haut). `None` → le dispatch retombe sur le dc ComplexExp 53 b.
-                    let dc_dd = build_dc_dd.then(|| dc_dd_at(i, j));
-                    let result = if let Some(ref hybrid) = cache_ref.hybrid_refs {
-                        iterate_pixel_hybrid_bla(
-                            params,
-                            hybrid,
-                            cache_ref.series_table.as_ref(),
-                            delta0,
-                            dc_term,
-                        )
-                    } else {
-                        iterate_pixel_with_dd(delta::PerturbPixelRequest {
-                            params,
-                            ref_orbit: &cache_ref.orbit,
-                            bla_table: &cache_ref.conformal_bla,
-                            series_table: cache_ref.series_table.as_ref(),
-                            delta0,
-                            dc: dc_term,
-                            dc_dd,
-                            current_phase: None,
-                            hybrid_refs: None,
-                        })
-                    };
+                    if let Some(coarse) = &coarse {
+                        let r = coarse.at(i, j);
+                        (*iter, *z) = (r.0, r.1);
+                        error_bounds[j * width + i].store(f32::INFINITY.to_bits(), Ordering::Relaxed);
+                        continue;
+                    }
+                    let result = pixel_at(i, j);
 
                     // Use distance estimation and interior detection results
                     // Encode is_interior in z.im sign: negative = interior point
@@ -2243,6 +2311,18 @@ pub fn render_perturbation_with_cache(
                     for (idx, it, z) in fixed {
                         iterations[idx] = it;
                         zs[idx] = z;
+                    }
+                    if coarse.is_some() {
+                        // L'étage f64 a été sauté : ce que les étages directs
+                        // laissent lui revient.
+                        let late: Vec<_> = rest
+                            .par_iter()
+                            .map(|&idx| (idx, pixel_at(idx % width, idx / width)))
+                            .collect();
+                        for (idx, r) in late {
+                            iterations[idx] = r.iteration;
+                            zs[idx] = r.z_final;
+                        }
                     }
                     family_rest = rest;
                 } else {
