@@ -1071,6 +1071,7 @@ pub mod nonconformal;
 pub mod nucleus;
 pub mod orbit;
 mod orbit_par;
+mod interior_blocks;
 pub(crate) mod bounded;
 pub mod pixel_math;
 mod precision;
@@ -1588,6 +1589,7 @@ pub fn render_perturbation_with_cache(
     } else {
         None
     };
+    let interior = f64_lanes.as_ref().and_then(|_| interior_blocks::Frame::new(params));
     let t_bla = t_bla_start.elapsed();
 
     // ── COMPRESS phase 2 (FRACTALL_COMPRESS_REF=1) : la boucle pixel lit la
@@ -1724,12 +1726,18 @@ pub fn render_perturbation_with_cache(
                 Vec::new()
             };
             if let Some(frame) = &f64_lanes {
-                let dcs: Vec<_> =
-                    todo.iter().map(|&(di, dj)| dc_at(x0 + di, y0 + dj).to_complex64_approx()).collect();
-                let Some(all) = frame.iterate(params, &cache_ref.orbit, &dcs, cancel) else {
-                    cancelled.store(true, Ordering::Relaxed);
-                    return;
+                let run = |cells: &[(usize, usize)]| {
+                    let dcs: Vec<_> =
+                        cells.iter().map(|&(di, dj)| dc_at(x0 + di, y0 + dj).to_complex64_approx()).collect();
+                    let out = frame.iterate(params, &cache_ref.orbit, &dcs, cancel);
+                    cancelled.fetch_or(out.is_none(), Ordering::Relaxed);
+                    out
                 };
+                let all = match &interior {
+                    Some(blocks) => blocks.settle((x0, y0), &todo, run),
+                    None => run(&todo),
+                };
+                let Some(all) = all else { return };
                 for (&(di, dj), (it, z, bound, exhausted)) in todo.iter().zip(all) {
                     it_rows[dj][di] = it;
                     z_rows[dj][di] = z;

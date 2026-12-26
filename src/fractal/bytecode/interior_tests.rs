@@ -59,7 +59,8 @@ fn proved_points_never_escape() {
             let c = Complex64::new(r() * 3.0 - 2.0, r() * 2.4 - 1.2);
             let span = 10f64.powf(-3.0 * r());
             let (points, cells) = tile(c, span, 32);
-            let out = Tile { map, points: &points, cells: &cells, errors: &[], cap: 50_000 }.prove();
+            let exact: Vec<Pt<f64>> = points.iter().map(|&z| z.into()).collect();
+            let out = Tile { map, points: &exact, cells: &cells, errors: &[], cap: 50_000, hints: &[] }.prove();
             let hits: Vec<_> = points.iter().zip(&out).filter(|(_, z)| z.is_some()).map(|p| *p.0).collect();
             proved += hits.len();
             for p in hits.iter().skip(turn % 97).step_by(97) {
@@ -84,9 +85,9 @@ fn proved_discs_stay_inside_their_component() {
     for _ in 0..400 {
         let w = Complex64::from_polar(r() * 0.98, r() * std::f64::consts::TAU);
         let c = w / 2.0 - w * w / 4.0;
-        let cycle = map.find(c, 50_000).expect("cycle du cardioïde");
+        let cycle = map.find(Pt::from(c), Effort::new::<f64>(50_000, 8)).expect("cycle du cardioïde");
         let mut rho = 1.0;
-        while rho > 1e-9 && !map.proves(c, rho, cycle) {
+        while rho > 1e-9 && !map.proves(c.into(), rho, cycle) {
             rho *= 0.9;
         }
         assert!(rho > 1e-9, "{c}");
@@ -108,7 +109,7 @@ fn nothing_is_proved_outside() {
     // Point de Misiurewicz, racine de bulbe (|λ| = 1), extérieur proche.
     for (x, y) in [(0.0, 1.0), (-2.0, 0.0), (0.25, 0.0), (-0.75, 0.0), (0.2501, 0.0), (-0.7436, 0.1318)] {
         let c = Complex64::new(x, y);
-        let one = Tile { map, points: &[c], cells: &[(0, 0)], errors: &[], cap: 50_000 };
+        let one = Tile { map, points: &[Pt::from(c)], cells: &[(0, 0)], errors: &[], cap: 50_000, hints: &[] };
         assert_eq!(one.prove(), vec![None], "{c}");
         assert_eq!(one.prove_each(), vec![None], "{c}");
     }

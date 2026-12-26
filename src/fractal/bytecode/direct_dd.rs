@@ -117,7 +117,6 @@ impl DirectNum for Dd {
     }
 }
 
-#[cfg(test)]
 impl DirectNum for Qd {
     /// 2⁻²⁰⁶ : erreur « sloppy » mesurée ≤ 2⁻²¹⁰ relative aux opérandes,
     /// marge ×16 (même unité que la boucle qd de perturbation).

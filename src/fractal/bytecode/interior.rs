@@ -20,20 +20,35 @@
 
 use num_complex::Complex64;
 
+use super::direct_dd::DirectNum;
 use super::reliability::U;
 
 /// Plafond sous lequel itérer coûte moins que prouver.
 pub(crate) const MIN_ITERATIONS: u32 = 512;
-/// Pas menés au plus pour connaître les périodes candidates d'un point.
-const PROBE: u32 = 4096;
-/// Pas de Newton consacrés au plus à un point : au huitième de ce qu'il
-/// coûterait à itérer, sans descendre sous de quoi régler une période de 1000.
-fn newton_steps(cap: u32) -> u32 {
-    (cap / 8).max(8192)
+/// Pas permis à la recherche du cycle d'un point.
+#[derive(Clone, Copy)]
+struct Effort {
+    /// Pas de l'orbite critique, pour connaître les périodes candidates.
+    probe: u32,
+    /// Pas de Newton.
+    newton: u32,
+    /// Prix d'un pas ici, en pas du noyau qui itère les pixels.
+    price: u32,
+}
+
+impl Effort {
+    /// `share` : part du plafond qu'un essai peut coûter.
+    fn new<N: DirectNum>(cap: u32, share: u32) -> Self {
+        let deep = N::UNIT < 1e-20;
+        let probe = if deep { cap / 8 } else { 0 };
+        let price = if !deep { 2 } else if N::UNIT > 1e-40 { 6 } else { 24 };
+        // Sans descendre sous de quoi régler une période de 1000.
+        Effort { probe: probe.max(4096).min(cap), newton: (cap / share).max(8192), price }
+    }
 }
 
 /// Côté des blocs essayés d'abord.
-const BLOCK: usize = 16;
+pub(crate) const BLOCK: usize = 16;
 /// Disques de marge : les calculs de rayon arrondissent au plus près.
 const UP: f64 = 1.0 + 1e-13;
 
@@ -49,6 +64,93 @@ impl Mag for Complex64 {
     }
 }
 
+/// Point du plan dans le nombre `N` : f64, ou plus pour une vue profonde. Les
+/// dérivées et les rayons restent en f64.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pt<N> {
+    pub re: N,
+    pub im: N,
+}
+
+impl<N: DirectNum> Pt<N> {
+    #[inline(always)]
+    fn low(z: Complex64) -> Self {
+        Pt { re: N::from_f64(z.re), im: N::from_f64(z.im) }
+    }
+    #[inline(always)]
+    pub(crate) fn hi(self) -> Complex64 {
+        Complex64::new(self.re.hi(), self.im.hi())
+    }
+    #[inline(always)]
+    fn add(self, o: Self) -> Self {
+        Pt { re: self.re.add(o.re), im: self.im.add(o.im) }
+    }
+    /// `self − o`, la différence faite dans `N`. Après annulation, la composante
+    /// de tête d'un nombre long peut être nulle : lire aussi la suite.
+    #[inline(always)]
+    fn minus(self, o: Self) -> Complex64 {
+        let near = |v: N| v.hi() + v.sub(N::from_f64(v.hi())).hi();
+        Complex64::new(near(self.re.sub(o.re)), near(self.im.sub(o.im)))
+    }
+    #[inline(always)]
+    fn mul(self, o: Self) -> Self {
+        Pt {
+            re: self.re.mul(o.re).sub(self.im.mul(o.im)),
+            im: self.re.mul(o.im).add(self.im.mul(o.re)),
+        }
+    }
+    #[inline(always)]
+    fn sqr(self) -> Self {
+        Pt { re: self.re.sqr().sub(self.im.sqr()), im: self.re.mul(self.im).twice() }
+    }
+}
+
+impl From<Complex64> for Pt<f64> {
+    fn from(z: Complex64) -> Self {
+        Pt { re: z.re, im: z.im }
+    }
+}
+
+impl DirectNum for f64 {
+    const UNIT: f64 = U;
+    #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        v
+    }
+    #[inline(always)]
+    fn hi(self) -> f64 {
+        self
+    }
+    #[inline(always)]
+    fn add(self, o: Self) -> Self {
+        self + o
+    }
+    #[inline(always)]
+    fn sub(self, o: Self) -> Self {
+        self - o
+    }
+    #[inline(always)]
+    fn mul(self, o: Self) -> Self {
+        self * o
+    }
+    #[inline(always)]
+    fn sqr(self) -> Self {
+        self * self
+    }
+    #[inline(always)]
+    fn twice(self) -> Self {
+        2.0 * self
+    }
+    #[inline(always)]
+    fn neg(self) -> Self {
+        -self
+    }
+    #[inline(always)]
+    fn abs(self) -> Self {
+        f64::abs(self)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Map {
     pub degree: u32,
@@ -57,9 +159,9 @@ pub(crate) struct Map {
 
 /// Cycle attractif trouvé : période et un de ses points.
 #[derive(Clone, Copy, Debug)]
-struct Cycle {
+struct Cycle<N> {
     period: u32,
-    at: Complex64,
+    at: Pt<N>,
 }
 
 impl Map {
@@ -92,17 +194,22 @@ impl Map {
     }
 
     #[inline(always)]
-    fn step(self, z: Complex64, c: Complex64) -> Complex64 {
-        let w = self.low_power(z) * z;
-        (if self.conj { w.conj() } else { w }) + c
+    fn step<N: DirectNum>(self, z: Pt<N>, c: Pt<N>) -> Pt<N> {
+        let mut w = z.sqr();
+        for _ in 2..self.degree {
+            w = w.mul(z);
+        }
+        if self.conj {
+            w.im = w.im.neg();
+        }
+        w.add(c)
     }
 
-    /// Pas du point et de sa dérivée (holomorphe tous les deux pas si `conj`).
+    /// Dérivée après un pas depuis `z` (holomorphe tous les deux pas si `conj`).
     #[inline(always)]
-    fn step_d(self, z: Complex64, d: Complex64, c: Complex64) -> (Complex64, Complex64) {
-        let low = self.low_power(z);
-        let (w, e) = (low * z, low * d * self.degree as f64);
-        if self.conj { (w.conj() + c, e.conj()) } else { (w + c, e) }
+    fn slope(self, z: Complex64, d: Complex64) -> Complex64 {
+        let e = self.low_power(z) * d * self.degree as f64;
+        if self.conj { e.conj() } else { e }
     }
 
     /// `d·m^(d−1)` et `(m + t)^d − m^d − d·m^(d−1)·t` (sans annulation).
@@ -127,14 +234,15 @@ impl Map {
 
     /// Newton sur `f^p(w) = w` depuis `w` : le cycle et son |λ|².
     /// `left` : pas encore permis.
-    fn refine(self, c: Complex64, mut w: Complex64, period: u32, left: &mut u32) -> Option<(Cycle, f64)> {
+    fn refine<N: DirectNum>(self, c: Pt<N>, mut w: Pt<N>, period: u32, left: &mut u32) -> Option<(Cycle<N>, f64)> {
         let period = if self.conj && period % 2 == 1 { period * 2 } else { period };
         let mut last = f64::INFINITY;
         for turn in 0..24 {
             *left = left.checked_sub(period)?;
             let (mut z, mut d) = (w, Complex64::new(1.0, 0.0));
             for _ in 0..period {
-                (z, d) = self.step_d(z, d, c);
+                d = self.slope(z.hi(), d);
+                z = self.step(z, c);
             }
             // Au passage de l'orbite critique près de 0, la dérivée vaut
             // λ(1 − λ/2) ; près d'un cycle déjà connu, λ : loin de là, rien
@@ -142,18 +250,18 @@ impl Map {
             if turn == 0 && !(d.norm_sqr() < 9.0) {
                 return None;
             }
-            let step = (z - w) / (d - 1.0);
+            let step = z.minus(w) / (d - 1.0);
             let size = step.mag();
             // Le pas a cessé de décroître : arrondi atteint. (À voir AVANT le
             // test de divergence, qui rejetterait un cycle trouvé.)
-            if size < 1e-9 && (size < 1e-15 || size >= 0.25 * last) {
+            if size < 1e-9 && (size < 8.0 * N::UNIT || size >= 0.25 * last) {
                 return Some((Cycle { period, at: w }, d.norm_sqr()));
             }
             // (Forme niée : un NaN sort aussi.)
             if !(size < 4.0) || (turn > 5 && size > 0.5 * last) {
                 return None;
             }
-            w -= step;
+            w = w.add(Pt::low(-step));
             last = size;
         }
         None
@@ -161,15 +269,16 @@ impl Map {
 
     /// Cycle attractif du paramètre `c`, cherché aux passages de l'orbite
     /// critique au plus près de 0.
-    fn find(self, c: Complex64, cap: u32) -> Option<Cycle> {
+    fn find<N: DirectNum>(self, c: Pt<N>, effort: Effort) -> Option<Cycle<N>> {
         const KEEP: usize = 6;
-        let mut near = [(0u32, Complex64::new(0.0, 0.0)); KEEP];
+        let zero = Pt::low(Complex64::new(0.0, 0.0));
+        let mut near = [(0u32, zero); KEEP];
         let mut count = 0;
         let mut best = f64::INFINITY;
-        let mut z = Complex64::new(0.0, 0.0);
-        for n in 1..=cap.min(PROBE) {
+        let mut z = zero;
+        for n in 1..=effort.probe {
             z = self.step(z, c);
-            let m = z.norm_sqr();
+            let m = z.hi().norm_sqr();
             if !(m < 1e3) {
                 return None;
             }
@@ -182,7 +291,7 @@ impl Map {
         // Départ : le passage lui-même, dans le bassin de Newton d'une petite
         // composante ; l'orbite finale sinon.
         near.sort_unstable_by_key(|p| p.0);
-        let mut left = newton_steps(cap);
+        let mut left = effort.newton;
         near.iter()
             .filter(|p| p.0 > 0)
             // (Un cycle répulsif trouvé du premier point l'est aussi du second.)
@@ -193,16 +302,18 @@ impl Map {
 
     /// Tout paramètre à moins de `rho` de `c` a-t-il un cycle attractif de cette
     /// période près de `cycle.at` ?
-    fn proves(self, c: Complex64, rho: f64, cycle: Cycle) -> bool {
+    fn proves<N: DirectNum>(self, c: Pt<N>, rho: f64, cycle: Cycle<N>) -> bool {
         let deg = self.degree as f64;
-        let dc = c.mag();
-        let round = 4.0 * deg * U;
+        let dc = c.hi().mag();
+        // Arrondi du point (dans `N`), et du terme linéaire (en f64).
+        let (round, soft) = (4.0 * deg * N::UNIT, 4.0 * deg * U);
         let zero = Complex64::new(0.0, 0.0);
         // Dérive du cycle avec `c` : point fixe de la récurrence sur un tour.
         let (mut z, mut d, mut ab) = (cycle.at, Complex64::new(1.0, 0.0), (zero, zero));
         for _ in 0..cycle.period {
-            ab = self.drift(z, ab);
-            (z, d) = self.step_d(z, d, c);
+            ab = self.drift(z.hi(), ab);
+            d = self.slope(z.hi(), d);
+            z = self.step(z, c);
         }
         if !(d.norm_sqr() < 1.0) {
             return false;
@@ -213,13 +324,13 @@ impl Map {
         let (mut l, mut k, mut s) = (1.0f64, 0.0f64, 0.0f64);
         (z, ab) = (cycle.at, start);
         for _ in 0..cycle.period {
-            let (m, h) = (z.mag(), reach(ab));
+            let (m, h) = (z.hi().mag(), reach(ab));
             let (slope, _) = self.orders(m + h, 0.0);
             let bend = slope * (deg - 1.0) / (2.0 * (m + h));
             k = slope * k + bend * l * l;
             l *= slope;
-            s = slope * s + self.orders(m, h).1 + round * (slope * (m + h) + dc);
-            ab = self.drift(z, ab);
+            s = slope * s + self.orders(m, h).1 + round * (slope * m + dc) + soft * slope * h;
+            ab = self.drift(z.hi(), ab);
             z = self.step(z, c);
         }
         let gap = 1.0 - l;
@@ -233,32 +344,34 @@ impl Map {
             let mut r = r0;
             (z, ab) = (cycle.at, start);
             for _ in 0..cycle.period {
-                let (m, h) = (z.mag() * UP, reach(ab));
+                let (m, h) = (z.hi().mag() * UP, reach(ab));
                 // |(z + h + r)^d − z^d − d·z^(d−1)·h| : le terme linéaire en h
                 // est porté par la dérive.
                 let (slope, rest) = self.orders(m, h + r);
-                r = (slope * r + rest + round * (slope * (m + h) + dc)) * UP;
-                ab = self.drift(z, ab);
+                r = (slope * r + rest + round * (slope * m + dc) + soft * slope * h) * UP;
+                ab = self.drift(z.hi(), ab);
                 z = self.step(z, c);
                 if !(r + h < 2.0) {
                     return false;
                 }
             }
             let slip = reach((ab.0 - start.0, ab.1 - start.1));
-            ((z - cycle.at).mag() + slip + r) * UP < r0
+            (z.minus(cycle.at).mag() + slip + r) * UP < r0
         })
     }
 }
 
 /// Points d'une tuile et leur case.
-pub(crate) struct Tile<'a> {
+pub(crate) struct Tile<'a, N> {
     pub map: Map,
-    pub points: &'a [Complex64],
+    pub points: &'a [Pt<N>],
     /// (ligne, colonne) dans la tuile, lignes croissantes.
     pub cells: &'a [(u32, u32)],
     /// Erreur de chaque point (vide : nulle), arrondi du calcul exclu.
     pub errors: &'a [f64],
     pub cap: u32,
+    /// Cases des blocs où chercher (vide : tous) — une par bloc suffit.
+    pub hints: &'a [(u32, u32)],
 }
 
 /// Issue d'un bloc.
@@ -271,17 +384,18 @@ enum Found {
     Outside,
 }
 
-struct Search<'a> {
-    tile: &'a Tile<'a>,
+struct Search<'a, N> {
+    tile: &'a Tile<'a, N>,
+    effort: Effort,
     /// Case → indice de point + 1.
     grid: Vec<u32>,
     side: (usize, usize),
     /// Cycles vus dans la tuile, le plus récent en dernier.
-    known: Vec<Cycle>,
+    known: Vec<Cycle<N>>,
     proved: Vec<Option<Complex64>>,
 }
 
-impl Tile<'_> {
+impl<N: DirectNum> Tile<'_, N> {
     /// Pour chaque point : `Some(z)` si son orbite est prouvée bornée.
     pub(crate) fn prove(&self) -> Vec<Option<Complex64>> {
         let side = self.cells.iter().fold((0, 0), |s, c| (s.0.max(c.1 as usize + 1), s.1.max(c.0 as usize + 1)));
@@ -289,12 +403,20 @@ impl Tile<'_> {
         for (k, &(j, i)) in self.cells.iter().enumerate() {
             grid[j as usize * side.0 + i as usize] = k as u32 + 1;
         }
-        let mut s = Search { tile: self, grid, side, known: Vec::new(), proved: vec![None; self.points.len()] };
+        let effort = Effort::new::<N>(self.cap, if N::UNIT < 1e-20 { 2 } else { 8 });
+        let mut s = Search { tile: self, effort, grid, side, known: Vec::new(), proved: vec![None; self.points.len()] };
         // D'abord les blocs entiers, qui font connaître les cycles ; puis les
         // blocs manqués, découpés s'ils touchent l'intérieur.
         let wide = side.0.div_ceil(BLOCK);
         let found: Vec<Found> = (0..side.1.div_ceil(BLOCK) * wide)
-            .map(|b| s.block(b % wide * BLOCK, b / wide * BLOCK, BLOCK, true))
+            .map(|b| {
+                let (x, y) = (b % wide, b / wide);
+                let hinted = |&(j, i): &(u32, u32)| (i as usize / BLOCK, j as usize / BLOCK) == (x, y);
+                if !self.hints.is_empty() && !self.hints.iter().any(hinted) {
+                    return Found::Outside;
+                }
+                s.block(x * BLOCK, y * BLOCK, BLOCK, true)
+            })
             .collect();
         for (b, &f) in found.iter().enumerate() {
             let near = |ok: bool, d: usize| ok && matches!(found.get(b.wrapping_sub(d)), Some(Found::Proved));
@@ -312,6 +434,7 @@ impl Tile<'_> {
     /// cela réussit (des orbites chaotiques longues, rien n'est à prouver).
     pub(crate) fn prove_each(&self) -> Vec<Option<Complex64>> {
         let mut known = Vec::new();
+        let effort = Effort::new::<N>(self.cap, 8);
         // Un essai vaut quelques milliers de pas : un succès en paie d'autant
         // plus d'échecs que le plafond est haut.
         let gain = (self.cap / 4096) as i32;
@@ -326,33 +449,33 @@ impl Tile<'_> {
                 let rho = self.radius(k);
                 let cycle = self
                     .map
-                    .from_known(c, &known, self.cap)
+                    .from_known(c, &known, effort)
                     .filter(|&y| self.map.proves(c, rho, y))
-                    .or_else(|| self.map.find(c, self.cap).filter(|&y| self.map.proves(c, rho, y)));
+                    .or_else(|| self.map.find(c, effort).filter(|&y| self.map.proves(c, rho, y)));
                 score = (score + if cycle.is_some() { gain } else { -1 }).min(32 + gain);
                 note(&mut known, cycle?);
-                cycle.map(|y| y.at)
+                cycle.map(|y| y.at.hi())
             })
             .collect()
     }
 
     /// Incertitude du point `k`.
     fn radius(&self, k: usize) -> f64 {
-        self.errors.get(k).copied().unwrap_or(0.0) + 8.0 * U * (self.points[k].mag() + 1.0)
+        self.errors.get(k).copied().unwrap_or(0.0) + 8.0 * N::UNIT * (self.points[k].hi().mag() + 1.0)
     }
 }
 
 impl Map {
     /// Un cycle déjà vu, suivi jusqu'à `c`.
-    fn from_known(self, c: Complex64, known: &[Cycle], cap: u32) -> Option<Cycle> {
-        let mut left = newton_steps(cap);
+    fn from_known<N: DirectNum>(self, c: Pt<N>, known: &[Cycle<N>], effort: Effort) -> Option<Cycle<N>> {
+        let mut left = effort.newton;
         let mut tries = known.iter().rev().filter_map(|y| self.refine(c, y.at, y.period, &mut left));
         tries.find(|y| y.1 < 1.0).map(|y| y.0)
     }
 }
 
 /// Garde les deux derniers cycles de périodes différentes.
-fn note(known: &mut Vec<Cycle>, cycle: Cycle) {
+fn note<N>(known: &mut Vec<Cycle<N>>, cycle: Cycle<N>) {
     known.retain(|k| k.period != cycle.period);
     known.push(cycle);
     if known.len() > 2 {
@@ -360,7 +483,7 @@ fn note(known: &mut Vec<Cycle>, cycle: Cycle) {
     }
 }
 
-impl Search<'_> {
+impl<N: DirectNum> Search<'_, N> {
     fn block(&mut self, x: usize, y: usize, size: usize, search: bool) -> Found {
         let (w, h) = self.side;
         let (x1, y1) = ((x + size).min(w), (y + size).min(h));
@@ -371,20 +494,20 @@ impl Search<'_> {
         };
         let (tile, map) = (self.tile, self.tile.map);
         let c = tile.points[k as usize];
-        let known = map.from_known(c, &self.known, tile.cap);
-        let Some(cycle) = known.or_else(|| if search { map.find(c, tile.cap) } else { None }) else {
+        let known = map.from_known(c, &self.known, self.effort);
+        let Some(cycle) = known.or_else(|| if search { map.find(c, self.effort) } else { None }) else {
             return Found::Outside;
         };
         note(&mut self.known, cycle);
         let rho = cells().filter_map(|a| self.grid[a].checked_sub(1)).fold(0.0f64, |r, k| {
-            r.max((tile.points[k as usize] - c).mag() * UP + tile.radius(k as usize))
+            r.max(tile.points[k as usize].minus(c).mag() * UP + tile.radius(k as usize))
         });
         if !map.proves(c, rho, cycle) {
             return Found::Inside;
         }
         for a in cells() {
             if let Some(k) = self.grid[a].checked_sub(1) {
-                self.proved[k as usize] = Some(cycle.at);
+                self.proved[k as usize] = Some(cycle.at.hi());
             }
         }
         Found::Proved
@@ -392,6 +515,11 @@ impl Search<'_> {
 
     fn split(&mut self, x: usize, y: usize, size: usize) {
         let half = size / 2;
+        // Un essai fait ~8 tours du cycle : que le bloc en épargne davantage.
+        let turns = self.known.last().map_or(0, |y| y.period) as u64 * 8 * self.effort.price as u64;
+        if (half * half) as u64 * (self.tile.cap as u64) < turns {
+            return;
+        }
         for (x, y) in [(x, y), (x + half, y), (x, y + half), (x + half, y + half)] {
             if x < self.side.0 && y < self.side.1 {
                 let found = self.block(x, y, half, false);
@@ -424,8 +552,9 @@ pub(crate) fn settle(
     run: impl Fn(&[Complex64], &[f64], u32) -> Vec<(u32, Complex64, bool)>,
 ) -> Vec<(u32, Complex64, bool)> {
     let done = |z: Option<Complex64>| z.map(|z| (cap, z, false));
+    let exact: Vec<Pt<f64>> = points.iter().map(|&z| z.into()).collect();
     let mut out: Vec<Option<(u32, Complex64, bool)>> =
-        Tile { map, points, cells, errors, cap }.prove().into_iter().map(done).collect();
+        Tile { map, points: &exact, cells, errors, cap, hints: &[] }.prove().into_iter().map(done).collect();
     let pick = |todo: &[usize]| -> (Vec<Complex64>, Vec<f64>) {
         let errors = if errors.is_empty() { Vec::new() } else { todo.iter().map(|&k| errors[k]).collect() };
         (todo.iter().map(|&k| points[k]).collect(), errors)
@@ -440,8 +569,9 @@ pub(crate) fn settle(
             out[k] = (r.0 < short).then_some(r);
         }
         let todo = left(&out);
-        let (points, errors) = pick(&todo);
-        let tile = Tile { map, points: &points, cells: &[], errors: &errors, cap };
+        let points: Vec<_> = todo.iter().map(|&k| exact[k]).collect();
+        let errors = pick(&todo).1;
+        let tile = Tile { map, points: &points, cells: &[], errors: &errors, cap, hints: &[] };
         for (&k, z) in todo.iter().zip(tile.prove_each()) {
             out[k] = done(z);
         }
