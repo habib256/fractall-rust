@@ -1,4 +1,4 @@
-//! Premier étage de la correction directe : les pixels chaotiques dont l'orbite
+//! Premier étage des corrections directe et scalaire : les pixels chaotiques dont l'orbite
 //! est PROUVÉE bornée ([`trapping`]) gardent le plafond, sans être itérés.
 //!
 //! Sont essayés les pixels signalés que le f64 mène au plafond ; ce qu'il en dit
@@ -13,9 +13,9 @@ use num_complex::Complex64;
 use rug::Float;
 
 use super::{direct_points, long_stages, perf_enabled, DcGmpContext};
-use crate::fractal::bytecode::trapping::{self, Candidate, Search};
-use crate::fractal::bytecode::{Formula, Phase};
-use crate::fractal::FractalParams;
+use crate::fractal::bytecode::trapping::{Candidate, Rule, Search};
+use crate::fractal::bytecode::Formula;
+use crate::fractal::{FractalParams, FractalType};
 
 /// `FRACTALL_TRAPPING=0` : chaque orbite bornée est itérée jusqu'au plafond (lu
 /// une fois).
@@ -26,9 +26,9 @@ fn enabled() -> bool {
 
 /// Sépare `flagged` en pixels prouvés bornés et pixels à itérer.
 /// `current` : comptes et `z` f64 de l'image entière.
-pub(super) fn split_bounded(
+pub(crate) fn split_bounded(
     params: &FractalParams,
-    phases: &[Phase],
+    rule: Rule,
     (cx, cy): (&Float, &Float),
     dc_ctx: &DcGmpContext,
     flagged: &[usize],
@@ -37,7 +37,7 @@ pub(super) fn split_bounded(
 ) -> super::long_stages::Out {
     let cap = params.iteration_max;
     let capped: Vec<usize> = flagged.iter().copied().filter(|&i| current.0[i] >= cap).collect();
-    if capped.is_empty() || !enabled() || !trapping::supported(phases) {
+    if capped.is_empty() || !enabled() || !rule.supported() {
         return (Vec::new(), flagged.to_vec());
     }
     let t = Instant::now();
@@ -49,12 +49,21 @@ pub(super) fn split_bounded(
         .filter(|(_, p)| p.0.is_finite() && p.1.is_finite())
         .map(|(&i, point)| Candidate { at: ((i % width) as u32, (i / width) as u32), point })
         .collect();
+    let seed = Some((params.seed.re, params.seed.im));
+    let ty = params.fractal_type;
+    let (start, param) = match rule {
+        Rule::Barnsley if ty == FractalType::BarnsleyMandelbrot => (None, None),
+        _ if Formula::is_julia_for(ty) || matches!(ty, FractalType::BarnsleyJulia | FractalType::MultibrotJulia) => {
+            (None, seed)
+        }
+        _ => (seed, None),
+    };
     let search = Search {
-        phases,
-        julia: Formula::is_julia_for(params.fractal_type),
-        other: (params.seed.re, params.seed.im),
+        rule,
+        start,
+        param,
         bailout: params.bailout,
-        pixel_ns: long_stages::capped_orbit_cost(phases, cap),
+        pixel_ns: long_stages::capped_orbit_cost(rule, params),
         cancel,
     };
     let mut proved: Vec<usize> =

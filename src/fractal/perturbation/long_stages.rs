@@ -22,7 +22,9 @@ use rug::{Float, Integer};
 use super::{direct_point, direct_stage_fits, perf_enabled, DcGmpContext};
 use crate::fractal::bytecode::direct_dd::{DirectDdResult, E_MAX};
 use crate::fractal::bytecode::direct_fixed::{self as fx, Map};
+use crate::fractal::bytecode::trapping::Rule;
 use crate::fractal::bytecode::{Formula, Op, Phase};
+use crate::gpu::fixed as gpu;
 use crate::fractal::{work, FractalParams, FractalType, PlaneTransform};
 
 /// Largeurs possibles, en chiffres de 28 bits. Les phases polynomiales ont déjà
@@ -81,15 +83,29 @@ fn big_pass(n: f64, bits: f64) -> f64 {
     n * 3.0 * (200.0 + 0.35 * (bits / 64.0).powf(1.7))
 }
 
-/// Coût modèle (ns) d'une orbite chaotique menée au plafond `cap`, refus des
+/// Coût modèle (ns) d'une orbite chaotique menée au plafond, refus des
 /// largeurs trop courtes compris : ~0,5 bit par itération sur les familles à
-/// pliage.
-pub(super) fn capped_orbit_cost(phase: &[Phase], cap: u32) -> f64 {
-    let (n, digits) = (cap as f64, 2.0 + cap as f64 * 0.5 / 28.0);
-    if digits > fx::WIDEST as f64 {
-        return big_cost(n, digits);
+/// pliage, 0,3 pour Barnsley, 0,16 pour `z^2,5`.
+pub(super) fn capped_orbit_cost(rule: Rule, params: &FractalParams) -> f64 {
+    let n = params.iteration_max as f64;
+    let digits = |rate: f64| 2.0 + n * rate / 28.0;
+    let (map, digits) = match rule {
+        Rule::Phases(phase) => (Map::Phases(phase), digits(0.5)),
+        Rule::Barnsley => (Map::Barnsley, digits(0.3)),
+        Rule::Power(d) => match crate::fractal::iterations::half_integer_power(d) {
+            Some(k) if k >= 2 => (Map::HalfPower(k), digits(0.16)),
+            // Pas de virgule fixe : GMP à précision croissante.
+            _ => return 3.0 * n * crate::render::gmp_converge::step_ns(params, (n * 0.16) as u32 + 256),
+        },
+    };
+    if digits <= map.widest() as f64 {
+        return 1.7 * orbit_cost(map, n, digits, digits);
     }
-    1.7 * orbit_cost(Map::Phases(phase), n, digits, digits)
+    match map {
+        Map::Phases(_) => big_cost(n, digits),
+        // Au-delà de la dernière largeur l'orbite est abandonnée là.
+        _ => 1.7 * orbit_cost(map, n, digits, map.widest() as f64),
+    }
 }
 
 /// Un pixel de l'échantillon : itérations et chiffres nécessaires.
@@ -134,8 +150,11 @@ fn pixel_cost(map: Map, p: &Need, plan: &[usize]) -> f64 {
 fn run_width(ctx: &Job, w: usize, pixels: &[usize], cancel: &AtomicBool) -> Vec<DirectDdResult> {
     let t = Instant::now();
     let mut out = Vec::with_capacity(pixels.len());
-    for chunk in pixels.chunks(CHUNK) {
-        out.extend(ctx.fixed(w, chunk, cancel));
+    // Travail au plus : assez pour réveiller la carte graphique ?
+    let work = pixels.len() as f64 * ctx.params.iteration_max as f64 * 0.3 * step_cost(ctx.map, w as f64);
+    let on_gpu = gpu::worth(ctx.map, w, work);
+    for chunk in pixels.chunks(if on_gpu { gpu::slots(w) } else { CHUNK }) {
+        out.extend(ctx.fixed(w, chunk, on_gpu, cancel));
     }
     if perf_enabled() {
         let ok = out.iter().filter(|r| r.reliable).count();
@@ -297,7 +316,7 @@ impl Job<'_> {
     }
 
     /// `pixels` à `w` chiffres ; un point hors du domaine est refusé.
-    fn fixed(&self, w: usize, pixels: &[usize], cancel: &AtomicBool) -> Vec<DirectDdResult> {
+    fn fixed(&self, w: usize, pixels: &[usize], on_gpu: bool, cancel: &AtomicBool) -> Vec<DirectDdResult> {
         let p = self.params;
         let (cx, cy, dc) = self.frame(fx::frac_bits(w) + 64);
         let (width, height) = (p.width.max(1) as usize, p.height.max(1) as usize);
@@ -341,17 +360,17 @@ impl Job<'_> {
             let (i, j) = at(inside[m]);
             (xs[i].as_deref().unwrap_or(&sx), ys[j].as_deref().unwrap_or(&sy))
         };
-        let tried = fx::iterate_wide(
-            self.map,
-            w,
-            inside.len(),
-            &point,
-            (&sx, &sy),
-            self.julia,
-            p.iteration_max,
-            p.bailout,
-            cancel,
-        );
+        let (n, seed, cap) = (inside.len(), (&sx[..], &sy[..]), p.iteration_max);
+        let on_gpu = if on_gpu {
+            let at: Vec<_> = inside.iter().map(|&k| at(k)).map(|(i, j)| (i as u32, j as u32)).collect();
+            let points = gpu::Points { xs: &xs, ys: &ys, at: &at };
+            gpu::iterate_wide(self.map, w, points, seed, self.julia, cap, p.bailout, cancel)
+        } else {
+            None
+        };
+        let tried = on_gpu.unwrap_or_else(|| {
+            fx::iterate_wide(self.map, w, n, &point, seed, self.julia, cap, p.bailout, cancel)
+        });
         for (k, r) in inside.into_iter().zip(tried) {
             out[k] = r;
         }

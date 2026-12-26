@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod bytecode_kernel_test;
+pub mod fixed;
 
 use std::num::NonZeroU64;
 use std::sync::mpsc::RecvTimeoutError;

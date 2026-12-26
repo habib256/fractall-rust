@@ -110,6 +110,8 @@ use rug::Float;
 
 use crate::fractal::bytecode::direct_dd::{dd_from_gmp, qd_from_gmp};
 use crate::fractal::bytecode::direct_fixed::Map;
+use crate::fractal::bytecode::trapping::Rule;
+use crate::fractal::perturbation::bounded::split_bounded;
 use crate::fractal::perturbation::long_stages::long_stages;
 use crate::fractal::perturbation::direct_points;
 use crate::render::scalar_newton;
@@ -1396,6 +1398,18 @@ fn fixed_map(params: &FractalParams) -> Option<Map<'static>> {
     (crate::fractal::bytecode::direct_dd::direct_qd_enabled() && map.supported(params.bailout)).then_some(map)
 }
 
+/// Règle du type pour la preuve d'orbite bornée, s'il est coupé.
+fn cut_rule(params: &FractalParams) -> Option<Rule<'static>> {
+    match params.fractal_type {
+        FractalType::BarnsleyJulia | FractalType::BarnsleyMandelbrot => Some(Rule::Barnsley),
+        FractalType::Multibrot | FractalType::MultibrotJulia => {
+            // Demi-entières : la virgule fixe y coûte moins que les essais.
+            tracked_any_power(params).map(Rule::Power)
+        }
+        _ => None,
+    }
+}
+
 /// Précision minimale de l'étage GMP qui suit le double-double.
 const GMP_FLOOR_BITS: u32 = 256;
 
@@ -1416,6 +1430,15 @@ pub fn correct(
     let cx = parse_at(prec, &params.center_x_hp, params.center_x);
     let cy = parse_at(prec, &params.center_y_hp, params.center_y);
     let dc_ctx = DcGmpContext::new(params, prec);
+    // Orbites chaotiques prouvées bornées : le plafond, sans les itérer.
+    let kept;
+    let flagged = if let Some(rule) = cut_rule(params) {
+        let current = (&iterations[..], &zs[..]);
+        kept = split_bounded(params, rule, (&cx, &cy), &dc_ctx, flagged, current, cancel).1;
+        &kept[..]
+    } else {
+        flagged
+    };
     // Point exact de chaque pixel (centre HP + dc en GMP), arrondi en dd.
     let points: Vec<(Dd, Dd)> = direct_points(params, &cx, &cy, &dc_ctx, flagged, dd_from_gmp);
     // Tout type suivi a son étage dd ; sinon tout part au GMP.

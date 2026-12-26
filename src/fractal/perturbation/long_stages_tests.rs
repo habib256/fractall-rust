@@ -30,7 +30,7 @@ fn traced_gmp_agrees_with_the_wide_stage() {
     for (p, phases) in [buffalo(1500), scene(FractalType::BurningShip, "-0.857635498046875", "-0.591802978515625", 1500)] {
         let ctx = Job { params: &p, map: Map::Phases(&phases), julia: false };
         let pixels: Vec<usize> = (0..360).step_by(7).collect();
-        let wide = ctx.fixed(fx::WIDEST, &pixels, &cancel);
+        let wide = ctx.fixed(fx::WIDEST, &pixels, false, &cancel);
         let (mut refused, mut late) = (0, 0);
         for (&idx, w) in pixels.iter().zip(&wide) {
             assert!(w.reliable, "pixel {idx}");
@@ -122,7 +122,7 @@ fn fixed_maps_match_gmp() {
         let pixels: Vec<usize> = (0..360).collect();
         let mut kept = vec![];
         for w in [9, 13, 18, 24, 36, 54] {
-            let got = ctx.fixed(w, &pixels, &cancel);
+            let got = ctx.fixed(w, &pixels, false, &cancel);
             for (k, r) in got.iter().enumerate() {
                 assert!(!r.reliable || r.iteration == a[k], "{ty:?} {power} {w} chiffres, pixel {k} : {} ≠ {}", r.iteration, a[k]);
             }
@@ -167,7 +167,7 @@ fn pixels_exactly_on_a_branch_axis_match_gmp() {
         // À 1e-400 de l'axe, l'abscisse n'est nulle qu'une fois arrondie.
         *(if cut { &mut p.center_y_hp } else { &mut p.center_x_hp }) = Some("-1e-400".into());
         let near = Job { params: &p, map, julia: matches!(ty, FractalType::BarnsleyJulia | FractalType::MultibrotJulia) };
-        let r = near.fixed(13, &[probe], &AtomicBool::new(false));
+        let r = near.fixed(13, &[probe], false, &AtomicBool::new(false));
         assert!(!r[0].reliable, "{ty:?} : signe deviné");
     }
 }

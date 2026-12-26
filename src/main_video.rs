@@ -83,6 +83,7 @@ enum Cmd {
 }
 
 fn main() {
+    fractall_cli::gpu::fixed::allow(true);
     let cli = Cli::parse();
     let result: Result<(), Box<dyn std::error::Error>> = match cli.cmd {
         Cmd::Plan { config, project } => video::plan_project(&config, &project).map(|m| {

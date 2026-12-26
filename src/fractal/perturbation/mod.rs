@@ -545,8 +545,9 @@ pub(crate) fn direct_stages(
     current: Option<(&[u32], &[Complex64])>,
     cancel: &AtomicBool,
 ) -> (Vec<(usize, u32, Complex64)>, Vec<usize>) {
+    use crate::fractal::bytecode::trapping::Rule;
     let (bounded, flagged) = match current {
-        Some(current) => bounded::split_bounded(params, phase, (cx, cy), dc_ctx, flagged, current, cancel),
+        Some(current) => bounded::split_bounded(params, Rule::Phases(phase), (cx, cy), dc_ctx, flagged, current, cancel),
         None => (Vec::new(), flagged.to_vec()),
     };
     let flagged = &flagged[..];
@@ -1049,7 +1050,7 @@ pub mod nonconformal;
 pub mod nucleus;
 pub mod orbit;
 mod orbit_par;
-mod bounded;
+pub(crate) mod bounded;
 pub mod pixel_math;
 mod precision;
 mod progress;

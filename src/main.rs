@@ -1371,6 +1371,8 @@ fn run_density(
 
 fn main() {
     let cli = Cli::parse();
+    // La sonde d'itérations s'en sert déjà.
+    gpu::fixed::allow(!cli.no_gpu);
 
     if cli.save_density.is_some() && (cli.from_map.is_some() || cli.wisdom_bench) {
         eprintln!("--save-density requires a density calculation");
