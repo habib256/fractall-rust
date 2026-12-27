@@ -189,6 +189,10 @@ pub struct DensitySession {
     /// batch clears and merges a full frame; the result never depends on it.
     #[serde(skip)]
     pace: u64,
+    /// Points deposited per proposal by the previous batch: picks shared or
+    /// per-thread planes, never the result.
+    #[serde(skip)]
+    touches: f64,
 }
 
 // A GUI save may override presentation and budget while the worker keeps
@@ -397,6 +401,7 @@ impl DensitySession {
             metropolis,
             resume_target: None,
             pace: 0,
+            touches: 0.0,
             phase: 0,
             stages: (geometry
                 .cover_x
@@ -499,11 +504,14 @@ impl DensitySession {
             let geometry = AnnealGeometry::new(&self.params, None);
             let first = (self.params.width as u64 * self.params.height as u64 / 4).clamp(BATCH, 65_536);
             let pace = self.pace.max(first);
+            let warmup = self.metropolis && self.phase <= self.stages;
             let started = std::time::Instant::now();
             let done = self.batch(&sampler, &geometry, &orbit, budget.min(pace), cancel)?;
-            // Aim at 50 to 200 ms: previews and cancellation stay responsive.
+            // Aim at 100 to 200 ms: previews and cancellation stay responsive.
+            // Warmup stages do not follow the budget: their time says nothing.
             self.pace = match started.elapsed().as_millis() {
-                0..50 => pace.saturating_mul(2),
+                _ if warmup => pace,
+                0..100 => pace.saturating_mul(2),
                 200.. => (pace / 2).max(first),
                 _ => pace,
             };
@@ -576,12 +584,13 @@ impl DensitySession {
         };
         // Warmup only scores trajectories. No deposits, allocation or full-frame
         // merge are needed until measurement starts.
-        let density = (!warmup).then(|| {
+        let mut density = (!warmup).then(|| {
             let mut d = Density::new(
                 self.output.channels.len(),
                 self.params.width as usize,
                 self.params.height as usize,
             );
+            d.expect((self.touches * budget as f64) as u64);
             d.filter = self.params.density.filter;
             d.thresholds = self.params.density.nebula_thresholds;
             d
@@ -593,7 +602,7 @@ impl DensitySession {
             .map(|saved| -> Result<_, String> {
                 let Some(saved) = saved else { return Ok(None) };
                 let point = sampler.load_point(&saved.point)?;
-                let mut trajectory = Vec::new();
+                let mut trajectory = Trajectory::new();
                 let trace = sampler.trace_compact(&point, orbit, &mut trajectory);
                 Ok(Some(ChainState {
                     point,
@@ -614,7 +623,7 @@ impl DensitySession {
             .zip(rngs.par_iter_mut())
             .enumerate()
             .map(|(id, (state, rng))| {
-                let mut path = Vec::new();
+                let mut path = Trajectory::new();
                 if self.metropolis {
                     let steps = if warmup {
                         if self.phase == self.stages {
@@ -671,7 +680,8 @@ impl DensitySession {
         if cancel.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        if let Some(density) = &density {
+        if let Some(density) = &mut density {
+            density.gather();
             if density.overflow.load(Ordering::Relaxed) {
                 return Err("density accumulator overflow".into());
             }
@@ -729,6 +739,7 @@ impl DensitySession {
             .collect();
         self.rngs = rngs;
         if let Some(density) = density {
+            self.touches = density.touches as f64 / total.0.max(1) as f64;
             for (dst, src) in self
                 .output
                 .channels
@@ -971,7 +982,9 @@ mod tests {
     fn bilinear_deposit_conserves_mass_before_clipping_and_matches_score() {
         let mut d = Density::new(1, 4, 4);
         d.filter = DepositFilter::Bilinear;
-        d.splat(&vec![(1.25, 2.25)], WEIGHT_SCALE, 1, 0);
+        let mut trajectory = Trajectory::new();
+        trajectory.push((1.25, 2.25));
+        d.splat(&trajectory, WEIGHT_SCALE, 1, 0);
         assert_eq!(
             d.channels[0]
                 .iter()
@@ -981,7 +994,8 @@ mod tests {
         );
         let mut d = Density::new(1, 4, 4);
         d.filter = DepositFilter::Bilinear;
-        let trajectory = vec![(-0.25, 1.5)];
+        trajectory.clear();
+        trajectory.push((-0.25, 1.5));
         d.splat(&trajectory, WEIGHT_SCALE, 1, 0);
         assert_eq!(
             d.channels[0]

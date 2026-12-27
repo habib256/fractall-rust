@@ -57,8 +57,10 @@ use rug::{Complex, Float};
 use super::FractalParams;
 use super::density_params::{DepositFilter, DensityRegime};
 mod session;
+mod trajectory;
 pub mod diagnostics;
 pub use session::*;
+use trajectory::{Points, Trajectory};
 
 /// Domaine canonique des `c` : la vue par défaut des types de densité.
 pub(crate) const SAMPLE_CENTER_X: f64 = -0.5;
@@ -158,6 +160,18 @@ struct Trace {
 }
 
 impl Trace {
+    /// La trajectoire en morceaux de même nombre de passages (cf. `turns`).
+    fn parts<'a>(&self, points: Points<'a>) -> [(Points<'a>, u64); 3] {
+        if self.missing == 0 {
+            let (all, none) = points.split_at(points.len());
+            return [(all, 1), (none, 1), (none, 1)];
+        }
+        let (head, cycle) = points.split_at(points.len() - self.period);
+        let (more, less) = cycle.split_at(self.missing % self.period);
+        let turns = 1 + (self.missing / self.period) as u64;
+        [(head, 1), (more, turns + 1), (less, turns)]
+    }
+
     /// Nombre de passages de l'orbite au point `i` d'une trajectoire de `len`.
     #[inline(always)]
     fn turns(&self, i: usize, len: usize) -> u64 {
@@ -168,12 +182,6 @@ impl Trace {
         1 + (self.missing / self.period + usize::from(k < self.missing % self.period)) as u64
     }
 }
-
-/// Trajectoire en coordonnées **fraction de pixel** de la vue cible : `(0, 0)`
-/// est le coin haut-gauche, `(width, height)` le coin bas-droit. Ce système
-/// garde toute la résolution près de la fenêtre, même quand celle-ci est à
-/// 1e-40 du reste du plan.
-type Trajectory = Vec<(f64, f64)>;
 
 /// Destination des projections pendant la phase de mesure — `None` pendant
 /// l'amorçage, qui ne dépose rien.
@@ -202,7 +210,8 @@ struct Score {
 impl Window {
     /// Distance d'un point à la fenêtre, en demi-largeurs de celle-ci : nulle à
     /// l'intérieur, 1 à une fenêtre de distance.
-    fn distance(&self, point: &(f64, f64)) -> f64 {
+    #[inline(always)]
+    fn distance(&self, point: (f64, f64)) -> f64 {
         let half_x = (self.max_x - self.min_x) * 0.5;
         let half_y = (self.max_y - self.min_y) * 0.5;
         let center_x = (self.min_x + self.max_x) * 0.5;
@@ -228,16 +237,10 @@ impl Window {
     /// indépendantes de l'ordre — un cycle compté (`trace.missing`) vaut au bit
     /// près le même cycle itéré, et les points se somment par voies.
     fn score(&self, trajectory: &Trajectory, trace: &Trace) -> Score {
-        let cycle = trajectory.len() - if trace.missing > 0 { trace.period } else { 0 };
-        let (head, tail) = trajectory.split_at(cycle);
-        let mut sum = self.score_points(head);
-        if trace.missing > 0 {
-            let (more, less) = tail.split_at(trace.missing % trace.period);
-            let turns = (1 + trace.missing / trace.period) as f64;
-            for (points, turns) in [(more, turns + 1.0), (less, turns)] {
-                let part = self.score_points(points);
-                sum = std::array::from_fn(|k| sum[k] + turns * part[k]);
-            }
+        let mut sum = [0.0; 3];
+        for (points, turns) in trace.parts(trajectory.points()) {
+            let part = self.score_points(points);
+            sum = std::array::from_fn(|k| sum[k] + turns as f64 * part[k]);
         }
         let [mass, near, hits] = sum;
         Score { soft: mass / Self::MASS + near / Self::NEAR, hits: hits as u32 }
@@ -249,7 +252,7 @@ impl Window {
 
     /// `[masse, proximité, touches]` de points visités une fois.
     #[inline]
-    fn score_points(&self, points: &[(f64, f64)]) -> [f64; 3] {
+    fn score_points(&self, points: Points) -> [f64; 3] {
         /// Poids du terme de proximité, assez petit pour que la somme sur une
         /// orbite entière reste très en dessous d'une seule touche.
         const PROXIMITY: f64 = 1.0e-6 * Window::NEAR;
@@ -258,7 +261,7 @@ impl Window {
         const LANES: usize = 8;
 
         // Proximité d'un point du dehors ; hors plage ou NaN : une unité.
-        let near = |p: &(f64, f64)| {
+        let near = |p: (f64, f64)| {
             let spread = 1.0 + self.distance(p);
             let v = (PROXIMITY / (spread * spread) + ROUND) - ROUND;
             if v > 1.0 { v } else { 1.0 }
@@ -282,22 +285,30 @@ impl Window {
             }
             return sum;
         }
-        let one = |p: &(f64, f64)| {
-            let inside = (p.0 >= self.min_x) & (p.0 < self.max_x) & (p.1 >= self.min_y) & (p.1 < self.max_y);
+        let within =
+            |p: (f64, f64)| (p.0 >= self.min_x) & (p.0 < self.max_x) & (p.1 >= self.min_y) & (p.1 < self.max_y);
+        let one = |p: (f64, f64)| {
+            let inside = within(p);
             let n = near(p);
             (if inside { 1.0 } else { 0.0 }, if inside { 0.0 } else { n })
         };
         let (mut hits, mut away) = ([0.0; LANES], [0.0; LANES]);
-        let mut chunks = points.chunks_exact(LANES);
-        for chunk in &mut chunks {
-            let v: [(f64, f64); LANES] = std::array::from_fn(|l| one(&chunk[l]));
+        let (chunks, last) = points.lanes::<LANES>();
+        for (x, y) in chunks {
+            // Paquet entier dans la fenêtre : ni racine ni division.
+            let inside: [bool; LANES] = std::array::from_fn(|l| within((x[l], y[l])));
+            if inside.iter().fold(true, |a, b| a & b) {
+                hits[0] += LANES as f64;
+                continue;
+            }
+            let v: [(f64, f64); LANES] = std::array::from_fn(|l| one((x[l], y[l])));
             for l in 0..LANES {
                 hits[l] += v[l].0;
                 away[l] += v[l].1;
             }
         }
         let (mut hits, mut away) = (hits.iter().sum::<f64>(), away.iter().sum::<f64>());
-        for point in chunks.remainder() {
+        for point in last.iter() {
             let (h, a) = one(point);
             hits += h;
             away += a;
@@ -427,22 +438,28 @@ impl F64Sampler {
         let mut checkpoint = [u64::MAX; 2];
         let (mut checkpoint_iter, mut checkpoint_next) = (0u32, 8u32);
 
-        for iter in 0..spec.iter_max {
-            if iter % 64 == 0 && self.cancel.load(Ordering::Relaxed) { out.clear(); return Trace::default(); }
-            z = z * z + c;
-
-            if !z.re.is_finite() || !z.im.is_finite() {
-                escaped = spec.nan_counts_as_escape;
-                break;
+        let mut next = 0;
+        'orbit: while next < spec.iter_max {
+            if next % 64 == 0 && self.cancel.load(Ordering::Relaxed) { out.clear(); return Trace::default(); }
+            // Par huit points : la place est réservée une fois.
+            let first = next;
+            next = spec.iter_max.min(first + trajectory::BLOCK as u32);
+            let (xs, ys) = out.room();
+            for k in 0..(next - first) as usize {
+                z = z * z + c;
+                (xs[k], ys[k]) = self.project(z);
+                // Une norme sous la borne est finie : un seul test par pas.
+                if z.norm_sqr() <= spec.bailout_sq {
+                    continue;
+                }
+                let finite = z.re.is_finite() && z.im.is_finite();
+                escaped = finite || spec.nan_counts_as_escape;
+                escape_iter = if finite { first + k as u32 + 1 } else { 0 };
+                out.grow(k + finite as usize);
+                break 'orbit;
             }
-
-            out.push(self.project(z));
-
-            if z.norm_sqr() > spec.bailout_sq {
-                escaped = true;
-                escape_iter = iter + 1;
-                break;
-            }
+            out.grow((next - first) as usize);
+            let iter = next - 1;
 
             if self.cycle_cut && iter % 8 == 7 {
                 let bits = [z.re.to_bits(), z.im.to_bits()];
@@ -462,12 +479,10 @@ impl F64Sampler {
         }
 
         if missing > 0 && !compact {
-            for k in out.len() - period..out.len() - period + missing {
-                out.push(out[k]);
-            }
+            out.repeat(period, missing);
             missing = 0;
         }
-        if !spec.keep_escaped { out.drain(..(self.transient as usize).min(out.len())); }
+        if !spec.keep_escaped { out.skip(self.transient as usize); }
         Trace {
             kept: escaped == spec.keep_escaped && (!escaped || escape_iter >= self.minimum_escape) && !out.is_empty(),
             escape_iter,
@@ -609,7 +624,7 @@ impl Sampler for MpcSampler {
             }
         }
 
-        if !spec.keep_escaped { out.drain(..(self.transient as usize).min(out.len())); }
+        if !spec.keep_escaped { out.skip(self.transient as usize); }
         Trace {
             kept: escaped == spec.keep_escaped && (!escaped || escape_iter >= self.minimum_escape) && !out.is_empty(),
             escape_iter,
@@ -644,7 +659,44 @@ struct Density {
     overflow: AtomicBool,
     thresholds: [u32; 3],
     groups: Vec<Vec<AtomicU64>>,
+    /// Case de diagnostic (16 × 12) de chaque colonne et de chaque ligne.
+    coarse_x: Vec<u8>,
+    coarse_y: Vec<u8>,
+    /// Cumuls propres à chaque fil rayon, versés dans `channels` et `groups` par
+    /// [`Density::gather`].
+    locals: Vec<std::sync::Mutex<Local>>,
+    /// Chaque fil a ses propres plans : sur des plans partagés, chaque point
+    /// déposé fait changer de cœur une ligne de cache. Mais il faut les mettre
+    /// à zéro et les verser : perdant si peu de points tombent dans l'image.
+    own_planes: bool,
+    /// Points déposés, connus après [`Density::gather`].
+    touches: u64,
 }
+
+/// Cumuls d'un seul fil.
+#[derive(Default)]
+struct Local {
+    /// Un plan par canal ; vide tant que le fil n'a rien déposé.
+    planes: Vec<Vec<u64>>,
+    /// Cases de diagnostic par groupe, en quatre jeux : une orbite proche d'un
+    /// cycle retombe sans cesse dans la même case, et sur un seul jeu chaque
+    /// addition attendrait la précédente.
+    cells: Vec<[[u64; 192]; 4]>,
+    touches: u64,
+}
+
+/// `cell += mass` ; vrai si la somme déborde.
+#[inline(always)]
+fn pour(cell: &mut u64, mass: u64) -> bool {
+    let (sum, over) = cell.overflowing_add(mass);
+    *cell = sum;
+    over
+}
+
+/// Mémoire des plans propres aux fils, au plus.
+const LOCAL_BYTES: usize = 256 << 20;
+/// Plans par fil si un lot dépose plus d'un point pour tant de cases de ces plans.
+const OWN_PLANES_RATIO: u64 = 2;
 
 impl Density {
     fn new(channels: usize, width: usize, height: usize) -> Self {
@@ -658,6 +710,46 @@ impl Density {
             overflow: AtomicBool::new(false),
             thresholds: [50, 500, 5000],
             groups: (0..4).map(|_| (0..192).map(|_|AtomicU64::new(0)).collect()).collect(),
+            coarse_x: (0..width).map(|x| (x * 16 / width).min(15) as u8).collect(),
+            coarse_y: (0..height).map(|y| ((y * 12 / height).min(11) * 16) as u8).collect(),
+            locals: (0..rayon::current_num_threads()).map(|_| Default::default()).collect(),
+            own_planes: false,
+            touches: 0,
+        }
+    }
+
+    /// Choisit entre plans partagés et plans par fil, d'après les points déposés
+    /// par un lot semblable. L'image n'en dépend pas : ce sont des sommes d'entiers.
+    fn expect(&mut self, touches: u64) {
+        let cells = self.locals.len() * self.channels.len() * self.width * self.height;
+        self.own_planes = cells * 8 <= LOCAL_BYTES && touches > cells as u64 / OWN_PLANES_RATIO;
+    }
+
+    /// Verse les cumuls des fils dans `channels` et `groups`. À appeler avant de les lire.
+    fn gather(&mut self) {
+        let locals: Vec<Local> =
+            std::mem::take(&mut self.locals).into_iter().map(|l| l.into_inner().unwrap_or_default()).collect();
+        for (k, plane) in self.channels.iter_mut().enumerate() {
+            let from: Vec<&[u64]> = locals.iter().filter_map(|l| l.planes.get(k)).map(|p| &p[..]).collect();
+            let overflow = &self.overflow;
+            const ROW: usize = 16_384;
+            plane.par_chunks_mut(ROW).enumerate().for_each(|(part, cells)| {
+                for local in &from {
+                    for (cell, &mass) in cells.iter_mut().zip(&local[part * ROW..]) {
+                        if pour(cell.get_mut(), mass) {
+                            overflow.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+        self.touches = locals.iter().map(|l| l.touches).sum();
+        for (g, group) in self.groups.iter().enumerate() {
+            for set in locals.iter().filter_map(|l| l.cells.get(g)).flatten() {
+                for (cell, &mass) in group.iter().zip(set).filter(|(_, m)| **m > 0) {
+                    self.bump(cell, mass);
+                }
+            }
         }
     }
 
@@ -674,11 +766,36 @@ impl Density {
         if weight == 0 || mask == 0 {
             return false;
         }
+        let mut hit = false;
+        let own = rayon::current_thread_index().and_then(|i| self.locals.get(i)).and_then(|l| l.try_lock().ok());
+        let mut own = own.map(|mut own| {
+            if own.cells.is_empty() {
+                if self.own_planes {
+                    own.planes = vec![vec![0; self.width * self.height]; self.channels.len()];
+                }
+                own.cells = vec![[[0; 192]; 4]; self.groups.len()];
+            }
+            own
+        });
+        if let Some(own) = own.as_mut().filter(|_| self.filter == DepositFilter::Point) {
+            let own = &mut **own;
+            for (points, turns) in trace.parts(trajectory.points()) {
+                match weight.checked_mul(turns).and_then(|m| m.checked_mul(repeat)) {
+                    Some(mass) => {
+                        let touches = self.splat_points(points, mass, mask, &mut own.cells[group], &mut own.planes);
+                        own.touches += touches;
+                        hit |= touches > 0;
+                    }
+                    None => self.overflow.store(true, Ordering::Relaxed),
+                }
+            }
+            return hit;
+        }
         // Cumul local des 192 cases de diagnostic : partagées par tous les
         // fils, elles étaient le point de contention de CHAQUE dépôt.
         let mut coarse = [0u64; 192];
-        let mut hit = false;
-        for (i, point) in trajectory.iter().enumerate() {
+        let mut own = own.as_mut().filter(|_| self.own_planes).map(|own| &mut own.planes[..]);
+        for (i, point) in trajectory.points().iter().enumerate() {
             let turns = trace.turns(i, trajectory.len()) * repeat;
             if self.filter == DepositFilter::Bilinear {
                 let (x,y) = (point.0 - 0.5, point.1 - 0.5);
@@ -690,10 +807,10 @@ impl Density {
                 for (i, fraction) in fractions.into_iter().enumerate() {
                     let mass = if i == 3 { left } else { ((weight as f64 * fraction).floor() as u64).min(left) };
                     left -= mass;
-                    hit |= self.add(ix + (i%2) as f64, iy + (i/2) as f64, mass, turns, mask, &mut coarse);
+                    hit |= self.add(ix + (i%2) as f64, iy + (i/2) as f64, mass, turns, mask, &mut coarse, &mut own);
                 }
             } else {
-                hit |= self.add(point.0, point.1, weight, turns, mask, &mut coarse);
+                hit |= self.add(point.0, point.1, weight, turns, mask, &mut coarse, &mut own);
             }
         }
         for (cell, &mass) in self.groups[group].iter().zip(&coarse) {
@@ -704,14 +821,95 @@ impl Density {
         hit
     }
 
+    /// Dépose `mass` sur chacun de ces points, triés par paquets : le côté de la
+    /// fenêtre où tombe un point est imprévisible, et une erreur de prédiction
+    /// coûte plus que le pas d'orbite qui l'a produit.
+    fn splat_points(
+        &self,
+        points: Points,
+        mass: u64,
+        mask: u32,
+        cells: &mut [[u64; 192]; 4],
+        planes: &mut [Vec<u64>],
+    ) -> u64 {
+        const LANES: usize = 8;
+        let (w, h) = (self.width as f64, self.height as f64);
+        let (mut touches, mut over) = (0, false);
+        // `[0, w)` ⇔ `floor(x)` dans l'image, NaN compris (cf. `add`).
+        let inside = |x: f64, y: f64| (x >= 0.0) & (x < w) & (y >= 0.0) & (y < h);
+        // Partie entière d'un point de l'image, par les bits de `x + 2⁵²` :
+        // `as` n'a pas d'équivalent vectoriel (il sature et teste NaN).
+        const SHIFT: f64 = (1u64 << 52) as f64;
+        let floor = |x: f64| {
+            let near = x + SHIFT;
+            (near.to_bits() & 0xffff_ffff) - u64::from(near - SHIFT > x)
+        };
+        let (chunks, last) = points.lanes::<LANES>();
+        let (mut rest_x, mut rest_y) = ([-1.0; LANES], [-1.0; LANES]);
+        rest_x[..last.len()].copy_from_slice(last.x);
+        rest_y[..last.len()].copy_from_slice(last.y);
+        for (x, y) in chunks.chain((last.len() > 0).then_some((&rest_x, &rest_y))) {
+            let keep: [u64; LANES] = std::array::from_fn(|l| (inside(x[l], y[l]) as u64) << l);
+            let mut keep = keep.iter().fold(0, |a, b| a | b);
+            if keep == 0 {
+                continue;
+            }
+            touches += keep.count_ones() as u64;
+            // Hors de l'image : la case 0, jamais lue.
+            let at = |v: &[f64; LANES]| -> [u64; LANES] {
+                std::array::from_fn(|l| floor(if v[l] >= 0.0 { v[l] } else { 0.0 }))
+            };
+            let (x, y) = (at(x), at(y));
+            let deposit = |l: usize, cells: &mut [[u64; 192]; 4], planes: &mut [Vec<u64>]| {
+                let (x, y) = (x[l] as usize, y[l] as usize);
+                let mut over = pour(&mut cells[l % 4][(self.coarse_y[y] + self.coarse_x[x]) as usize], mass);
+                let at = y * self.width + x;
+                if self.own_planes {
+                    for (_, plane) in planes.iter_mut().enumerate().filter(|(k, _)| mask & (1 << k) != 0) {
+                        over |= pour(&mut plane[at], mass);
+                    }
+                } else {
+                    for (_, plane) in self.channels.iter().enumerate().filter(|(k, _)| mask & (1 << k) != 0) {
+                        self.bump(&plane[at], mass);
+                    }
+                }
+                over
+            };
+            if keep == (1 << LANES) - 1 {
+                for l in 0..LANES {
+                    over |= deposit(l, cells, planes);
+                }
+                continue;
+            }
+            while keep != 0 {
+                over |= deposit(keep.trailing_zeros() as usize % LANES, cells, planes);
+                keep &= keep - 1;
+            }
+        }
+        if over {
+            self.overflow.store(true, Ordering::Relaxed);
+        }
+        touches
+    }
+
     /// Dépose `turns` fois `mass` dans la case de `(x, y)`. Un point à gauche
     /// ou au-dessus de la fenêtre (coordonnée dans `]-1, 0[`) doit être REJETÉ,
     /// pas replié sur la première colonne : pour une largeur entière `w`,
     /// `floor(x) ∈ [0, w)` ⇔ `x ∈ [0, w)` (NaN rejeté des deux côtés), et sur
     /// `[0, w)` la troncature `as usize` EST le `floor`, fonction LOGICIELLE
     /// sans SSE4.1 (binaires baseline x86-64 des releases).
-    #[inline]
-    fn add(&self, x: f64, y: f64, mass: u64, turns: u64, mask: u32, coarse: &mut [u64; 192]) -> bool {
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &self,
+        x: f64,
+        y: f64,
+        mass: u64,
+        turns: u64,
+        mask: u32,
+        coarse: &mut [u64; 192],
+        own: &mut Option<&mut [Vec<u64>]>,
+    ) -> bool {
         if !(x >= 0.0 && y >= 0.0 && x < self.width as f64 && y < self.height as f64) {
             return false;
         }
@@ -720,14 +918,26 @@ impl Density {
             return true;
         };
         let (px, py) = (x as usize, y as usize);
-        let cell = &mut coarse[(py * 12 / self.height).min(11) * 16 + (px * 16 / self.width).min(15)];
+        let cell = &mut coarse[(self.coarse_y[py] + self.coarse_x[px]) as usize];
         match cell.checked_add(mass) {
             Some(sum) => *cell = sum,
             None => self.overflow.store(true, Ordering::Relaxed),
         }
-        for (channel, plane) in self.channels.iter().enumerate() {
-            if mask & (1 << channel) != 0 {
-                self.bump(&plane[py * self.width + px], mass);
+        let at = py * self.width + px;
+        match own {
+            Some(planes) => {
+                for (_, plane) in planes.iter_mut().enumerate().filter(|(k, _)| mask & (1 << k) != 0) {
+                    let (sum, over) = plane[at].overflowing_add(mass);
+                    plane[at] = sum;
+                    if over {
+                        self.overflow.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            None => {
+                for (_, plane) in self.channels.iter().enumerate().filter(|(k, _)| mask & (1 << k) != 0) {
+                    self.bump(&plane[at], mass);
+                }
             }
         }
         true
@@ -961,7 +1171,7 @@ pub(crate) fn accumulate_with_mode(
 ) -> Option<Vec<Vec<f64>>> {
     let width = params.width as usize;
     let height = params.height as usize;
-    let density = Density::new(channels, width, height);
+    let mut density = Density::new(channels, width, height);
 
     let completed = if use_mpc {
         let mut sampler = MpcSampler::new(params, spec);
@@ -995,6 +1205,7 @@ pub(crate) fn accumulate_with_mode(
         )
     };
 
+    density.gather();
     (completed && !cancel.load(Ordering::Relaxed) && !density.overflow.load(Ordering::Relaxed)).then(|| density.into_mass())
 }
 
@@ -1374,7 +1585,7 @@ fn step_chain<S: Sampler>(
 
 thread_local! {
     static TRAJECTORY: std::cell::RefCell<Trajectory> =
-        const { std::cell::RefCell::new(Vec::new()) };
+        const { std::cell::RefCell::new(Trajectory::new()) };
 }
 
 #[cfg(test)]
@@ -1392,7 +1603,7 @@ mod cycle_cut_tests {
         assert!(z.norm_sqr() < 0.25, "historical shortcut rejected this orbit");
         let spec = OrbitSpec { iter_max: 200, bailout_sq: 16.0,
             nan_counts_as_escape: false, keep_escaped: true };
-        let mut path = Vec::new();
+        let mut path = Trajectory::new();
         let trace = F64Sampler::new(&params).trace(&c, &spec, &mut path);
         assert!(trace.kept);
         assert_eq!(trace.escape_iter, 95);
@@ -1407,7 +1618,7 @@ mod cycle_cut_tests {
         let params = default_params_for_type(FractalType::Nebulabrot, 8, 8);
         let spec = OrbitSpec { iter_max: 2, bailout_sq: 4.0,
             nan_counts_as_escape: false, keep_escaped: true };
-        let mut path = Vec::new();
+        let mut path = Trajectory::new();
         assert_eq!(F64Sampler::new(&params).trace(&Complex64::new(3.0, 0.0), &spec, &mut path).escape_iter, 1);
         let sampler = MpcSampler::new(&params, &spec);
         assert_eq!(sampler.trace(&Complex::with_val(sampler.prec, (3, 0)), &spec, &mut path).escape_iter, 1);
@@ -1459,7 +1670,7 @@ mod cycle_cut_tests {
                 if ta.kept {
                     assert!(
                         a.len() == b.len()
-                            && a.iter().zip(&b).all(|(p, q)| {
+                            && a.points().iter().zip(b.points().iter()).all(|(p, q)| {
                                 p.0.to_bits() == q.0.to_bits() && p.1.to_bits() == q.1.to_bits()
                             }),
                         "trajectoire retenue ≠ pour c={c:?}"
@@ -1471,5 +1682,47 @@ mod cycle_cut_tests {
             }
         }
         assert!(abandoned > 300, "raccourci inopérant : {abandoned} orbites abandonnées");
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    /// Coût de l'orbite, de la note et du dépôt sur de vraies chaînes, à un fil.
+    #[test]
+    #[ignore]
+    fn bench_steps() {
+        let mut p = crate::fractal::default_params_for_type(crate::fractal::FractalType::AntiBuddhabrot, 640, 360);
+        (p.center_x, p.center_y) = (-0.426422119140625, -0.152142333984375);
+        (p.span_x, p.span_y) = (4.0 / 64.0 * 16.0 / 9.0, 4.0 / 64.0);
+        p.iteration_max = 1000;
+        let s = F64Sampler::new(&p);
+        let spec = OrbitSpec { iter_max: 1000, bailout_sq: 4.0, nan_counts_as_escape: true, keep_escaped: false };
+        let mut rng = ChainRng::new(3);
+        let mut all = Vec::new();
+        let mut buf = Trajectory::new();
+        let w = target_window(640, 360);
+        let g = AnnealGeometry::new(&p, None);
+        let cancel = Arc::new(AtomicBool::new(false));
+        while all.len() < 2000 {
+            let mut st = None;
+            for k in 0..14 { let u = k as f64 / 13.0; let w = g.window(u, 640, 360);
+                if let Some(s) = st.as_mut() { let s: &mut ChainState<Complex64> = s; s.contribution = w.score(&s.trajectory, &s.trace); }
+                step_chain(&s, &spec, &w, g.span_at(u), 64, &mut rng, &mut st, &mut buf, None, &cancel); }
+            for _ in 0..50 { step_chain(&s, &spec, &w, 1.0, 1, &mut rng, &mut st, &mut buf, None, &cancel);
+              if let Some(s) = st.as_ref() { all.push((s.point, s.trajectory.clone(), Trace { kept: true, escape_iter: 0, period: s.trace.period, missing: s.trace.missing })); } }
+        }
+        let points: usize = all.iter().map(|a| a.1.len()).sum();
+        let hits: u64 = all.iter().map(|a| w.score(&a.1, &a.2).hits as u64).sum();
+        println!("{points} points, {hits} touches (cycles comptés)");
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        pool.install(|| for _ in 0..2 {
+            let time = |name: &str, f: &mut dyn FnMut()| { let t = std::time::Instant::now(); f(); println!("{name} {:.2} ns/point", t.elapsed().as_nanos() as f64 / points as f64); };
+            time("orbite", &mut || for a in &all { std::hint::black_box(s.trace_compact(&a.0, &spec, &mut buf)); });
+            time("note", &mut || for a in &all { std::hint::black_box(w.score(&a.1, &a.2)); });
+            let d = Density::new(1, 640, 360);
+            time("depot", &mut || for a in &all { std::hint::black_box(d.splat_trace(&a.1, &a.2, 1, 77, 1, 0)); });
+        });
     }
 }
