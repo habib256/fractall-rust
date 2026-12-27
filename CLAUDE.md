@@ -1661,8 +1661,8 @@ Tricorn, Multibrot entier). Le `z` au plafond d'un pixel prouvé n'est pas garan
 **Étages f64 inutiles sautés sur échantillon** : bords où presque tout est signalé
 (`Coarse`, 60 % en perturbation, 90 % sur le path standard).
 **Virgule fixe sur la carte graphique** (`gpu/fixed/`) : mêmes entiers que le
-processeur, échantillon recalculé par lui à chaque appel. ⚠️ Lots ≤ 128 Mio : la
-carte tombe au dixième de sa vitesse au-delà. ⚠️ Près du budget, elle peut changer
+processeur, échantillon recalculé par lui à chaque appel. ⚠️ Lots ≤ 64 Mio (moitié
+moins à 144 chiffres) : la carte tombe au dixième de sa vitesse au-delà. ⚠️ Près du budget, elle peut changer
 QUELS pixels restent non garantis.
 Verrous `jumps_match_direct_steps_within_the_tracked_error`,
 `extended_jumps_match_direct_steps_within_the_tracked_error`,
@@ -1698,6 +1698,15 @@ Verrous `jumps_match_direct_steps_within_the_tracked_error`,
   chaque ajout, sa traduction est QUADRATIQUE en expressions — une grande
   expression par colonne plutôt que des variables ; largeurs du plan compilées
   ensemble (`gpu::fixed::prepare`).
+- **Carte graphique au bon prix** : jugée à pleine charge (258 pixels ne la
+  remplissent pas : elle était écartée à tort), noyaux jusqu'à 144 chiffres (172
+  déborde des registres, pas plus vite que le processeur), et le plan de largeurs se
+  refait dès que sa vitesse est mesurée (`gpu::price`, 1/6 du prix du processeur).
+  lethal_weapon 320×180 222 → 42 s ; Burning Ship ×4096 à 8 000 it. 640×360 96,6 →
+  8,8 s, comptes identiques. ⚠️ Avant d'accuser un noyau, varier la taille des lots :
+  118 chiffres prenaient 20,6 s par lots de 128 Mio, 2,5 s par lots de 64.
+- **Pixel isolé** abandonné dès que son orbite demande plus que ce que décrit le
+  centre ; orbite quad-double prise PENDANT l'orbite GMP au-delà de 16 384 bits.
 - **Densité** (`density/trajectory.rs`) : abscisses et ordonnées en deux tableaux,
   note et dépôt par paquets de 8, plans par fil seulement si un lot dépose assez
   (`Density::expect`, sinon les vues d'accueil perdent). ⚠️ Les étapes d'amorçage ne

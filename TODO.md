@@ -21,8 +21,14 @@
   a la même bibliothèque, donc le même défaut d'aiguillage, non essayé.
 - Ouvert : opus2, seahorse, e52465 ne dépendent plus que de l'orbite de référence,
   séquentielle (80 M de pas à 3 019 bits : 38 s).
-- Ouvert : densité, huit orbites de front (chaque chaîne à son pas) : l'orbite est
-  bornée par la latence, ~40 % du temps restant d'un Buddhabrot zoomé.
+- ✅ Carte graphique mesurée à pleine charge, noyaux à 118 et 144 chiffres, plan refait
+  à son prix : lethal_weapon 320×180 222 → 42 s, Burning Ship ×4096 à 8 000 it. 96,6 →
+  8,8 s. Buffalo, même vue : 31,2 → 5,5 % de pixels non garantis, au prix de tout le
+  budget (122 → 258 s).
+- Ouvert : au-delà de 144 chiffres (4 004 bits) la carte n'aide plus ; il faudrait un
+  noyau qui garde ses chiffres en mémoire au lieu des registres.
+- ❌ Densité, huit orbites de front : l'orbite ne fait que ~20 % du temps. Grandes pages,
+  découpage par chaîne : aucun gain. Sinus f64 : déjà vectorisé, proche du plancher.
 
 ## 🧭 Session du 2026-12-26 — vitesse et qualité des générateurs
 
