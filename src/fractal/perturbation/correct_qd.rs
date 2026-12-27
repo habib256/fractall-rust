@@ -260,7 +260,8 @@ pub(super) fn qd_stage(
     let mut budget = if free { f64::INFINITY } else { work::frame_budget() };
     let phases = super::direct_dd_phases(params, true).filter(|p| super::direct_fixed_applies(params, p));
     let map = phases.as_deref().map(crate::fractal::bytecode::direct_fixed::Map::Phases);
-    let direct_ns = map.map_or(f64::INFINITY, super::long_stages::first_width_cost);
+    let direct_ns =
+        map.map_or(f64::INFINITY, |map| super::long_stages::first_width_cost(params, map, &unreliable, cancel));
     let mut rest = Vec::new();
     match correct_pixels_qd(params, cache, cancel, &unreliable, &mut budget, direct_ns) {
         Some(fixed) => {
