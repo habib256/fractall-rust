@@ -86,6 +86,17 @@ pub(crate) fn ready() -> bool {
     ENGINE.get_or_init(|| start().map(Mutex::new)).is_some()
 }
 
+/// Compile de front les noyaux de toutes ces largeurs : l'une après l'autre,
+/// chacune attendait la sienne (jusqu'à 4 s la première fois sur une machine).
+pub(crate) fn prepare(map: Map, widths: &[usize]) {
+    let mut all: Vec<usize> = widths.iter().flat_map(|&w| levels(w)).collect();
+    all.sort_unstable();
+    all.dedup();
+    if let Some(mut engine) = ENGINE.get_or_init(|| start().map(Mutex::new)).as_ref().and_then(|e| e.try_lock().ok()) {
+        let _ = engine.compile(map, &all);
+    }
+}
+
 /// Pixels par envoi à `width` chiffres.
 pub(crate) fn slots(width: usize) -> usize {
     let most = ENGINE.get().and_then(|e| e.as_ref()?.try_lock().ok().map(|e| e.max_bytes)).unwrap_or(MAX_BYTES / 2);

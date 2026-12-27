@@ -374,6 +374,14 @@ pub(super) fn long_stages_within(
         );
     }
     let mut pending: Vec<Need> = needs;
+    let on_gpu = |&w: &usize| {
+        let there = pending.iter().filter(|p| plan.iter().all(|&v| v >= w || p.digits > v as f64)).count();
+        gpu::worth(map, w, most_work(params, map, w, (there as f64 * scale) as usize))
+    };
+    let ahead: Vec<usize> = plan.iter().copied().filter(on_gpu).collect();
+    if ahead.len() > 1 && !by_jumps(ahead[0], rest.len()) {
+        gpu::prepare(map, &ahead);
+    }
     // Après la suite prévue, les largeurs au-dessus : l'échantillon ne voit pas
     // les rares pixels plus exigeants, qui seraient laissés (Barnsley) ou faits en
     // GMP au prix fort.
