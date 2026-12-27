@@ -809,7 +809,7 @@ fn correct_pixels_dd(
     // ε = 2⁻⁸⁰) que la table du tier dd plein cadre ⇒ même table.
     use crate::fractal::bytecode::bla_dd::{BlaTableDd, DD_BLA_EPSILON, DD_FINE_EPSILON};
     let c_max = delta::bla_c_norm_fexp(&dd_params);
-    let deep = delta::quad_enabled() && crate::fractal::bytecode::pixel_loop_dd::lanes::is_deep(c_max);
+    let deep = delta::quad_enabled();
     let limits = crate::fractal::bytecode::pixel_loop::PixelLoopLimits::from(&dd_params);
     let track_dd = track && crate::fractal::bytecode::reliability::reliability_tracks_dd();
     let runaway = crate::fractal::bytecode::reliability::reliability_runaway() as f32;

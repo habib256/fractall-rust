@@ -672,7 +672,7 @@ impl DdLanesFrame {
         use crate::fractal::bytecode::pixel_loop_dd::lanes;
         let limits = crate::fractal::bytecode::pixel_loop::PixelLoopLimits::from(params);
         let c_max = bla_c_norm_fexp(params);
-        let deep = quad_enabled() && lanes::is_deep(c_max);
+        let deep = quad_enabled();
         if !lanes::supported(ref_orbit, &[], &limits, deep) {
             return None;
         }

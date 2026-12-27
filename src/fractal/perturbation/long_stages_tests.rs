@@ -198,3 +198,16 @@ fn over_budget_plans_keep_the_most_pixels() {
         assert!(kept >= before && kept > 0, "{share}: {plan:?} {kept} {before}");
     }
 }
+
+/// Milieu d'une image de dimensions impaires : écart exactement nul, quelles que
+/// soient la taille et la précision.
+#[test]
+fn middle_pixel_offset_is_exactly_zero() {
+    for n in (1..400).step_by(2) {
+        let p = default_params_for_type(FractalType::Mandelbrot, n, n + 2);
+        for prec in [128, 331, 638, 1276] {
+            let dc = DcGmpContext::new(&p, prec).compute_dc(n as usize / 2, n as usize / 2 + 1);
+            assert!(dc.real().is_zero() && dc.imag().is_zero(), "{n} px, {prec} bits");
+        }
+    }
+}

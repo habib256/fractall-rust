@@ -291,6 +291,9 @@ pub fn iterate_pixel_qd_mandelbrot(
     (ret(c.n(), z.hi(), rebase_count), tr.map_or(0.0, |t| t.bound()))
 }
 
+#[path = "pixel_loop_qd_deep.rs"]
+pub(crate) mod deep;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,7 +450,7 @@ mod tests {
             let limits = PixelLoopLimits::uncapped(iter_max, 25.0);
             let span = Float::with_val(prec, 4) / Float::with_val(prec, 10).pow(log10_zoom);
             let mut seen = std::collections::BTreeSet::new();
-            let (mut points, mut want) = (Vec::new(), Vec::new());
+            let (mut points, mut want, mut wide) = (Vec::new(), Vec::new(), Vec::new());
             for j in 0..8 {
                 for i in 0..8 {
                     let fx = Float::with_val(prec, (i as f64 + 0.5) / 8.0 - 0.5) * &span;
@@ -465,6 +468,7 @@ mod tests {
                     assert_eq!(r.iteration, it, "zoom 1e{log10_zoom} pixel ({i},{j})");
                     seen.insert(it);
                     points.push((dq, s));
+                    wide.push(deep::CxQd::from_complex(&dc, &mut sc));
                     want.push((it, r.z_final));
                 }
             }
@@ -502,6 +506,21 @@ mod tests {
                 let alone = one.install(|| if name == "td" { lanes::td_stage(&st) } else { lanes::qd_stage(&st) });
                 assert!(got.iter().zip(&alone).all(|(a, b)| a.0 == b.0 && a.2.to_bits() == b.2.to_bits()));
             }
+            // Mêmes pixels à exposant étendu, pas à pas puis par sauts.
+            let orbit = || deep::DeepOrbit { z: &zq.z, tiny: &zq.tiny, prec: zq.prec };
+            let table = orbit().table(crate::fractal::perturbation::types::FloatExp::from_f64(c_max));
+            let mut turns = [0, 0];
+            for (k, table) in [None, Some(&table)].into_iter().enumerate() {
+                let f = deep::Frame { orbit: orbit(), table, iteration_max: iter_max, bailout: 25.0, cancel: &cancel };
+                for (i, (dc, w)) in wide.iter().zip(&want).enumerate() {
+                    let ((it, z, bound), steps) = deep::iterate(&f, *dc);
+                    assert!(bound < 1e-6, "profond 1e{log10_zoom} point {i} : borne {bound:e}");
+                    assert_eq!(it, w.0, "profond 1e{log10_zoom} point {i}");
+                    assert!((z - w.1).norm() <= 1e-5 * w.1.norm().max(1.0), "profond 1e{log10_zoom} z {i}");
+                    turns[k] += steps;
+                }
+            }
+            assert!(log10_zoom < 200 || turns[1] * 2 < turns[0], "aucun saut à 1e{log10_zoom} : {turns:?}");
             // Anti-vacuité : la grille n'est pas uniforme (les niveaux
             // profonds — intérieur à 1e30, bande lisse à 1e200 — n'exercent
             // que l'échelle s, jusqu'à ~680).
