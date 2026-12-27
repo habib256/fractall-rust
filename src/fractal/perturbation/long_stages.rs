@@ -43,7 +43,7 @@ const MAX_PASSES: u32 = 5;
 /// Travail des sauts de Barnsley (ns·fil) au-delà duquel la carte graphique les
 /// devance, à 1 024 bits. C'est la première compilation de ses noyaux (~1,5 s,
 /// en largeur^1,5) ; le pilote les garde ensuite sur disque.
-const JUMPS_LOSE: f64 = 2e10;
+const JUMPS_LOSE: f64 = 1.6e10;
 /// Pixels de l'échantillon.
 const SAMPLE: usize = 256;
 /// Au moins autant, quoi qu'il en coûte.
@@ -98,6 +98,7 @@ pub(super) fn capped_orbit_cost(rule: Rule, params: &FractalParams) -> f64 {
     let digits = |rate: f64| 2.0 + n * rate / 28.0;
     let (map, digits) = match rule {
         Rule::Phases(phase) => (Map::Phases(phase), digits(0.5)),
+        Rule::Barnsley if barnsley_jumps::enabled() => return barnsley_jumps::capped_ns(params),
         Rule::Barnsley => (Map::Barnsley, digits(0.3)),
         Rule::Power(d) => match crate::fractal::iterations::half_integer_power(d) {
             Some(k) if k >= 2 => (Map::HalfPower(k), digits(0.16)),

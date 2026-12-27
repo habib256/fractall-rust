@@ -393,7 +393,8 @@ fn orbit(
         it += m as u32;
         // Descente : les bits sous l'erreur ne portent plus rien.
         let spare = ((e.log2() - GUARD) / B as f64).floor().max(0.0) as usize;
-        if spare >= ((f / B) as usize / 16).max(1) && f > B * (spare as u32 + 3) {
+        // (Avant que `e` ne déborde en f64 : au plus 2^(24·29).)
+        if spare >= ((f / B) as usize / 16).clamp(1, 24) && f > B * (spare as u32 + 3) {
             for v in z.iter_mut() {
                 *v >>= spare as u32 * B;
             }
@@ -404,10 +405,11 @@ fn orbit(
     }
 }
 
-/// Modèle (ns·fil, tous les fils pris) d'un pas à `f` bits, table comprise.
+/// Modèle (ns·fil, tous les fils pris) d'un pas d'une orbite commencée à `f`
+/// bits, table et descente comprises. Mesuré de 600 à 48 000 bits.
 fn step_ns(f: f64) -> f64 {
     let w = f / 64.0;
-    110.0 + 3.2 * w + 0.04 * w * w
+    140.0 + 0.4 * w + 9e-4 * w * w
 }
 
 /// Corrige `flagged` ; rend les pixels garantis et ceux que le budget laisse.
@@ -486,6 +488,11 @@ pub(crate) fn correct(
 pub(crate) fn likely_work(params: &FractalParams, pixels: usize) -> f64 {
     let most = params.iteration_max as f64;
     pixels as f64 * 0.6 * most * step_ns(widest_bits(params))
+}
+
+/// Coût modèle (ns) d'une orbite menée au plafond, passages refusés compris.
+pub(crate) fn capped_ns(params: &FractalParams) -> f64 {
+    1.3 * params.iteration_max as f64 * step_ns(widest_bits(params))
 }
 
 /// Bits qu'exige une orbite menée au plafond.

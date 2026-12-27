@@ -79,3 +79,36 @@ fn jumps_match_the_step_by_step_stage() {
         assert!(counts.len() >= 10, "vue sans structure : {}", counts.len());
     }
 }
+
+/// Des dizaines de milliers de bits : l'erreur, suivie en f64, ne doit pas
+/// déborder entre deux descentes de précision (pixels refusés à tort).
+#[test]
+fn very_long_orbits_match_plain_gmp() {
+    let p = view(FractalType::BarnsleyMandelbrot, -0.1156768798828125, -1.3585296630859376, 5.0, 40_000);
+    let some: Vec<usize> = (0..1025).step_by(13).collect();
+    let (jumps, left) = correct(&p, some, 0, &AtomicBool::new(false));
+    assert!(left.is_empty(), "{} pixels laissés", left.len());
+    let (cx, cy) = center(&p, 52_000);
+    let dc = DcGmpContext::new(&p, 52_000);
+    let mut late: Vec<_> = jumps.into_iter().filter(|r| r.1 > 20_000).collect();
+    late.sort_unstable_by_key(|r| r.1);
+    late.truncate(3);
+    assert_eq!(late.len(), 3);
+    late.par_iter().for_each(|&(i, n, _)| {
+        let c = direct_point(&p, &cx, &cy, &dc, i, p.width as usize);
+        let (mut x, mut y) = c.clone();
+        let mut m = 0;
+        while m < p.iteration_max && x.to_f64().hypot(y.to_f64()) <= p.bailout {
+            if x.is_sign_positive() || x.is_zero() {
+                x -= 1;
+            } else {
+                x += 1;
+            }
+            let re = Float::with_val(52_000, &x * &c.0 - &y * &c.1);
+            y = Float::with_val(52_000, &x * &c.1 + &y * &c.0);
+            x = re;
+            m += 1;
+        }
+        assert_eq!(n, m, "pixel {i}");
+    });
+}
