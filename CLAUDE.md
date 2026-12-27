@@ -53,7 +53,9 @@ Prérequis natifs : GMP / MPFR / MPC (pour `rug`).
 - **QA perturbation vs GMP** (`fractall-quality`) : compare le chemin
   perturbation au rendu GMP pur pixel-par-pixel. Voir §Quality plus bas.
 
-CI : `.github/workflows/ci.yml` (push/PR, ubuntu, gmp/mpfr/mpc), deux jobs :
+CI : `.github/workflows/ci.yml` (push/PR, ubuntu, gmp/mpfr/mpc), deux jobs, chacun
+scindé en deux par `matrix.suite` (une compilation LTO dure 10 à 23 min sur le
+runner ; enchaînées, elles dépassaient la limite de 45 min) :
 - `test` (natif) — unit + golden + navigation profonde + verrous du harness,
   puis **`harness.py score --tier micro --no-rebuild --gate 1`** (~2 min) :
   les axes intrinsèques truth / wisdom / types rejoués à chaque push,
