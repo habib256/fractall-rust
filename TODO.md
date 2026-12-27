@@ -10,6 +10,20 @@
 
 ---
 
+## 🧭 Session du 2026-12-27 — vitesse et qualité des générateurs
+
+- ✅ Orbite de référence 2 à 3 fois plus rapide, noyaux GMP du processeur, étage dd en
+  AVX2 à toute profondeur, qd au-delà de 1e250, pixel central, `--find-nucleus`,
+  Barnsley par sauts, noyaux WGSL, densité : détail et pièges dans `CLAUDE.md`.
+- ✅ Hybrides au-delà de 1e280 (donnés « non suivis » ci-dessous) : aucune vue fausse
+  jusqu'à 1e327 à la chasse aléatoire (`scripts/hunt_edges.py`).
+- Ouvert : les noyaux GMP ne sont installés que sous Linux x86-64 ; Windows (MinGW)
+  a la même bibliothèque, donc le même défaut d'aiguillage, non essayé.
+- Ouvert : opus2, seahorse, e52465 ne dépendent plus que de l'orbite de référence,
+  séquentielle (80 M de pas à 3 019 bits : 38 s).
+- Ouvert : densité, huit orbites de front (chaque chaîne à son pas) : l'orbite est
+  bornée par la latence, ~40 % du temps restant d'un Buddhabrot zoomé.
+
 ## 🧭 Session du 2026-12-26 — vitesse et qualité des générateurs
 
 - ✅ Sauts du second ordre (f64, dd, td, qd, exposant étendu), boucles en voies
@@ -19,7 +33,7 @@
 - ✅ Pixels au-delà du dd : garantis dans le budget (lethal_weapon, super_dense).
 - ✅ La boucle f64 de perturbation en voies, donnée perdante ci-dessous, a été
   réécrite et gagne (`pixel_loop_lanes.rs`).
-- Ouvert : **Barnsley Mandelbrot** ×4096 (480×270, 2 500 it. : 14,5 s). `z ∓ 1` y est
+- ✅ (2026-12-27 : sauts exacts, 0,9 s, sans rien changer au point du pixel) **Barnsley Mandelbrot** ×4096 (480×270, 2 500 it. : 14,5 s). `z ∓ 1` y est
   multiplié par `c` : si `c` tenait en 4 chiffres de 28 bits le pas serait linéaire
   en précision. Exige de définir le point du pixel arrondi à ~2⁻⁴⁰ pixel, dans
   TOUS les chemins et le juge GMP : change des comptes chaotiques, à décider.

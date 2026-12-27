@@ -41,6 +41,9 @@ Prérequis natifs : GMP / MPFR / MPC (pour `rug`).
   - Note : les goldens ER=25 (2026-05-20) ; `mandelbrot_e10/e15/e20` (G6,
     2026-07-12) comblent le trou 1e8→1e50 (revus visuellement, e10 PASS
     pixel-exact vs GMP, e15/e20 bruit de bord dispersé p99=0).
+- **Chasse aux pixels faux** (`scripts/hunt_edges.py types|hybrids|planes|fam|deep`) :
+  bords tirés au hasard contre le GMP, à lancer après tout changement d'un étage de
+  correction ; `--size 320x180 --jobs 1` pour les étages qui n'existent qu'en grand.
 - **Deep navigation tests** (`tests/deep_navigation.rs`) : e2e des types
   SPÉCIAUX (Buddhabrot, Nebulabrot, Anti-Buddhabrot, Lyapunov) — navigation
   réelle via `ViewHp` (molette ancrée / pan / sélection / resize) puis rendu par
@@ -223,12 +226,16 @@ src/
 │   │   ├── bla_quad_exp.rs # idem, coefficients à exposant étendu (> 1e280)
 │   │   ├── interior.rs     # preuve par blocs qu'un pavé de pixels est intérieur
 │   │   ├── pixel_loop_lanes{,_exp}.rs # perturbation Mandelbrot f64 : 8 pixels de front
-│   │   └── pixel_loop_dd_lanes_deep.rs # tier dd en voies au-delà de 1e280
+│   │   ├── pixel_loop_dd_lanes_deep.rs # tier dd en voies au-delà de 1e280
+│   │   ├── pixel_loop_dd_rounds.rs # tours AVX2 du tier dd, à toute profondeur
+│   │   └── pixel_loop_qd_deep.rs # tier qd au-delà de 1e250
 │   └── perturbation/    # Path GMP + ponts vers bytecode
 │       ├── mod.rs          # render_perturbation_cancellable_with_reuse
 │       ├── types.rs        # ComplexExp, FloatExp (mantisse + exposant)
 │       ├── orbit.rs        # ReferenceOrbit{,Cache}, HybridBlaReferences
-│       ├── orbit_par.rs    # itération GMP de l'orbite sur deux cœurs (bit-identique)
+│       ├── orbit_par.rs    # itération GMP de l'orbite sur trois cœurs (bit-identique)
+│       ├── orbit_descent.rs # précision descendante de l'orbite de référence
+│       ├── lone_pixel.rs   # 1 à 3 pixels au-delà du qd : orbite directe tracée sur trois cœurs
 │       ├── qd.rs           # arithmétique quad-double (QD « sloppy », ~210 b mesurés)
 │       ├── orbit_qd.rs     # orbite qd rejouée depuis les points de contrôle GMP
 │       ├── bounded.rs      # premier étage de la correction directe : pixels prouvés bornés (`trapping`)
@@ -249,6 +256,7 @@ src/
 │   ├── scalar_phoenix*.rs # Phoenix : borne ellipsoïdale, étage dd scalaire puis en voies
 │   ├── scalar_lanes*.rs  # étages dd/td/qd en voies vectorielles (nombres, pas, pilote)
 │   ├── scalar_newton.rs  # Newton et Nova f64 tracés (borne, sorties pôle / convergence)
+│   ├── barnsley_jumps.rs # Barnsley par sauts exacts (carte affine par morceaux)
 │   ├── gmp_converge.rs   # dernier recours : GMP à précision croissante
 │   ├── scalar_pickover.rs # Pickover suivi
 │   ├── scalar_qd.rs      # étage quad-double scalaire et arrondi du point en GMP
@@ -1661,6 +1669,43 @@ Verrous `jumps_match_direct_steps_within_the_tracked_error`,
 `second_order_jumps_keep_the_counts`, `exp_lanes_keep_the_counts`,
 `deep_lanes_agree_with_single_pixel_loop`.
 
+**Session du 2026-12-27**
+- **Noyaux GMP** (`fractal/gmp_kernels.rs`) : GMP 6.3.0 donne ses noyaux génériques à
+  tout Intel plus récent que Kaby Lake ; ceux de Broadwell, dans la même
+  bibliothèque, sont installés au démarrage (−30 % par produit, −40 % par carré,
+  mêmes bits). Linux x86-64 seulement.
+- **Orbite de référence** : trois carrés sur trois cœurs (`orbit_par.rs`) et
+  précision DESCENDANTE (`orbit_descent.rs` : les chiffres sous l'erreur déjà
+  acquise ne servent à rien). triangle 11,5 → 4,0 s, e8000 1,4 → 0,45.
+- **Étage dd en AVX2 à toute profondeur** (`pixel_loop_dd_rounds.rs`), quad-double
+  au-delà de 1e250 (`pixel_loop_qd_deep.rs`).
+- **Pixel central** (image impaire, `dc = 0`) : au plafond sur une référence
+  tronquée, prouvé piégé (`delta::central_trapped`) ; sinon une orbite directe
+  tracée sur trois cœurs (`lone_pixel.rs`), bornée à ~5 s. ⚠️ Toute mesure de vue
+  profonde se fait AUSSI en dimensions impaires (213×121) : neuf scènes y
+  dépassaient 45 s sans que rien ne le montre en 640×360.
+- **`--find-nucleus`** : dérivées à exposant étendu, la passe de période sert de
+  premier pas de Newton (e50 213×121 > 25 → 0,3 s). Ces vues passent désormais par la
+  correction ordinaire : elles gardaient des pixels faux (e50 9 / 576).
+- **Barnsley par SAUTS exacts** (`render/barnsley_jumps.rs`) : carte affine par
+  morceaux, une seule multiplication longue pour `m` pas une fois leurs signes lus en
+  f64. La carte graphique reprend au-delà d'un coût (`JUMPS_LOSE`). ⚠️ L'erreur
+  `e`, suivie en f64, débordait entre deux descentes au-delà de 16 000 bits : pixels
+  refusés à tort, avertis comme « budget » (verrou `very_long_orbits_match_plain_gmp`).
+  ⚠️ Un modèle de coût faux d'un facteur 9 faisait dépenser 16 s de preuves pour
+  épargner 3 s d'orbites : le recaler dès qu'un étage accélère.
+- **Noyaux WGSL** : naga relit les expressions d'une fonction depuis le début à
+  chaque ajout, sa traduction est QUADRATIQUE en expressions — une grande
+  expression par colonne plutôt que des variables ; largeurs du plan compilées
+  ensemble (`gpu::fixed::prepare`).
+- **Densité** (`density/trajectory.rs`) : abscisses et ordonnées en deux tableaux,
+  note et dépôt par paquets de 8, plans par fil seulement si un lot dépose assez
+  (`Density::expect`, sinon les vues d'accueil perdent). ⚠️ Les étapes d'amorçage ne
+  règlent plus la taille des lots : le premier lot mesuré durait tout le budget.
+- **Chasse aux pixels faux** : `scripts/hunt_edges.py` (bords tirés au hasard, vues
+  structurées seulement, GMP à deux précisions). ⚠️ Une chasse sur des vues
+  uniformes ne prouve rien : la première version en jugeait 9 sur 10.
+
 ### Interrupteurs d'environnement (A/B et diagnostic)
 
 Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
@@ -1678,7 +1723,10 @@ Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
 | `FRACTALL_STD_MARGIN=0` | path f64 standard : pas de test de détermination à l'évasion (emballement seul — moitié moins de pixels signalés, ~15× plus de pixels faux résiduels sur le volet `std:*`) |
 | `FRACTALL_STD_CYCLE=0` | path f64 standard (lots ET boucles scalaires) : pas de raccourci des cycles exacts — chaque point intérieur itère jusqu'au plafond |
 | `FRACTALL_ORBIT_PAR=0` | orbite de référence : itération GMP sur un seul cœur |
-| `FRACTALL_ORBIT_PAR_MIN_BITS=n` | précision à partir de laquelle l'orbite utilise le fil assistant (défaut 2048) |
+| `FRACTALL_ORBIT_PAR_MIN_BITS=n` | précision à partir de laquelle l'orbite utilise le fil assistant (défaut 2560) |
+| `FRACTALL_ORBIT_DESCENT=0` | orbite de référence à pleine précision d'un bout à l'autre |
+| `FRACTALL_GMP_KERNELS=0` | noyaux de multiplication choisis par GMP lui-même (mêmes bits, plus lents sur Intel récent) |
+| `FRACTALL_BARNSLEY_JUMPS=0` | Barnsley : étages en virgule fixe, un produit par pas (mêmes comptes) |
 | `FRACTALL_ORBIT_RESUME=0` | orbite de référence recalculée de zéro quand le plafond monte (pas de prolongation) |
 | `FRACTALL_CONFORMAL_BLA_EAGER=1` | table BLA conformale legacy construite avec l'orbite (au lieu de la première lecture) |
 | `FRACTALL_AUTO_ITER_INCREMENTAL=0` | sonde d'itérations : chaque tour recalcule tous les pixels |
@@ -1766,7 +1814,8 @@ pseudo-orbites de même précision, aucune n'est « plus vraie » (écarts au ju
 inchangés. Dragon : orbite −35 %, total −12 %. `FRACTALL_ORBIT_FAST_SQR=0`
 revient à `mpc_sqr` (A/B).
 
-**Orbite sur DEUX cœurs** (`perturbation/orbit_par.rs`, 2026-11-06) :
+**Orbite sur plusieurs cœurs** (`perturbation/orbit_par.rs`, 2026-11-06 ; trois
+carrés sur trois cœurs depuis le 2026-12-27, mesures ci-dessous à deux) :
 l'orbite de référence est le seul travail strictement séquentiel du rendu et
 c'est ELLE qui fait le temps des zooms très profonds (corpus à 64² :
 triangle 14 s sur 17, wfs_extended 16 s sur 19). Les deux multiplications du
