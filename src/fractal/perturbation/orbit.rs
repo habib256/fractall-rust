@@ -164,7 +164,7 @@ fn lazy_lo_enabled() -> bool {
 /// La référence doit-elle capturer sa partie basse (`z_ref_lo`) ? Oui quand
 /// l'escalade de fiabilité (G9.6) peut corriger des pixels au tier dd :
 /// mêmes conditions que `perturbation::correct_pixels_dd` (Mandelbrot
-/// bytecode mono-phase, tier dd non demandé, sans nucleus) et réf non
+/// bytecode mono-phase, tier dd non demandé) et réf non
 /// compressée (la compression libère `z_ref_f64`, le `hi`).
 pub(crate) fn wants_dd_lo(params: &FractalParams) -> bool {
     use crate::fractal::bytecode::reliability::{reliability_mode, ReliabilityMode};
@@ -172,7 +172,6 @@ pub(crate) fn wants_dd_lo(params: &FractalParams) -> bool {
         && matches!(params.fractal_type, FractalType::Mandelbrot)
         && params.engine.use_bytecode_engine
         && !params.engine.use_dd_tier
-        && !params.engine.find_nucleus
         && !params.is_hybrid_formula()
         && !crate::fractal::wisdom::compression_active(params)
         // Tier exp (> 1e280) : seulement si son traqueur (opt-in) est actif ;

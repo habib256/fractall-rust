@@ -53,8 +53,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 /// Précision minimale (bits) par défaut à partir de laquelle l'assistant est
-/// lancé. Calibré sur Apple M4 (`examples/bench_orbit_join.rs`).
-pub const PAR_MIN_BITS_DEFAULT: u32 = 2048;
+/// lancé (Comet Lake : 1 021 ns contre 869 en série à 2 100 bits, 1 074 contre
+/// 1 151 à 2 560, moitié moins à 8 000 — `lone_pixel::tests::bench_step`).
+pub const PAR_MIN_BITS_DEFAULT: u32 = 2560;
 
 /// Première fenêtre série après une attente anormale ou une rafale de
 /// reprises ; doublée à chaque récidive jusqu'à `BACKOFF_MAX`, ramenée ici

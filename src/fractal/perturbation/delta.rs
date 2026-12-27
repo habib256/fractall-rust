@@ -2677,6 +2677,9 @@ pub(crate) fn central_bound(
         }
     }
     if iteration as usize > steps {
+        if iteration >= params.iteration_max && central_trapped(ref_orbit, &shapes, c.norm(), u, params.bailout) {
+            return 0.0;
+        }
         // `Z` de fermeture de période : sous le f64 en vue profonde.
         let last = ref_orbit.z_ref.get(steps).map_or(FloatExp::from_f64(z[steps].norm()), |z| z.re.abs().max(z.im.abs()));
         return if e < last * unit { 0.0 } else { f32::INFINITY };
@@ -2686,6 +2689,38 @@ pub(crate) fn central_bound(
     }
     let last = shapes[iteration.saturating_sub(1) as usize % shapes.len()];
     exit_undetermined(e.to_f64() as f32, z_final, c, params.bailout, last)
+}
+
+/// Le pixel posé sur une référence tronquée à sa période ne s'évade-t-il jamais ?
+///
+/// L'écart de `f^m(z)` à `Z[m]`, pour `|z| ≤ ρ`, arrondis de l'orbite compris, suit
+/// `D' = d·s·(|Z| + D)^(d−1)·D + u·(|Z'| + |c|)` depuis `D₀ = ρ`. Si
+/// `|Z[N]| + D_N ≤ ρ`, le disque revient dans lui-même à chaque période : l'orbite,
+/// partie de 0, y reste. Sans cette preuve, un centre de vue tombé dans un minibrot
+/// était itéré en GMP jusqu'au plafond, à des précisions croissantes.
+fn central_trapped(ref_orbit: &ReferenceOrbit, shapes: &[PhaseShape], c_abs: f64, u: FloatExp, bailout: f64) -> bool {
+    let z = &ref_orbit.z_ref;
+    let n = z.len().saturating_sub(1);
+    if !ref_orbit.atom_truncated || n < 2 || n % shapes.len() != 0 || z[0].re.mantissa != 0.0 || z[0].im.mantissa != 0.0 {
+        return false;
+    }
+    let abs = |k: usize| z[k].re.abs() + z[k].im.abs();
+    let reach = |rho: FloatExp| {
+        let mut d = rho;
+        for m in 0..n {
+            let s = &shapes[m % shapes.len()];
+            let size = z[m].norm_sqr_fexp().sqrt() + d;
+            if !(size.to_f64() < 0.99 * bailout) {
+                return None;
+            }
+            let slope = (1..s.degree).fold(FloatExp::from_f64(s.degree as f64 * s.scale), |p, _| p * size);
+            d = (d * slope + u * (abs(m + 1) + FloatExp::from_f64(c_abs))) * (1.0 + 1e-14);
+        }
+        Some(d)
+    };
+    let Some(noise) = reach(FloatExp::zero()) else { return false };
+    let rho = (abs(n) + noise) * 2.0;
+    rho.mantissa == 0.0 || reach(rho).is_some_and(|d| abs(n) + d < rho)
 }
 
 pub fn iterate_pixel_with_dd(request: PerturbPixelRequest<'_>) -> DeltaResult {

@@ -278,6 +278,26 @@ pub(super) fn qd_stage(
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
+    // Un pixel ou trois : une orbite chacun, sur plusieurs cœurs.
+    let plain = params.fractal_type == crate::fractal::FractalType::Mandelbrot && !params.is_hybrid_formula();
+    if plain && !rest.is_empty() && rest.len() <= super::lone_pixel::MAX_PIXELS {
+        let t = Instant::now();
+        let mut over = 0;
+        for &idx in &rest {
+            match super::lone_pixel::exact(params, idx, cancel) {
+                Ok(Some((it, z))) => (iterations[idx], zs[idx]) = (it, z),
+                Ok(None) => over += 1,
+                Err(()) => return None,
+            }
+        }
+        if perf_enabled() {
+            eprintln!("[RELIABILITY-LONE] px={} over={over} time={:.3}s", rest.len(), t.elapsed().as_secs_f64());
+        }
+        if over > 0 {
+            eprintln!("[RELIABILITY] {over} pixel(s) not guaranteed: a single orbit would take too long (FRACTALL_DIRECT_WORK_BUDGET=inf runs it anyway)");
+        }
+        return Some(Vec::new());
+    }
     // Au-delà du qd : itération directe en virgule fixe, bien moins chère que le
     // GMP.
     if let Some(map) = map.filter(|_| !rest.is_empty()) {

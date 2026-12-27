@@ -409,7 +409,7 @@ pub(super) fn long_stages_within(
     }
     let cost: f64 = rest.len() as f64 * big_cost(cap, digits(cap));
     // Part de chacun dans le budget restant : elle borne le doublement.
-    let share = left / rest.len().max(1) as f64;
+    let share = (left / rest.len().max(1) as f64).min(work::pixel_budget());
     if !matches!(map, Map::Phases(_)) || rest.is_empty() || cost > left || cancel.load(Ordering::Relaxed) {
         return (fixed, rest);
     }
