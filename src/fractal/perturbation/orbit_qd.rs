@@ -41,19 +41,12 @@ pub fn build_qd_orbit(orbit: &ReferenceOrbit, n: usize) -> Option<QdOrbit> {
         && orbit.high_precision_data.len() == n.div_ceil(iv)
         && fast_orbit_sqr_enabled();
     if lazy_ok {
-        let prec = orbit.high_precision_data[0].prec().0;
+        // Une orbite à précision descendante vaut une orbite entière à celle-ci.
+        let prec = orbit.cref_gmp.prec().0;
         let mut z = vec![ComplexQd::ZERO; n];
         z.par_chunks_mut(iv).enumerate().for_each(|(k, chunk)| {
-            let mut zg = orbit.high_precision_data[k].clone();
-            let p = zg.prec().0;
-            let (mut t1, mut t2) = (Float::new(p), Float::new(p));
-            let mut scratch = Float::new(p);
-            for (j, out) in chunk.iter_mut().enumerate() {
-                if j > 0 {
-                    fast_sqr_step(&mut zg, &orbit.cref_gmp, &mut t1, &mut t2);
-                }
-                *out = ComplexQd::from_complex(&zg, &mut scratch);
-            }
+            let mut scratch = Float::new(prec);
+            orbit.replay_chunk(k, chunk, |z, _| ComplexQd::from_complex(z, &mut scratch));
         });
         return Some(QdOrbit { z, prec });
     }

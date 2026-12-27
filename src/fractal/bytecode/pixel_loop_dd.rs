@@ -992,6 +992,7 @@ mod tests {
             phase_offset: 0,
             extended_iterations: Vec::new(),
             high_precision_data: Vec::new(),
+            growth: Vec::new(),
             data_storage_interval: 1,
             cycle_period: 0,
             cycle_start: 0,

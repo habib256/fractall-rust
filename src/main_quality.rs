@@ -164,6 +164,7 @@ fn gpu_renderer_or_exit() -> gpu::GpuRenderer {
 }
 
 fn main() {
+    fractall_cli::fractal::gmp_kernels::tune();
     let cli = Cli::parse();
 
     let opt = ComparisonOptions {

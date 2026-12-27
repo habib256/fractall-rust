@@ -1149,6 +1149,7 @@ pub mod nonconformal;
 pub mod nucleus;
 pub mod orbit;
 mod orbit_par;
+mod orbit_descent;
 mod interior_blocks;
 pub(crate) mod bounded;
 pub mod pixel_math;

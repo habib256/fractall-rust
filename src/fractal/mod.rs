@@ -5,6 +5,7 @@ pub mod cycle;
 pub mod jitter;
 pub mod bytecode;
 pub mod gmp;
+pub mod gmp_kernels;
 pub mod lyapunov;
 pub mod vectorial;
 pub(crate) mod vsin;

@@ -130,6 +130,7 @@ pub fn render_request(
     request: RenderRequest<'_>,
     orbit_cache: &mut Option<Arc<ReferenceOrbitCache>>,
 ) -> Option<RenderOutput> {
+    crate::fractal::gmp_kernels::tune();
     crate::fractal::work::take();
     let RenderRequest {
         params,
