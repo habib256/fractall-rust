@@ -32,7 +32,7 @@ fn kernels_are_valid_wgsl() {
 /// Paliers décroissants, qui finissent au plus court.
 #[test]
 fn levels_go_down_to_the_shortest() {
-    for w in 9..=98 {
+    for w in 9..=LEVELS[0] {
         let l = levels(w);
         assert!(l[0] == w && l.is_sorted_by(|a, b| a > b) && *l.last().unwrap() == 5);
     }
@@ -98,7 +98,7 @@ fn counts_match_the_processor() {
 fn bench_compile() {
     let phases = compile_formula(Buffalo, 2.0).unwrap().phases;
     let engine = start().expect("carte");
-    for n in [22, 54, 80, 98] {
+    for n in [22, 98, 118, 144, 172] {
         let t = Instant::now();
         let source = wgsl::shader(Map::Phases(&phases), n).unwrap();
         let (text, len) = (t.elapsed(), source.len());

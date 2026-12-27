@@ -25,13 +25,19 @@ use bytemuck::{Pod, Zeroable};
 use num_complex::Complex64;
 
 use crate::fractal::bytecode::direct_dd::{DirectDdResult, E_MAX, NORM_REL};
+use crate::fractal::bytecode::{Op, Phase};
 use crate::fractal::bytecode::direct_fixed::{self as fx, Map};
 use crate::fractal::perturbation::perf_enabled;
 
 /// Pixels en dessous desquels une carte ordinaire n'est pas pleine.
 const FULL_LOAD: f64 = 2048.0;
-/// Largeurs qui ont un noyau. Au-delà, il déborde des registres.
-const LEVELS: [usize; 12] = [98, 80, 66, 54, 44, 36, 28, 22, 18, 13, 9, 5];
+/// Largeurs qui ont un noyau. Au-delà, il déborde des registres : à 172 chiffres
+/// la carte ne va pas plus vite que le processeur.
+const LEVELS: [usize; 14] = [144, 118, 98, 80, 66, 54, 44, 36, 28, 22, 18, 13, 9, 5];
+/// Au-delà, un noyau met de 7 à 14 s à compiler la première fois sur une machine :
+/// il lui faut ce travail-là (ns·fil), et une carte à un seul carré par phase.
+const QUICK_WIDEST: usize = 98;
+const WORTH_WIDE: f64 = 5e11;
 /// Noyau de la racine : une dizaine de produits par pas, trop long à compiler
 /// au-delà.
 const ROOT_WIDEST: usize = 28;
@@ -41,9 +47,10 @@ const TARGET: Duration = Duration::from_millis(8);
 const ROUND: u32 = 128;
 /// Pixels en vol au plus, et octets d'un tampon de chiffres. Au-delà de ~170 Mio
 /// la carte (RTX 4060 Ti, 16 Gio) tombe d'un coup à un dixième de sa vitesse :
-/// 737 000 pixels à 98 chiffres, 87 s par lots de 196 Mio, 7 s par lots de 128.
+/// 737 000 pixels à 98 chiffres, 87 s par lots de 196 Mio, 7 s par lots de 128 ; à
+/// 118 chiffres 20 s par lots de 128, 2,5 s par lots de 64.
 const MAX_SLOTS: usize = 1 << 18;
-const MAX_BYTES: usize = 128 << 20;
+const MAX_BYTES: usize = 64 << 20;
 /// Travail (ns·fil) sous lequel réveiller la carte ne vaut pas la peine, la
 /// première fois puis ensuite.
 const WORTH_START: f64 = 1.2e10;
@@ -91,8 +98,25 @@ pub(crate) fn worth(map: Map, width: usize, pixels: usize, work: f64) -> bool {
         && !BROKEN.load(Ordering::Relaxed)
         && !SLOW.load(Ordering::Relaxed)
         && ((work >= start && pixels >= FEWEST) || mode() == "all")
-        && width <= if matches!(map, Map::HalfPower(_)) { ROOT_WIDEST } else { LEVELS[0] }
+        && (width <= QUICK_WIDEST || work >= WORTH_WIDE || mode() == "all")
+        && width <= widest(map)
         && wgsl::supported(map)
+}
+
+/// Plus grande largeur que la carte mène bien.
+fn widest(map: Map) -> usize {
+    let single = |p: &Phase| p.ops.iter().filter(|op| matches!(op, Op::Sqr | Op::Mul | Op::Rot { .. })).count() == 1;
+    match map {
+        Map::HalfPower(_) => ROOT_WIDEST,
+        Map::Phases(phases) if phases.len() <= 2 && phases.iter().all(single) => LEVELS[0],
+        _ => QUICK_WIDEST,
+    }
+}
+
+/// Pixels par envoi. Les plus grandes largeurs veulent des lots deux fois plus
+/// courts (144 chiffres : 10,4 s contre 6,9).
+fn batch(width: usize, max_bytes: usize) -> usize {
+    MAX_SLOTS.min(max_bytes / (8 * width)) / if width > 118 { 2 } else { 1 }
 }
 
 /// La carte répond-elle ? (La démarre au premier appel.) Sans elle `worth` ne le
@@ -115,7 +139,7 @@ pub(crate) fn prepare(map: Map, widths: &[usize]) {
 /// Pixels par envoi à `width` chiffres.
 pub(crate) fn slots(width: usize) -> usize {
     let most = ENGINE.get().and_then(|e| e.as_ref()?.try_lock().ok().map(|e| e.max_bytes)).unwrap_or(MAX_BYTES / 2);
-    MAX_SLOTS.min(most / (8 * width))
+    batch(width, most)
 }
 
 struct Engine {
@@ -227,7 +251,7 @@ pub(crate) fn iterate_wide<'a>(
     let levels = levels(width);
     engine.compile(map, &levels)?;
     let compiled = t.elapsed();
-    let slots = MAX_SLOTS.min(engine.max_bytes / (8 * width));
+    let slots = batch(width, engine.max_bytes);
     // L'échantillon de contrôle, pendant que la carte travaille.
     let checked: Vec<usize> = (0..len).step_by((len / CHECKED).max(1)).collect();
     let on_cpu = |picked: &[usize]| {

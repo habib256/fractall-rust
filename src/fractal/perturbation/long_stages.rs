@@ -124,11 +124,12 @@ struct Need {
 }
 
 /// Suite de largeurs la moins chère pour ces besoins, et son coût moyen par
-/// pixel, passage GMP final compris.
-fn cheapest_plan(map: Map, needs: &[Need], widths: &[usize]) -> (Vec<usize>, f64) {
+/// pixel, passage GMP final compris. `price` : part du coût modèle que coûte une
+/// largeur (moins de 1 si la carte graphique la mène).
+fn cheapest_plan(map: Map, needs: &[Need], widths: &[usize], price: &dyn Fn(usize) -> f64) -> (Vec<usize>, f64) {
     let mut best = (Vec::new(), f64::INFINITY);
     for plan in all_plans(widths) {
-        let cost: f64 = needs.iter().map(|p| pixel_cost(map, p, &plan)).sum();
+        let cost: f64 = needs.iter().map(|p| pixel_cost(map, p, &plan, price)).sum();
         if cost < best.1 {
             best = (plan, cost);
         }
@@ -143,13 +144,13 @@ fn all_plans(widths: &[usize]) -> impl Iterator<Item = Vec<usize>> + '_ {
 
 /// Quand tout ne tient pas dans `budget` (par pixel de l'échantillon, au total) :
 /// la suite qui garantit le plus de pixels, la moins chère à égalité.
-fn widest_reach(map: Map, needs: &[Need], widths: &[usize], budget: f64) -> Vec<usize> {
+fn widest_reach(map: Map, needs: &[Need], widths: &[usize], budget: f64, price: &dyn Fn(usize) -> f64) -> Vec<usize> {
     let mut best = (Vec::new(), 0, f64::INFINITY);
     for mut plan in all_plans(widths) {
         let (mut spent, mut kept, mut run) = (0.0, 0, 0);
         for &w in &plan {
             let missing = needs.iter().filter(|p| run == 0 || p.digits > plan[run - 1] as f64);
-            let cost: f64 = missing.map(|p| orbit_cost(map, p.n, p.digits, w as f64)).sum();
+            let cost: f64 = price(w) * missing.map(|p| orbit_cost(map, p.n, p.digits, w as f64)).sum::<f64>();
             if spent + cost > budget {
                 break;
             }
@@ -164,10 +165,10 @@ fn widest_reach(map: Map, needs: &[Need], widths: &[usize], budget: f64) -> Vec<
     best.0
 }
 
-fn pixel_cost(map: Map, p: &Need, plan: &[usize]) -> f64 {
+fn pixel_cost(map: Map, p: &Need, plan: &[usize], price: &dyn Fn(usize) -> f64) -> f64 {
     let mut total = 0.0;
     for &w in plan {
-        total += orbit_cost(map, p.n, p.digits, w as f64);
+        total += price(w) * orbit_cost(map, p.n, p.digits, w as f64);
         if p.digits <= w as f64 {
             return total;
         }
@@ -359,14 +360,15 @@ pub(super) fn long_stages_within(
     if rest.is_empty() {
         return (fixed, rest);
     }
-    let (mut plan, mean) = cheapest_plan(map, &needs, &widths);
-    let total = mean * rest.len() as f64;
     // Ce que la carte graphique mène bien plus vite entame d'autant moins le budget :
     // plus de pixels garantis pour la même attente.
     let price = |w: usize, pixels: usize| {
         if gpu::worth(map, w, pixels, most_work(params, map, w, pixels)) { gpu::price() } else { 1.0 }
     };
-    let common = plan.last().map_or(1.0, |&w| price(w, rest.len()));
+    let prices: Vec<f64> = widths.iter().map(|&w| price(w, rest.len())).collect();
+    let of_width = |w: usize| widths.iter().position(|&v| v == w).map_or(1.0, |k| prices[k]);
+    let (mut plan, mean) = cheapest_plan(map, &needs, &widths, &of_width);
+    let total = mean * rest.len() as f64;
     // (Barnsley : compté par l'appelant, cf. `barnsley_jumps::work_of`.)
     if !matches!(map, Map::Barnsley) {
         work::report(total);
@@ -374,8 +376,8 @@ pub(super) fn long_stages_within(
     // Budget : les largeurs qui tiennent, dans l'ordre — donc les pixels les
     // moins chers d'abord.
     let scale = rest.len() as f64 / needs.len() as f64;
-    if total * common > left {
-        plan = widest_reach(map, &needs, &widths, left / scale / common);
+    if total > left {
+        plan = widest_reach(map, &needs, &widths, left / scale, &of_width);
     }
     if perf_enabled() {
         eprintln!(
@@ -385,7 +387,7 @@ pub(super) fn long_stages_within(
             total
         );
     }
-    let ahead = (total * common).min(left);
+    let ahead = total.min(left);
     if ahead > NOTICE_WORK {
         eprintln!(
             "[RELIABILITY-STD] {} chaotic pixels need up to {:.0} bits each: exact correction under way, about {:.0} s on {} threads (FRACTALL_DIRECT_WORK_BUDGET=0 skips it)",
@@ -408,10 +410,13 @@ pub(super) fn long_stages_within(
     // Après la suite prévue, les largeurs au-dessus : l'échantillon ne voit pas
     // les rares pixels plus exigeants, qui seraient laissés (Barnsley) ou faits en
     // GMP au prix fort.
-    let last = plan.last().copied().unwrap_or(usize::MAX);
-    let spare: Vec<usize> = widths.iter().copied().filter(|&w| w > last).collect();
+    let mut last = plan.last().copied().unwrap_or(usize::MAX);
+    let with_spare = |plan: Vec<usize>, last: usize| -> std::collections::VecDeque<usize> {
+        plan.into_iter().chain(widths.iter().copied().filter(|&w| w > last)).collect()
+    };
+    let mut queue = with_spare(plan, last);
     let mut tried = 0;
-    for w in plan.into_iter().chain(spare) {
+    while let Some(w) = queue.pop_front() {
         if !rest.is_empty() && by_jumps(w, rest.len()) {
             let (more, left) = barnsley_jumps::correct(params, rest, tried, cancel);
             fixed.extend(more);
@@ -427,6 +432,7 @@ pub(super) fn long_stages_within(
             return (fixed, rest);
         }
         left -= cost;
+        let paid = gpu::price();
         tried = fx::frac_bits(w);
         pending.retain(|p| p.digits > w as f64);
         let mut next = Vec::new();
@@ -438,6 +444,23 @@ pub(super) fn long_stages_within(
             }
         }
         rest = next;
+        // La carte vient de montrer sa vitesse : la suite du plan se refait à son prix.
+        if gpu::price() != paid && !pending.is_empty() && !rest.is_empty() {
+            let wider: Vec<usize> = widths.iter().copied().filter(|&v| v > w).collect();
+            let prices: Vec<f64> = wider.iter().map(|&v| price(v, rest.len())).collect();
+            let of_width = |w: usize| wider.iter().position(|&v| v == w).map_or(1.0, |k| prices[k]);
+            let (mut plan, mean) = cheapest_plan(map, &pending, &wider, &of_width);
+            if mean * pending.len() as f64 * scale > left {
+                plan = widest_reach(map, &pending, &wider, left / scale, &of_width);
+            }
+            if perf_enabled() {
+                eprintln!("[DIRECT-LONG] px={} replanned={plan:?} budget={left:.1e}", rest.len());
+            }
+            if !plan.is_empty() {
+                last = plan[plan.len() - 1];
+                queue = with_spare(plan, last);
+            }
+        }
     }
     let cost: f64 = rest.len() as f64 * big_cost(cap, digits(cap));
     // Part de chacun dans le budget restant : elle borne le doublement.

@@ -72,16 +72,16 @@ fn result_does_not_depend_on_threads_or_order() {
 fn plan_follows_the_needs() {
     let need = |digits: f64| Need { n: digits * 60.0, digits };
     let alike = vec![need(75.0); 100];
-    assert_eq!(cheapest_plan(Map::Phases(&[]), &alike, &WIDTHS).0, vec![80]);
+    assert_eq!(cheapest_plan(Map::Phases(&[]), &alike, &WIDTHS, &|_| 1.0).0, vec![80]);
     let mut mixed = vec![need(15.0); 95];
     mixed.extend(vec![need(160.0); 5]);
-    let (plan, mean) = cheapest_plan(Map::Phases(&[]), &mixed, &WIDTHS);
+    let (plan, mean) = cheapest_plan(Map::Phases(&[]), &mixed, &WIDTHS, &|_| 1.0);
     assert_eq!(plan, vec![18, 172]);
-    let direct: f64 = mixed.iter().map(|p| pixel_cost(Map::Phases(&[]), p, &[172])).sum::<f64>() / 100.0;
+    let direct: f64 = mixed.iter().map(|p| pixel_cost(Map::Phases(&[]), p, &[172], &|_| 1.0)).sum::<f64>() / 100.0;
     assert!(mean < direct);
     // Sans étage GMP derrière, la suite doit couvrir tous les besoins.
     let long: Vec<Need> = (1..=100).map(|k| need(2.0 * k as f64)).collect();
-    let (plan, mean) = cheapest_plan(Map::Barnsley, &long, &MAP_WIDTHS);
+    let (plan, mean) = cheapest_plan(Map::Barnsley, &long, &MAP_WIDTHS, &|_| 1.0);
     assert!(plan.last() == Some(&fx::WIDEST) && mean < 1e20, "{plan:?}");
 }
 
@@ -177,7 +177,7 @@ fn pixels_exactly_on_a_branch_axis_match_gmp() {
 fn over_budget_plans_keep_the_most_pixels() {
     let map = Map::Phases(&[]);
     let needs: Vec<Need> = (1..=60).map(|k| Need { n: 60.0 * k as f64, digits: 3.0 * k as f64 }).collect();
-    let (full, mean) = cheapest_plan(map, &needs, &WIDTHS);
+    let (full, mean) = cheapest_plan(map, &needs, &WIDTHS, &|_| 1.0);
     let spend = |plan: &[usize], budget: f64| {
         let (mut left, mut kept, mut from) = (budget, 0, 0.0);
         for &w in plan {
@@ -193,7 +193,7 @@ fn over_budget_plans_keep_the_most_pixels() {
     };
     for share in [0.05, 0.2, 0.5, 0.8] {
         let budget = share * mean * needs.len() as f64;
-        let plan = widest_reach(map, &needs, &WIDTHS, budget);
+        let plan = widest_reach(map, &needs, &WIDTHS, budget, &|_| 1.0);
         let (kept, before) = (spend(&plan, budget), spend(&full, budget));
         assert!(kept >= before && kept > 0, "{share}: {plan:?} {kept} {before}");
     }
