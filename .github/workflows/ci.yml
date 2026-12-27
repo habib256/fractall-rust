@@ -11,7 +11,13 @@ env:
 
 jobs:
   test:
-    name: Build + tests (ubuntu)
+    # Deux jobs parallèles, comme `test-baseline` : sur un runner lent, les
+    # compilations LTO enchaînées puis le harness dépassaient la limite du job.
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [lib, rendus]
+    name: Build + tests (ubuntu, ${{ matrix.suite }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -38,14 +44,17 @@ jobs:
       # l'extraction de `src/lib.rs` : UNE exécution au lieu de la même suite
       # rejouée par chaque binaire.
       - name: Unit tests (lib — moteur, quality, gui)
+        if: matrix.suite == 'lib'
         run: cargo test --release --locked --lib
 
       - name: Golden image tests
+        if: matrix.suite == 'rendus'
         run: cargo test --release --locked --test golden_images
 
       # Navigation profonde des types spéciaux (densité + Lyapunov) : la chaîne
       # complète ViewHp → dispatcher → canaux, y compris la bascule MPC.
       - name: Deep navigation tests (types spéciaux)
+        if: matrix.suite == 'rendus'
         run: cargo test --release --locked --test deep_navigation
 
       # Verrous du harness d'auto-amélioration (scripts/harnesslib) : pur
@@ -53,6 +62,7 @@ jobs:
       # de régression machine-sensibles, parseur du profil, seuils de vitesse
       # intrinsèque. Un harness qui ment coûte des heures (leçon G2).
       - name: Harness guard tests (python)
+        if: matrix.suite == 'rendus'
         run: python3 scripts/test_harness_guard.py
 
       # Axes INTRINSÈQUES du harness (truth, wisdom, types — ni F3 ni OpenEXR) :
@@ -64,18 +74,20 @@ jobs:
       # `--gate 1` = échec sur un gap de CORRECTION seulement, ou sur un axe
       # qui n'a rien jugé. La vitesse d'un runner partagé n'est pas un gate.
       - name: Build release binaries (harness)
+        if: matrix.suite == 'rendus'
         run: cargo build --release --locked
 
       - name: Harness score (tier micro, gate correction)
+        if: matrix.suite == 'rendus'
         run: python3 scripts/harness.py score --tier micro --no-rebuild --gate 1
 
       - name: Scorecard → résumé du job
-        if: always()
+        if: always() && matrix.suite == 'rendus'
         run: |
           if [ -f SCORECARD.md ]; then cat SCORECARD.md >> "$GITHUB_STEP_SUMMARY"; fi
 
       - name: Upload scorecard
-        if: always()
+        if: always() && matrix.suite == 'rendus'
         uses: actions/upload-artifact@v4
         with:
           name: scorecard-micro
