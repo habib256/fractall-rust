@@ -119,6 +119,15 @@ fn pass(c: &Complex, prec: u32, params: &FractalParams, left: &mut f64, cancel: 
     }
 }
 
+/// Bits que portent les chiffres écrits du centre de vue.
+fn center_bits(params: &FractalParams) -> f64 {
+    let digits = |hp: &Option<String>| {
+        let mantissa = hp.as_deref().unwrap_or("").split(['e', 'E']).next().unwrap_or("");
+        mantissa.bytes().filter(u8::is_ascii_digit).count()
+    };
+    digits(&params.center_x_hp).max(digits(&params.center_y_hp)) as f64 * std::f64::consts::LOG2_10
+}
+
 /// Mène `idx` à son compte exact. `Ok(None)` : au-delà du budget d'un pixel.
 /// `Err(())` : annulé.
 pub(super) fn exact(params: &FractalParams, idx: usize, cancel: &AtomicBool) -> Result<Option<(u32, Complex64)>, ()> {
@@ -151,7 +160,15 @@ pub(super) fn exact(params: &FractalParams, idx: usize, cancel: &AtomicBool) -> 
                 // Le compte est au moins `n` ; doubler, sans dépasser ce que le
                 // plafond exige.
                 steps = params.iteration_max as f64;
-                prec = (2 * prec).min((1.1 * rate * steps) as u64 + 256).max(prec + prec / 2);
+                let cap = 1.1 * rate * steps + 256.0;
+                prec = (2 * prec).min(cap as u64).max(prec + prec / 2);
+                // Un centre est choisi pour que son orbite s'évade ou se referme
+                // dans ce que ses chiffres décrivent. Au-delà, le point est
+                // quelconque et rien n'annonce une fin avant le plafond : autant
+                // renoncer tout de suite si le plafond est hors budget.
+                if prec as f64 > 1.5 * center_bits(params) + 512.0 && 0.4 * steps * step_ns(cap) > left {
+                    return Ok(None);
+                }
             }
         }
     }
