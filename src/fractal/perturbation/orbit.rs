@@ -148,6 +148,10 @@ pub(super) const LO_CHECKPOINT_INTERVAL: usize = 1024;
 
 /// Précision à partir de laquelle la partie basse est prise pendant l'orbite.
 const EAGER_LO_BITS: u32 = 1500;
+/// Précision à partir de laquelle l'orbite quad-double l'est aussi : la relire
+/// pour un seul pixel coûte alors la moitié de l'orbite (e22522 : 8 s), et une
+/// orbite aussi précise est trop courte pour que ses 64 octets par pas pèsent.
+const EAGER_QD_BITS: u32 = 16_384;
 
 /// `FRACTALL_LAZY_LO=0` revient à la capture eager (A/B).
 fn lazy_lo_enabled() -> bool {
@@ -338,6 +342,9 @@ pub struct ReferenceOrbit {
     /// RE-CALCULER l'orbite GMP (dragon : 2,5 s économisées pour 16 o/iter).
     /// Vide sinon.
     pub z_ref_lo: Vec<Complex64>,
+    /// La même orbite en quad-double, prise en passant à très haute précision
+    /// ([`EAGER_QD_BITS`]) ; `None` : relue des points de contrôle au besoin.
+    pub(crate) z_ref_qd: Option<Arc<super::orbit_qd::QdOrbit>>,
     /// La référence a été TRONQUÉE par le critère atom-domain F3 (l'orbite est
     /// quasi-périodique à l'échelle de la vue, cf. `atom_period_enabled`).
     /// Le pixel loop doit alors cycler la réf par REBASE-AT-END F3
@@ -484,6 +491,7 @@ impl ReferenceOrbit {
             cycle_start: self.cycle_start,
             z_ref_dd,
             z_ref_lo: Vec::new(),
+            z_ref_qd: None,
             atom_truncated: self.atom_truncated,
             compressed_f64: None,
             hybrid_phase_refs: Vec::new(),
@@ -708,6 +716,7 @@ impl ReferenceOrbit {
             // concerné (le dd remplace la glitch-correction, pas l'inverse).
             z_ref_dd: Vec::new(),
             z_ref_lo: Vec::new(),
+            z_ref_qd: None,
             atom_truncated: false,
             compressed_f64: None,
             hybrid_phase_refs: Vec::new(),
@@ -1260,6 +1269,7 @@ fn build_hybrid_bla_references(
                 cycle_start: primary_orbit.cycle_start,
                 z_ref_dd: primary_orbit.z_ref_dd.clone(),
                 z_ref_lo: primary_orbit.z_ref_lo.clone(),
+                z_ref_qd: primary_orbit.z_ref_qd.clone(),
                 atom_truncated: primary_orbit.atom_truncated,
                 // Phases hybrides (cycle détecté) : hors périmètre du routage
                 // compressé (gaté `cycle_period == 0`) — pas de réf compressée.
@@ -2228,6 +2238,7 @@ fn compute_reference_orbit_phase(
         0
     });
     let mut lo_scratch = [Float::new(64), Float::new(53)];
+    let mut z_ref_qd = (lazy_lo && prec >= EAGER_QD_BITS).then(|| super::orbit_qd::QdOrbit::new(prec));
     let mut z_ref_dd = Vec::with_capacity(if build_dd {
         orbit_reserve(params.iteration_max as usize + 1)
     } else {
@@ -2302,6 +2313,8 @@ fn compute_reference_orbit_phase(
             z_ref_f64.extend_from_slice(&p.z_ref_f64);
             z_ref_dd.extend_from_slice(&p.z_ref_dd);
             z_ref_lo.extend_from_slice(&p.z_ref_lo);
+            // (Même clef de reprise, donc capture présente des deux côtés.)
+            z_ref_qd = z_ref_qd.and(p.z_ref_qd.as_deref().cloned());
             high_precision_data.extend_from_slice(&p.high_precision_data);
             z = t.z.clone();
             growth = t.growth;
@@ -2330,6 +2343,9 @@ fn compute_reference_orbit_phase(
             }
             if build_lo {
                 z_ref_lo.push(gmp_low_part(&z, *z_ref.last().unwrap(), &mut lo_scratch));
+            }
+            if let Some(qd) = z_ref_qd.as_mut() {
+                qd.push(&z);
             }
             if store_dense_gmp {
                 z_ref_gmp.push(z.clone());
@@ -2655,6 +2671,9 @@ fn compute_reference_orbit_phase(
         if build_lo {
             z_ref_lo.push(gmp_low_part(&z, *z_ref.last().unwrap(), &mut lo_scratch));
         }
+        if let Some(qd) = z_ref_qd.as_mut() {
+            qd.push(&z);
+        }
         if lazy_lo && (z_ref.len() - 1) % LO_CHECKPOINT_INTERVAL == 0 {
             high_precision_data.push(z.clone());
             if descent {
@@ -2836,6 +2855,7 @@ fn compute_reference_orbit_phase(
             cycle_start: detected_cycle_start,
             z_ref_dd,
             z_ref_lo,
+            z_ref_qd: z_ref_qd.map(Arc::new),
             atom_truncated,
             compressed_f64,
             hybrid_phase_refs,

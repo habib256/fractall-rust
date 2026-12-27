@@ -614,6 +614,7 @@ mod tests {
             cycle_start: 0,
             z_ref_dd: Vec::new(),
             z_ref_lo: Vec::new(),
+            z_ref_qd: None,
             atom_truncated: false,
             compressed_f64: None,
             hybrid_phase_refs: Vec::new(),
