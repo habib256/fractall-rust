@@ -2,6 +2,7 @@ pub(crate) mod dd_trig;
 pub(crate) mod scalar_batch;
 pub(crate) mod scalar_qd;
 pub(crate) mod scalar_lanes;
+pub(crate) mod barnsley_jumps;
 mod channel_perturb;
 mod channel_replay;
 pub(crate) mod channels;

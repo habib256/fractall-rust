@@ -25,6 +25,7 @@ use crate::fractal::bytecode::direct_fixed::{self as fx, Map};
 use crate::fractal::bytecode::trapping::Rule;
 use crate::fractal::bytecode::{Formula, Op, Phase};
 use crate::gpu::fixed as gpu;
+use crate::render::barnsley_jumps;
 use crate::fractal::{work, FractalParams, FractalType, PlaneTransform};
 
 /// Largeurs possibles, en chiffres de 28 bits. Les phases polynomiales ont déjà
@@ -39,6 +40,9 @@ const CHUNK: usize = 32_768;
 /// Largeurs au plus dans une suite : au-delà le gain est nul, et le choix
 /// (toutes les suites possibles) coûterait plus que lui.
 const MAX_PASSES: u32 = 5;
+/// Travail (à la virgule fixe) sous lequel les sauts de Barnsley devancent la
+/// carte graphique : vue de 320×180 à 2 500 itérations.
+const JUMPS_LOSE: f64 = 6e10;
 /// Pixels de l'échantillon.
 const SAMPLE: usize = 256;
 /// Au moins autant, quoi qu'il en coûte.
@@ -244,6 +248,20 @@ pub(crate) fn long_stages(params: &FractalParams, map: Map, flagged: Vec<usize>,
     long_stages_within(params, map, flagged, work::frame_budget(), cancel)
 }
 
+thread_local! {
+    /// Tests : la suite de largeurs, même pour Barnsley.
+    static BY_WIDTH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`long_stages`] sans les sauts de Barnsley, dont elle est le juge.
+#[cfg(test)]
+pub(crate) fn long_stages_by_width(params: &FractalParams, flagged: Vec<usize>, cancel: &AtomicBool) -> Out {
+    BY_WIDTH.set(true);
+    let out = long_stages(params, Map::Barnsley, flagged, cancel);
+    BY_WIDTH.set(false);
+    out
+}
+
 /// Coût modèle d'un pas à la plus petite de ces largeurs.
 pub(super) fn first_width_cost(map: Map) -> f64 {
     step_cost(map, WIDTHS[0] as f64)
@@ -262,6 +280,19 @@ pub(super) fn long_stages_within(
     let widths: Vec<usize> = all.iter().copied().filter(fits).collect();
     if flagged.is_empty() || widths.is_empty() {
         return (Vec::new(), flagged);
+    }
+    // Barnsley : sans carte graphique (ou trop peu de travail pour elle), les
+    // sauts exacts remplacent toute la suite de largeurs.
+    let by_jumps = |w: usize, pixels: usize| {
+        matches!(map, Map::Barnsley)
+            && barnsley_jumps::enabled()
+            && !BY_WIDTH.get()
+            && !(most_work(params, map, w, pixels) >= JUMPS_LOSE
+                && gpu::worth(map, w, most_work(params, map, w, pixels))
+                && gpu::ready())
+    };
+    if by_jumps(widths[0], flagged.len()) {
+        return barnsley_jumps::correct(params, flagged, 0, cancel);
     }
     let ctx = Job::new(params, map);
     let (mut fixed, mut rest) = (Vec::new(), flagged);
@@ -315,7 +346,10 @@ pub(super) fn long_stages_within(
     }
     let (mut plan, mean) = cheapest_plan(map, &needs, &widths);
     let total = mean * rest.len() as f64;
-    work::report(total);
+    // (Barnsley : compté par l'appelant, cf. `barnsley_jumps::work_of`.)
+    if !matches!(map, Map::Barnsley) {
+        work::report(total);
+    }
     // Budget : les largeurs qui tiennent, dans l'ordre — donc les pixels les
     // moins chers d'abord.
     let scale = rest.len() as f64 / needs.len() as f64;
@@ -345,7 +379,13 @@ pub(super) fn long_stages_within(
     // GMP au prix fort.
     let last = plan.last().copied().unwrap_or(usize::MAX);
     let spare: Vec<usize> = widths.iter().copied().filter(|&w| w > last).collect();
+    let mut tried = 0;
     for w in plan.into_iter().chain(spare) {
+        if !rest.is_empty() && by_jumps(w, rest.len()) {
+            let (more, left) = barnsley_jumps::correct(params, rest, tried, cancel);
+            fixed.extend(more);
+            return (fixed, left);
+        }
         let mut cost: f64 = scale * pending.iter().map(|p| orbit_cost(map, p.n, p.digits, w as f64)).sum::<f64>();
         if w > last {
             // Pixels que l'échantillon n'a pas vus : comptés au pire.
@@ -355,6 +395,7 @@ pub(super) fn long_stages_within(
             return (fixed, rest);
         }
         left -= cost;
+        tried = fx::frac_bits(w);
         pending.retain(|p| p.digits > w as f64);
         let mut next = Vec::new();
         for (&idx, r) in rest.iter().zip(run_width(&ctx, w, &rest, cancel)) {

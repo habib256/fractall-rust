@@ -80,6 +80,12 @@ pub(crate) fn worth(map: Map, width: usize, work: f64) -> bool {
         && wgsl::supported(map)
 }
 
+/// La carte répond-elle ? (La démarre au premier appel.) Sans elle `worth` ne le
+/// sait qu'après un essai.
+pub(crate) fn ready() -> bool {
+    ENGINE.get_or_init(|| start().map(Mutex::new)).is_some()
+}
+
 /// Pixels par envoi à `width` chiffres.
 pub(crate) fn slots(width: usize) -> usize {
     let most = ENGINE.get().and_then(|e| e.as_ref()?.try_lock().ok().map(|e| e.max_bytes)).unwrap_or(MAX_BYTES / 2);
@@ -281,7 +287,9 @@ impl Job<'_> {
         let err = f32::from_bits(r[1]) as f64 * 2f64.powi((r[2] as i32 - fx::frac_bits(n) as i32).clamp(-1000, 1000));
         let result = |reliable| Verdict::Done(DirectDdResult { iteration: r[0], z: Complex64::new(x, y), reliable });
         let (norm, tail) = (x.hypot(y), 2f64.powi(-56));
-        if st == wgsl::CAP {
+        // Un arrêt pour jugement PILE au plafond n'a plus de pas à faire : repris, il
+        // rendait un compte de plafond + 1.
+        if st == wgsl::CAP || (r[0] >= self.iteration_max && st != wgsl::UNDECIDED) {
             result(true)
         } else if st == wgsl::UNDECIDED || !err.is_finite() {
             Verdict::Undecided
