@@ -425,7 +425,7 @@ pub(crate) fn correct(
     flagged.sort_unstable();
     let mut left = work::frame_budget();
     let mut fixed = Vec::with_capacity(flagged.len());
-    let widest = rate_bound(params) * params.iteration_max as f64 + 3.0 * GUARD;
+    let widest = widest_bits(params);
     let mut split = 0u32;
     while widest / 3f64.powi(split as i32 + 1) > FIRST_BITS.max(tried) as f64 {
         split += 1;
@@ -481,10 +481,22 @@ pub(crate) fn correct(
     (fixed, flagged)
 }
 
+/// Travail probable de [`correct`], avant tout calcul : des orbites arrêtées aux
+/// six dixièmes du plafond.
+pub(crate) fn likely_work(params: &FractalParams, pixels: usize) -> f64 {
+    let most = params.iteration_max as f64;
+    pixels as f64 * 0.6 * most * step_ns(widest_bits(params))
+}
+
+/// Bits qu'exige une orbite menée au plafond.
+pub(crate) fn widest_bits(params: &FractalParams) -> f64 {
+    rate_bound(params) * params.iteration_max as f64 + 3.0 * GUARD
+}
+
 /// Travail qu'exigent `flagged`, tiré des comptes CORRIGÉS : le même que la carte
 /// graphique ait servi ou non, donc le même choix automatique d'itérations.
 pub(super) fn work_of(params: &FractalParams, flagged: &[usize], iterations: &[u32]) -> f64 {
-    let bits = rate_bound(params) * params.iteration_max as f64 + 3.0 * GUARD;
+    let bits = widest_bits(params);
     flagged.iter().map(|&i| iterations[i] as f64).sum::<f64>() * step_ns(bits)
 }
 

@@ -40,9 +40,10 @@ const CHUNK: usize = 32_768;
 /// Largeurs au plus dans une suite : au-delà le gain est nul, et le choix
 /// (toutes les suites possibles) coûterait plus que lui.
 const MAX_PASSES: u32 = 5;
-/// Travail (à la virgule fixe) sous lequel les sauts de Barnsley devancent la
-/// carte graphique : vue de 320×180 à 2 500 itérations.
-const JUMPS_LOSE: f64 = 6e10;
+/// Travail des sauts de Barnsley (ns·fil) au-delà duquel la carte graphique les
+/// devance, à 1 024 bits. C'est la première compilation de ses noyaux (~1,5 s,
+/// en largeur^1,5) ; le pilote les garde ensuite sur disque.
+const JUMPS_LOSE: f64 = 2e10;
 /// Pixels de l'échantillon.
 const SAMPLE: usize = 256;
 /// Au moins autant, quoi qu'il en coûte.
@@ -287,7 +288,8 @@ pub(super) fn long_stages_within(
         matches!(map, Map::Barnsley)
             && barnsley_jumps::enabled()
             && !BY_WIDTH.get()
-            && !(most_work(params, map, w, pixels) >= JUMPS_LOSE
+            && !(barnsley_jumps::likely_work(params, pixels)
+                >= JUMPS_LOSE * (barnsley_jumps::widest_bits(params) / 1024.0).powf(1.5)
                 && gpu::worth(map, w, most_work(params, map, w, pixels))
                 && gpu::ready())
     };
