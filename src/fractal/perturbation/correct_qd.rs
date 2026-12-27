@@ -18,7 +18,7 @@ use super::qd::ComplexQd;
 use super::perf_enabled;
 use super::sampling::DcGmpContext;
 use crate::fractal::bytecode::pixel_loop::PixelLoopLimits;
-use crate::fractal::bytecode::pixel_loop_qd::{iterate_pixel_qd_mandelbrot, lanes, qd_scale_for};
+use crate::fractal::bytecode::pixel_loop_qd::{deep, iterate_pixel_qd_mandelbrot, lanes, qd_scale_for};
 use crate::fractal::{work, FractalParams};
 
 /// Résultat qd d'un pixel : `(index, itérations, z_final, fiable)`. Un pixel
@@ -157,6 +157,54 @@ pub(super) fn correct_pixels_qd(
             }
             run(&rest);
         }
+        // Hors du domaine des voies (|dc| < 2⁻⁸⁴⁰) : un pixel à la fois.
+        let todo: Vec<usize> = (0..res.len()).filter(|&i| scaled[i].is_none()).collect();
+        if !todo.is_empty() && !cancel.load(Ordering::Relaxed) {
+            let dcs: Vec<deep::CxQd> = todo
+                .par_iter()
+                .map(|&i| {
+                    let dc = dc_ctx.compute_dc_ref(indices[i] % width, indices[i] / width);
+                    deep::CxQd::from_complex(&dc, &mut rug::Float::new(prec.max(64)))
+                })
+                .collect();
+            let deep_orbit = || deep::DeepOrbit { z: &zq.z, tiny: &zq.tiny, prec: zq.prec };
+            let c_max = super::delta::bla_c_norm_fexp(params);
+            let table = super::delta::quad_enabled().then(|| deep_orbit().table(c_max));
+            let frame = deep::Frame {
+                orbit: deep_orbit(),
+                table: table.as_ref(),
+                iteration_max: limits.iteration_max,
+                bailout: limits.bailout,
+                cancel,
+            };
+            let mut run = |picked: &[usize]| {
+                let got: Vec<_> = picked.par_iter().with_max_len(1).map(|&p| deep::iterate(&frame, dcs[p])).collect();
+                let (mut kept, mut work, mut done) = (0, 0.0, 0.0);
+                for (&p, (r, steps)) in picked.iter().zip(got) {
+                    let (it, z, ok) = judge(r);
+                    res[todo[p]] = (indices[todo[p]], it, z, ok);
+                    kept += ok as usize;
+                    work += steps as f64 * deep::STEP_NS;
+                    done += it as f64;
+                }
+                (kept, work, done)
+            };
+            let stride = todo.len().div_ceil(SAMPLE);
+            let (sample, rest): (Vec<_>, Vec<_>) = (0..todo.len()).partition(|p| p % stride == 0);
+            let (kept, spent, done) = run(&sample);
+            let ahead = spent * rest.len() as f64 / sample.len() as f64;
+            let saved = direct_ns * done * kept as f64 / sample.len() as f64;
+            work::report(spent);
+            *budget -= spent;
+            if perf_enabled() {
+                eprintln!("[RELIABILITY-QD] stage=deep px={} kept={kept}/{} work={:.2e} left={budget:.2e}", todo.len(), sample.len(), spent + ahead);
+            }
+            if !rest.is_empty() && kept > 0 && spent <= saved && ahead <= *budget {
+                work::report(ahead);
+                *budget -= ahead;
+                run(&rest);
+            }
+        }
     } else {
         res.par_iter_mut().zip(&scaled).for_each(|(out, point)| {
             let (Some((dc, s)), false) = (*point, cancel.load(Ordering::Relaxed)) else {
@@ -212,7 +260,8 @@ pub(super) fn qd_stage(
     let mut budget = if free { f64::INFINITY } else { work::frame_budget() };
     let phases = super::direct_dd_phases(params, true).filter(|p| super::direct_fixed_applies(params, p));
     let map = phases.as_deref().map(crate::fractal::bytecode::direct_fixed::Map::Phases);
-    let direct_ns = map.map_or(f64::INFINITY, super::long_stages::first_width_cost);
+    let direct_ns =
+        map.map_or(f64::INFINITY, |map| super::long_stages::first_width_cost(params, map, &unreliable, cancel));
     let mut rest = Vec::new();
     match correct_pixels_qd(params, cache, cancel, &unreliable, &mut budget, direct_ns) {
         Some(fixed) => {
@@ -229,6 +278,26 @@ pub(super) fn qd_stage(
     }
     if cancel.load(Ordering::Relaxed) {
         return None;
+    }
+    // Un pixel ou trois : une orbite chacun, sur plusieurs cœurs.
+    let plain = params.fractal_type == crate::fractal::FractalType::Mandelbrot && !params.is_hybrid_formula();
+    if plain && !rest.is_empty() && rest.len() <= super::lone_pixel::MAX_PIXELS {
+        let t = Instant::now();
+        let mut over = 0;
+        for &idx in &rest {
+            match super::lone_pixel::exact(params, idx, cancel) {
+                Ok(Some((it, z))) => (iterations[idx], zs[idx]) = (it, z),
+                Ok(None) => over += 1,
+                Err(()) => return None,
+            }
+        }
+        if perf_enabled() {
+            eprintln!("[RELIABILITY-LONE] px={} over={over} time={:.3}s", rest.len(), t.elapsed().as_secs_f64());
+        }
+        if over > 0 {
+            eprintln!("[RELIABILITY] {over} pixel(s) not guaranteed: a single orbit would take too long (FRACTALL_DIRECT_WORK_BUDGET=inf runs it anyway)");
+        }
+        return Some(Vec::new());
     }
     // Au-delà du qd : itération directe en virgule fixe, bien moins chère que le
     // GMP.

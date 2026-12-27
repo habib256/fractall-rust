@@ -4,6 +4,7 @@
 use fractall_cli::video_gui::VideoStudioApp;
 
 fn main() {
+    fractall_cli::fractal::gmp_kernels::tune();
     fractall_cli::gpu::fixed::allow(true);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

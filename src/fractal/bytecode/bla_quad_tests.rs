@@ -148,11 +148,9 @@ fn extended_jumps_match_direct_steps_within_the_tracked_error() {
                     }
                     if let Some(node) = t.lookup(m, size) {
                         let wide = |x: Cx| CxDd { re: Dd::from_f64(x.m.re), im: Dd::from_f64(x.m.im), e: x.e };
-                        let (a, b) = node.apply_dd(wide(d), wide(dc));
-                        let (a, b) = (big_dd(a), big_dd(b));
-                        let size = Complex::with_val(P, a.abs_ref()).real().clone()
-                            + Complex::with_val(P, b.abs_ref()).real();
-                        check(1, m, node.l, &big(d), &big(dc), a + b, size, node.l as f64 * t.epsilon + 2.0 * GAMMA_DD);
+                        let (next, moved) = node.apply_dd(wide(d), wide(dc));
+                        let size = Float::with_val(P, moved.mantissa) << moved.exponent;
+                        check(1, m, node.l, &big(d), &big(dc), big_dd(next), size, node.l as f64 * t.epsilon + 2.0 * GAMMA_DD);
                     }
                 }
             }

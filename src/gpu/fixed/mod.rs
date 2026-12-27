@@ -25,11 +25,19 @@ use bytemuck::{Pod, Zeroable};
 use num_complex::Complex64;
 
 use crate::fractal::bytecode::direct_dd::{DirectDdResult, E_MAX, NORM_REL};
+use crate::fractal::bytecode::{Op, Phase};
 use crate::fractal::bytecode::direct_fixed::{self as fx, Map};
 use crate::fractal::perturbation::perf_enabled;
 
-/// Largeurs qui ont un noyau. Au-delà, il déborde des registres.
-const LEVELS: [usize; 12] = [98, 80, 66, 54, 44, 36, 28, 22, 18, 13, 9, 5];
+/// Pixels en dessous desquels une carte ordinaire n'est pas pleine.
+const FULL_LOAD: f64 = 2048.0;
+/// Largeurs qui ont un noyau. Au-delà, il déborde des registres : à 172 chiffres
+/// la carte ne va pas plus vite que le processeur.
+const LEVELS: [usize; 14] = [144, 118, 98, 80, 66, 54, 44, 36, 28, 22, 18, 13, 9, 5];
+/// Au-delà, un noyau met de 7 à 14 s à compiler la première fois sur une machine :
+/// il lui faut ce travail-là (ns·fil), et une carte à un seul carré par phase.
+const QUICK_WIDEST: usize = 98;
+const WORTH_WIDE: f64 = 5e11;
 /// Noyau de la racine : une dizaine de produits par pas, trop long à compiler
 /// au-delà.
 const ROOT_WIDEST: usize = 28;
@@ -39,13 +47,20 @@ const TARGET: Duration = Duration::from_millis(8);
 const ROUND: u32 = 128;
 /// Pixels en vol au plus, et octets d'un tampon de chiffres. Au-delà de ~170 Mio
 /// la carte (RTX 4060 Ti, 16 Gio) tombe d'un coup à un dixième de sa vitesse :
-/// 737 000 pixels à 98 chiffres, 87 s par lots de 196 Mio, 7 s par lots de 128.
+/// 737 000 pixels à 98 chiffres, 87 s par lots de 196 Mio, 7 s par lots de 128 ; à
+/// 118 chiffres 20 s par lots de 128, 2,5 s par lots de 64.
 const MAX_SLOTS: usize = 1 << 18;
-const MAX_BYTES: usize = 128 << 20;
+const MAX_BYTES: usize = 64 << 20;
 /// Travail (ns·fil) sous lequel réveiller la carte ne vaut pas la peine, la
 /// première fois puis ensuite.
 const WORTH_START: f64 = 1.2e10;
 const WORTH: f64 = 3e9;
+/// Pixels en dessous desquels le processeur finit avant : la carte met autant de
+/// temps pour un pixel que pour mille (points d'équilibre mesurés : 117 pixels à
+/// 18 chiffres, 155 à 36).
+const FEWEST: usize = 192;
+/// Avantage que la carte doit avoir montré pour que son travail compte moins.
+const EDGE: f64 = 6.0;
 /// Pixels comparés au processeur à chaque appel.
 const CHECKED: usize = 48;
 
@@ -54,6 +69,8 @@ static ALLOWED: AtomicBool = AtomicBool::new(false);
 static BROKEN: AtomicBool = AtomicBool::new(false);
 /// Carte plus lente que le processeur (puce intégrée) : inutile, sans être fausse.
 static SLOW: AtomicBool = AtomicBool::new(false);
+/// Carte mesurée [`EDGE`] fois plus rapide que le processeur, au moins.
+static FAST: AtomicBool = AtomicBool::new(false);
 static ENGINE: OnceLock<Option<Mutex<Engine>>> = OnceLock::new();
 
 /// `FRACTALL_GPU_FIXED`, lu une fois : `0` coupe la carte, `all` l'emploie même
@@ -68,22 +85,61 @@ pub fn allow(on: bool) {
     ALLOWED.store(on && !matches!(mode(), "0" | "off"), Ordering::Relaxed);
 }
 
-/// La carte peut-elle servir `map` à `width` chiffres pour ce travail (ns·fil,
-/// modèle de `long_stages`) ?
-pub(crate) fn worth(map: Map, width: usize, work: f64) -> bool {
+/// Part du prix du processeur que coûte un étage mené par la carte.
+pub(crate) fn price() -> f64 {
+    if FAST.load(Ordering::Relaxed) && !SLOW.load(Ordering::Relaxed) { 1.0 / EDGE } else { 1.0 }
+}
+
+/// La carte peut-elle servir `map` à `width` chiffres pour ces pixels et ce travail
+/// (ns·fil, modèle de `long_stages`) ?
+pub(crate) fn worth(map: Map, width: usize, pixels: usize, work: f64) -> bool {
     let start = if ENGINE.get().is_some() { WORTH } else { WORTH_START };
     ALLOWED.load(Ordering::Relaxed)
         && !BROKEN.load(Ordering::Relaxed)
         && !SLOW.load(Ordering::Relaxed)
-        && (work >= start || mode() == "all")
-        && width <= if matches!(map, Map::HalfPower(_)) { ROOT_WIDEST } else { LEVELS[0] }
+        && ((work >= start && pixels >= FEWEST) || mode() == "all")
+        && (width <= QUICK_WIDEST || work >= WORTH_WIDE || mode() == "all")
+        && width <= widest(map)
         && wgsl::supported(map)
+}
+
+/// Plus grande largeur que la carte mène bien.
+fn widest(map: Map) -> usize {
+    let single = |p: &Phase| p.ops.iter().filter(|op| matches!(op, Op::Sqr | Op::Mul | Op::Rot { .. })).count() == 1;
+    match map {
+        Map::HalfPower(_) => ROOT_WIDEST,
+        Map::Phases(phases) if phases.len() <= 2 && phases.iter().all(single) => LEVELS[0],
+        _ => QUICK_WIDEST,
+    }
+}
+
+/// Pixels par envoi. Les plus grandes largeurs veulent des lots deux fois plus
+/// courts (144 chiffres : 10,4 s contre 6,9).
+fn batch(width: usize, max_bytes: usize) -> usize {
+    MAX_SLOTS.min(max_bytes / (8 * width)) / if width > 118 { 2 } else { 1 }
+}
+
+/// La carte répond-elle ? (La démarre au premier appel.) Sans elle `worth` ne le
+/// sait qu'après un essai.
+pub(crate) fn ready() -> bool {
+    ENGINE.get_or_init(|| start().map(Mutex::new)).is_some()
+}
+
+/// Compile de front les noyaux de toutes ces largeurs : l'une après l'autre,
+/// chacune attendait la sienne (jusqu'à 4 s la première fois sur une machine).
+pub(crate) fn prepare(map: Map, widths: &[usize]) {
+    let mut all: Vec<usize> = widths.iter().flat_map(|&w| levels(w)).collect();
+    all.sort_unstable();
+    all.dedup();
+    if let Some(mut engine) = ENGINE.get_or_init(|| start().map(Mutex::new)).as_ref().and_then(|e| e.try_lock().ok()) {
+        let _ = engine.compile(map, &all);
+    }
 }
 
 /// Pixels par envoi à `width` chiffres.
 pub(crate) fn slots(width: usize) -> usize {
     let most = ENGINE.get().and_then(|e| e.as_ref()?.try_lock().ok().map(|e| e.max_bytes)).unwrap_or(MAX_BYTES / 2);
-    MAX_SLOTS.min(most / (8 * width))
+    batch(width, most)
 }
 
 struct Engine {
@@ -195,31 +251,47 @@ pub(crate) fn iterate_wide<'a>(
     let levels = levels(width);
     engine.compile(map, &levels)?;
     let compiled = t.elapsed();
-    let slots = MAX_SLOTS.min(engine.max_bytes / (8 * width));
-    let mut out: Vec<Option<DirectDdResult>> = Vec::with_capacity(len);
-    for first in (0..len).step_by(slots) {
-        out.extend(engine.run(&job, &levels, first..(first + slots).min(len), cancel)?);
-    }
+    let slots = batch(width, engine.max_bytes);
+    // L'échantillon de contrôle, pendant que la carte travaille.
+    let checked: Vec<usize> = (0..len).step_by((len / CHECKED).max(1)).collect();
+    let on_cpu = |picked: &[usize]| {
+        let at = |k: usize| points.get(picked[k]);
+        fx::iterate_wide(map, width, picked.len(), &at, other, julia, iteration_max, bailout, cancel)
+    };
+    let run = || {
+        let mut out: Vec<Option<DirectDdResult>> = Vec::with_capacity(len);
+        for first in (0..len).step_by(slots) {
+            out.extend(engine.run(&job, &levels, first..(first + slots).min(len), cancel)?);
+        }
+        Some((out, (t.elapsed() - compiled).as_secs_f64()))
+    };
+    let (ran, check) = std::thread::scope(|s| {
+        let check = s.spawn(|| on_cpu(&checked));
+        (run(), check.join())
+    });
     drop(engine);
+    let ((mut out, took), Ok(check)) = (ran?, check) else { return None };
     let done: u64 = out.iter().flatten().map(|r| r.iteration as u64).sum();
-    let took = (t.elapsed() - compiled).as_secs_f64();
-    // (Sur un travail minuscule la mesure ne dit rien.)
-    if took > 0.2 && took > done as f64 * cpu_ns * 1e-9 {
+    // (Sur un travail minuscule la mesure ne dit rien, et peu de pixels ne remplissent
+    // pas la carte : elle en mènerait davantage dans le même temps.)
+    let filled = (len as f64 / FULL_LOAD).min(1.0);
+    let cpu_time = done as f64 * cpu_ns * 1e-9;
+    if took * filled * EDGE < cpu_time {
+        FAST.store(true, Ordering::Relaxed);
+    }
+    if took > 0.2 && took * filled > cpu_time {
         SLOW.store(true, Ordering::Relaxed);
         if perf_enabled() {
             eprintln!("[GPU-FIXED] slower than the processor: not used any more");
         }
     }
-    // Pixels laissés, et l'échantillon de contrôle.
-    let left: Vec<usize> = (0..len).filter(|&k| out[k].is_none()).collect();
-    let checked: Vec<usize> = (0..len).step_by((len / CHECKED).max(1)).filter(|&k| out[k].is_some()).collect();
-    let redo: Vec<usize> = left.iter().chain(&checked).copied().collect();
-    let at = |k: usize| points.get(redo[k]);
-    let cpu = fx::iterate_wide(map, width, redo.len(), &at, other, julia, iteration_max, bailout, cancel);
+    // Pixels laissés par la carte.
+    let left: Vec<usize> = (0..len).filter(|&k| out[k].is_none() && checked.binary_search(&k).is_err()).collect();
+    let redone = on_cpu(&left);
     if cancel.load(Ordering::Relaxed) || BROKEN.load(Ordering::Relaxed) {
         return None;
     }
-    for (&k, r) in redo.iter().zip(&cpu) {
+    for (&k, r) in left.iter().zip(&redone).chain(checked.iter().zip(&check)) {
         match out[k] {
             None => out[k] = Some(*r),
             Some(g) if g.reliable && r.reliable && g.iteration != r.iteration => {
@@ -281,7 +353,9 @@ impl Job<'_> {
         let err = f32::from_bits(r[1]) as f64 * 2f64.powi((r[2] as i32 - fx::frac_bits(n) as i32).clamp(-1000, 1000));
         let result = |reliable| Verdict::Done(DirectDdResult { iteration: r[0], z: Complex64::new(x, y), reliable });
         let (norm, tail) = (x.hypot(y), 2f64.powi(-56));
-        if st == wgsl::CAP {
+        // Un arrêt pour jugement PILE au plafond n'a plus de pas à faire : repris, il
+        // rendait un compte de plafond + 1.
+        if st == wgsl::CAP || (r[0] >= self.iteration_max && st != wgsl::UNDECIDED) {
             result(true)
         } else if st == wgsl::UNDECIDED || !err.is_finite() {
             Verdict::Undecided

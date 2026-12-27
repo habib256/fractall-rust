@@ -714,6 +714,16 @@ fn settle_circle_pixels(
     Some(())
 }
 
+/// Paramètres dont le centre est celui de la référence de `cache`, pour la
+/// recalculer (la vue peut être ailleurs : noyau, orbite réutilisée).
+fn at_reference(params: &FractalParams, cache: &ReferenceOrbitCache) -> FractalParams {
+    let mut p = params.clone();
+    let value = |s: &str| Float::parse(s).map_or(0.0, |v| Float::with_val(64, v).to_f64());
+    (p.center_x, p.center_y) = (value(&cache.center_x_gmp), value(&cache.center_y_gmp));
+    (p.center_x_hp, p.center_y_hp) = (Some(cache.center_x_gmp.clone()), Some(cache.center_y_gmp.clone()));
+    p
+}
+
 /// Distance du centre de vue à la référence, en pixels.
 fn reference_distance_px(params: &FractalParams, cache: &ReferenceOrbitCache) -> f64 {
     let plan = ResolvedSamplingPlan::with_reference(params, cache.precision_bits.max(256), cache);
@@ -794,7 +804,7 @@ fn correct_pixels_dd(
         from_lo = o;
         &from_lo
     } else {
-        rebuilt = compute_reference_orbit_cached(&dd_params, Some(cancel), None, None, false)?;
+        rebuilt = compute_reference_orbit_cached(&at_reference(&dd_params, base), Some(cancel), None, None, false)?;
         &rebuilt.orbit
     };
     if !orbit.has_dd() {
@@ -809,7 +819,7 @@ fn correct_pixels_dd(
     // ε = 2⁻⁸⁰) que la table du tier dd plein cadre ⇒ même table.
     use crate::fractal::bytecode::bla_dd::{BlaTableDd, DD_BLA_EPSILON, DD_FINE_EPSILON};
     let c_max = delta::bla_c_norm_fexp(&dd_params);
-    let deep = delta::quad_enabled() && crate::fractal::bytecode::pixel_loop_dd::lanes::is_deep(c_max);
+    let deep = delta::quad_enabled();
     let limits = crate::fractal::bytecode::pixel_loop::PixelLoopLimits::from(&dd_params);
     let track_dd = track && crate::fractal::bytecode::reliability::reliability_tracks_dd();
     let runaway = crate::fractal::bytecode::reliability::reliability_runaway() as f32;
@@ -1067,7 +1077,6 @@ pub(crate) fn recompute_pixels_with(
     if !shallow_direct && !escalate.is_empty()
         && params.engine.use_bytecode_engine
         && !params.engine.use_dd_tier
-        && !params.engine.find_nucleus
         && crate::fractal::wisdom::dd_tier_applicable(params)
         && cache.hybrid_refs.is_none()
     {
@@ -1149,6 +1158,8 @@ pub mod nonconformal;
 pub mod nucleus;
 pub mod orbit;
 mod orbit_par;
+mod orbit_descent;
+mod lone_pixel;
 mod interior_blocks;
 pub(crate) mod bounded;
 pub mod pixel_math;
@@ -1439,6 +1450,10 @@ pub fn render_perturbation_with_cache(
         }
         if params.engine.find_nucleus {
             adjusted.sampling.reference_distance_px = reference_distance_px(params, &cache);
+            // Le noyau est trouvé et la vue tournée : la suite est une vue
+            // ordinaire dont la référence n'est pas au centre. Les étages de
+            // correction (dd, qd, directs) s'y appliquent tels quels.
+            adjusted.engine.find_nucleus = false;
         }
         std::borrow::Cow::Owned(adjusted)
     } else {
@@ -2153,7 +2168,6 @@ pub fn render_perturbation_with_cache(
         if wants_dd_frame
             && crate::fractal::bytecode::reliability::dd_probe_enabled()
             && crate::fractal::bytecode::reliability::reliability_gmp_max_fraction() < 1.0
-            && !params.engine.find_nucleus
             && cache.hybrid_refs.is_none()
         {
             use crate::fractal::bytecode::reliability as rel;
@@ -2298,7 +2312,6 @@ pub fn render_perturbation_with_cache(
         // Frame dd : les pixels non fiables sont ceux du traqueur DD.
         let frame_dd = bytecode_path
             && params.engine.use_dd_tier
-            && !params.engine.find_nucleus
             && crate::fractal::wisdom::dd_tier_applicable(params)
             && cache.hybrid_refs.is_none()
             && cache.orbit.has_dd();
@@ -2311,7 +2324,6 @@ pub fn render_perturbation_with_cache(
             // en dd — ou si le dd n'est pas applicable — passe au GMP.
             let dd_ok = bytecode_path
                 && !params.engine.use_dd_tier
-                && !params.engine.find_nucleus
                 && crate::fractal::wisdom::dd_tier_applicable(params)
                 && cache.hybrid_refs.is_none();
             // Julia / Burning Ship / Tricorn (pas de tier dd) : les pixels
@@ -2471,7 +2483,6 @@ pub fn render_perturbation_with_cache(
         // Vue PEU PROFONDE : étages directs d'abord (`c` y tient dans 106 bits),
         // bornés par le budget de travail commun.
         if !dd_unreliable.is_empty()
-            && !params.engine.find_nucleus
             && effective_pixel_size(params) >= SHALLOW_DD_PIXEL
             && (crate::fractal::bytecode::direct_dd::direct_qd_enabled()
                 || crate::fractal::bytecode::direct_dd::direct_td_enabled())
@@ -2578,7 +2589,7 @@ pub fn render_perturbation_with_cache(
             // courte sur les cas qui glitchent (cusp ~2500 iters → ms) ; jamais
             // atteint sur un deep zoom nominal sans glitch (dragon).
             let rebuilt_gmp_orbit = if !to_correct.is_empty() && cache.orbit.z_ref_gmp.is_empty() {
-                compute_reference_orbit(params, Some(cancel.as_ref()), true).map(|r| r.0)
+                compute_reference_orbit(&at_reference(params, &cache), Some(cancel.as_ref()), true).map(|r| r.0)
             } else {
                 None
             };
@@ -2686,7 +2697,7 @@ pub fn render_perturbation_with_cache(
                 );
             }
 }
-        if escalate_unreliable && !params.engine.find_nucleus {
+        if escalate_unreliable {
             settle_circle_pixels(params, cancel, &mut iterations, &mut zs)?;
         }
         let t_post = t_post_start.elapsed();

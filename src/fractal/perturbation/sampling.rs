@@ -18,6 +18,7 @@ pub struct DcGmpContext {
     pub aa_uniform: [f64; 2],
     pub aa_jitter: Option<(u64, f64)>,
     pub width: usize,
+    pub height: usize,
     /// `centre_vue - centre_reference`, pour les consommateurs relatifs.
     pub ref_offset: Option<(Float, Float)>,
 }
@@ -92,6 +93,7 @@ impl DcGmpContext {
             aa_uniform: sampling.aa_uniform,
             aa_jitter: sampling.aa_jitter,
             width: params.width as usize,
+            height: params.height as usize,
             ref_offset: None,
         }
     }
@@ -126,6 +128,13 @@ impl DcGmpContext {
         let mut y_ratio = Float::with_val(self.prec, &j_float * &self.inv_height);
         x_ratio -= &self.half;
         y_ratio -= &self.half;
+        // Milieu de l'image : exactement 0, à toute précision (`n/2 · (1/n)` ne l'est
+        // qu'à un arrondi près, et un signe se joue sur ce zéro).
+        for (ratio, at, n) in [(&mut x_ratio, &i_float, self.width), (&mut y_ratio, &j_float, self.height)] {
+            if *at == 0.5 * n as f64 {
+                *ratio = Float::new(self.prec);
+            }
+        }
         let dx = Float::with_val(self.prec, &x_ratio * &self.x_range);
         let dy = Float::with_val(self.prec, &y_ratio * &self.y_range);
         match self.rot {

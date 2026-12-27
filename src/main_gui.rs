@@ -3,6 +3,7 @@ use fractall_cli::gui;
 use gui::FractallApp;
 
 fn main() {
+    fractall_cli::fractal::gmp_kernels::tune();
     fractall_cli::gpu::fixed::allow(true);
     // Configurer le panic hook pour afficher un message plus informatif
     let default_hook = std::panic::take_hook();

@@ -93,6 +93,12 @@ impl FloatExp {
     }
 
     #[inline(always)]
+    pub fn to_gmp(self, prec: u32) -> Float {
+        let v = Float::with_val(prec.max(53), self.mantissa);
+        if self.exponent >= 0 { v << self.exponent as u32 } else { v >> self.exponent.unsigned_abs() }
+    }
+
+    #[inline(always)]
     pub fn to_f64(self) -> f64 {
         if self.mantissa == 0.0 {
             return 0.0;

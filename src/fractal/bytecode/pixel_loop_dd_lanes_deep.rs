@@ -25,6 +25,9 @@ const BAND: f64 = 2.842_170_943_040_401e-14; // 2^-45
 struct Ctx<'a> {
     z: DdOrbit<'a>,
     table: &'a QuadTableExp<FineDd>,
+    /// Cf. `QuadTableExp::reach`.
+    #[allow(dead_code)]
+    reach: &'a [f64],
     max: u32,
     bailout: f64,
     track: bool,
@@ -58,6 +61,15 @@ impl Px {
     /// Après chaque avance : rebase, puis évasion, plafond ou emballement.
     #[inline(always)]
     fn arrive(&mut self, c: &Ctx) -> Option<LaneResult> {
+        // Cas courant : loin d'un rebase et du cercle.
+        if self.d.e >= -500 && self.m + 1 < c.z.plain.len() && self.n < c.max && self.err < c.stop {
+            let (w, h) = (&c.z.plain[self.m], self.d.hi().m * pow2i(self.d.e.min(1000)));
+            let (x, y) = (w[0] + h.re, w[2] + h.im);
+            let far = x.abs() + y.abs() > 1.5 * (h.re.abs() + h.im.abs());
+            if far && x * x + y * y < c.bailout * c.bailout * (1.0 - BAND) {
+                return None;
+            }
+        }
         let z = self.z_near(c);
         let mut full = z.add(self.d);
         let size = |x: CxDd| FloatExp::new(x.hi().m.norm_sqr(), 2 * x.e);
@@ -102,16 +114,14 @@ impl Px {
         if n > c.max || m >= c.z.plain.len() || !(self.err * 2.0 <= node.r) {
             return false;
         }
-        let (ad, bd) = node.apply_dd(self.d, self.dc);
-        let next = ad.add(bd);
+        let (next, moved) = node.apply_dd(self.d, self.dc);
         // Saut qui peut passer par-dessus l'évasion : pas direct.
         let w = c.z.plain[m];
-        let size = (ad.hi().l1() + bd.hi().l1()).to_f64();
-        if !(w[0].hypot(w[2]) + size < c.bailout * (1.0 - BAND)) {
+        if !((w[0] * w[0] + w[2] * w[2]).sqrt() * (1.0 + 1e-15) + moved.to_f64() < c.bailout * (1.0 - BAND)) {
             return false;
         }
         if c.track {
-            let local = (ad.hi().l1() + bd.hi().l1()) * (c.table.epsilon * node.l as f64 + 2.0 * GAMMA_DD);
+            let local = moved * (c.table.epsilon * node.l as f64 + 2.0 * GAMMA_DD);
             self.err = self.err * FloatExp::new(node.slope, node.a.e) + local;
         }
         (self.n, self.m, self.d) = (n, m, next);
@@ -147,10 +157,7 @@ impl Px {
     }
 }
 
-#[cfg_attr(
-    all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))),
-    inline(always)
-)]
+/// Version portable de [`rounds::drive`].
 fn drive<const M: u8>(c: &Ctx, dcs: &[ComplexDDExp], queue: &AtomicUsize) -> Vec<(usize, LaneResult)> {
     let zero = <DdV<L, M> as LaneNum<L>>::splat(Dd::ZERO);
     let (mut dr, mut di, mut cr, mut ci) = (zero, zero, zero, zero);
@@ -258,28 +265,41 @@ fn drive<const M: u8>(c: &Ctx, dcs: &[ComplexDDExp], queue: &AtomicUsize) -> Vec
     }
 }
 
-/// [`drive`] compilée avec `avx2,fma` (binaire baseline sur CPU récent).
-#[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
-#[target_feature(enable = "avx2,fma")]
-fn drive_avx2(c: &Ctx, dcs: &[ComplexDDExp], queue: &AtomicUsize) -> Vec<(usize, LaneResult)> {
-    drive::<{ crate::fractal::bytecode::direct_simd::TP_FMA }>(c, dcs, queue)
-}
-
 /// Un fil : points de `queue` jusqu'à épuisement.
 pub(super) fn worker(
     z: DdOrbit,
-    table: &QuadTableExp<FineDd>,
+    (table, reach): (&QuadTableExp<FineDd>, &[f64]),
     dcs: &[ComplexDDExp],
     queue: &AtomicUsize,
     limits: &PixelLoopLimits,
     track: bool,
 ) -> Vec<(usize, LaneResult)> {
     let stop = if track { FloatExp::from_f64(reliability_runaway()) } else { FloatExp::from_f64(f64::MAX) };
-    let c = Ctx { z, table, max: limits.iteration_max, bailout: limits.bailout, track, stop };
-    #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
-    if crate::fractal::eft::avx2_fma_dispatch() {
-        // SAFETY : `avx2` et `fma` présents (détection `cpuid`, lue une fois).
-        return unsafe { drive_avx2(&c, dcs, queue) };
+    let c = Ctx { z, table, reach, max: limits.iteration_max, bailout: limits.bailout, track, stop };
+    #[cfg(target_arch = "x86_64")]
+    if cfg!(all(target_feature = "avx2", target_feature = "fma")) || crate::fractal::eft::avx2_fma_dispatch() {
+        // SAFETY : `avx2` et `fma` à la compilation, ou détectés.
+        return unsafe { rounds::drive(&c, dcs, queue) };
     }
     drive::<0>(&c, dcs, queue)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[path = "pixel_loop_dd_rounds.rs"]
+mod rounds;
+
+#[cfg(test)]
+#[cfg(target_arch = "x86_64")]
+pub(super) fn both_drives(
+    z: DdOrbit,
+    table: &QuadTableExp<FineDd>,
+    dcs: &[ComplexDDExp],
+    limits: &PixelLoopLimits,
+) -> [Vec<(usize, LaneResult)>; 2] {
+    let reach = table.reach(z.plain.len());
+    let stop = FloatExp::from_f64(reliability_runaway());
+    let c = Ctx { z, table, reach: &reach, max: limits.iteration_max, bailout: limits.bailout, track: true, stop };
+    let queue = || AtomicUsize::new(0);
+    // SAFETY : l'appelant a détecté `avx2` et `fma`.
+    [drive::<0>(&c, dcs, &queue()), unsafe { rounds::drive(&c, dcs, &queue()) }]
 }

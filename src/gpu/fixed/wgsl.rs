@@ -60,23 +60,23 @@ macro_rules! put {
 }
 
 impl Gen {
-    /// `out` ← Σ `a[i]·b[k−i]`, colonne `k` ; carré si `b` est vide.
+    /// `out` ← Σ `a[i]·b[k−i]`, colonne `k`, chiffres déjà en 64 bits ; carré si
+    /// `b` est vide.
     fn column(&mut self, out: &str, a: &str, b: &str, k: usize, lo: usize) {
         let n = self.n - lo;
         let first = (k + 1).saturating_sub(n);
-        put!(self, "var {out} = 0li;");
+        let sum = |b: &str, range: std::ops::Range<usize>| {
+            let terms: Vec<String> = range.map(|i| format!("{a}{} * {b}{}", lo + i, lo + k - i)).collect();
+            if terms.is_empty() { "0li".into() } else { terms.join(" + ") }
+        };
         if b.is_empty() {
-            for i in first..k.div_ceil(2) {
-                put!(self, "{out} += i64({a}{}) * i64({a}{});", lo + i, lo + k - i);
-            }
+            put!(self, "var {out} = {};", sum(a, first..k.div_ceil(2)));
             put!(self, "{out} += {out};");
             if k % 2 == 0 {
-                put!(self, "{out} += i64({a}{0}) * i64({a}{0});", lo + k / 2);
+                put!(self, "{out} += {a}{0} * {a}{0};", lo + k / 2);
             }
         } else {
-            for i in first..=k.min(n - 1) {
-                put!(self, "{out} += i64({a}{}) * i64({b}{});", lo + i, lo + k - i);
-            }
+            put!(self, "let {out} = {};", sum(b, first..k.min(n - 1) + 1));
         }
     }
 
@@ -87,19 +87,22 @@ impl Gen {
         let n = self.n - lo;
         put!(self, "{{");
         for i in lo..self.n {
-            put!(self, "let s{i} = {x}{i} + {y}{i};");
+            // Lus et élargis UNE fois : le coût de naga est quadratique en nombre
+            // d'expressions (1,4 s à 98 chiffres quand chaque produit relisait les
+            // siens).
+            put!(self, "let lx{i} = i64({x}{i}); let ly{i} = i64({y}{i}); let s{i} = i64({x}{i} + {y}{i});");
         }
         if let Some((u, v)) = by {
             for i in lo..self.n {
-                put!(self, "let w{i} = {u}{i} + {v}{i};");
+                put!(self, "let mx{i} = i64({u}{i}); let my{i} = i64({v}{i}); let w{i} = i64({u}{i} + {v}{i});");
             }
         }
         put!(self, "var cr = 0li; var ci = 0li;");
+        let (u, v, w) = by.map_or(("", "", ""), |_| ("mx", "my", "w"));
         for k in n - 2..2 * n - 1 {
             put!(self, "{{");
-            let (u, v, w) = by.map_or(("", "", ""), |(u, v)| (u, v, "w"));
-            self.column("p", x, u, k, lo);
-            self.column("q", y, v, k, lo);
+            self.column("p", "lx", u, k, lo);
+            self.column("q", "ly", v, k, lo);
             self.column("r", "s", w, k, lo);
             let c = |name: &str| if add && k + 1 >= n { format!(" + i64({name}{})", lo + k + 1 - n) } else { String::new() };
             put!(self, "let tr = p - q + cr{};", c("cu"));

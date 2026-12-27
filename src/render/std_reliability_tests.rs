@@ -659,6 +659,43 @@ fn hybrid_nucleus_view_matches_gmp() {
     }
 }
 
+/// Mandelbrot au noyau, dimensions impaires : le noyau est trouvé en quelques
+/// passes de Newton (64 avant le 2026-12-27) et les pixels au-delà du f64
+/// passent par les étages dd et plus — coupés jusque-là, ils partaient au GMP
+/// un à un (golden_spider 213×121 : plus de 25 s, contre 0,6).
+#[test]
+fn mandelbrot_nucleus_view_matches_gmp() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (w, h) = (33u32, 21u32);
+    for file in ["golden_spider", "e113"] {
+        let path = format!("{}/toml/{file}.toml", env!("CARGO_MANIFEST_DIR"));
+        let text = std::fs::read_to_string(path).unwrap();
+        let value: toml::Table = text.parse().unwrap();
+        let get = |k: &str| match &value[k] {
+            toml::Value::String(s) => s.clone(),
+            v => v.to_string(),
+        };
+        let mut p = default_params_for_type(FractalType::Mandelbrot, w, h);
+        crate::fractal::ViewHp::from_center_and_zoom(&get("real"), &get("imag"), &get("zoom"), w, h, 900)
+            .unwrap()
+            .write_to_params(&mut p);
+        p.iteration_max = get("iterations").parse().unwrap();
+        p.engine.find_nucleus = true;
+        let mut cache = None;
+        let out = crate::render::render_request(crate::render::RenderRequest::new(&p, &cancel), &mut cache).unwrap();
+        let (k, rotation) = cache.and_then(|c| c.nucleus_transform).expect("noyau trouvé");
+        p.engine.find_nucleus = false;
+        (p.transform_k, p.rotation) = (Some(k), rotation);
+        let all: Vec<usize> = (0..(w * h) as usize).collect();
+        p.engine.precision_bits = 2048;
+        let b = gmp_pixels(&p, &GmpPointContext::new(&p), &cancel, &all).unwrap();
+        let wrong = b.iter().filter(|g| out.iterations[g.0] != g.1).count();
+        let distinct = b.iter().map(|g| g.1).collect::<std::collections::HashSet<_>>().len();
+        println!("{file} : {wrong} faux, {distinct} comptes");
+        assert!(distinct > 100 && wrong == 0, "{file} : {wrong} pixels faux, {distinct} comptes");
+    }
+}
+
 /// Vues de bord trouvées par une chasse au hasard (2026-12-26), toutes rendues
 /// avec des pixels faux et le plus souvent sans avertissement : évasion au
 /// moment où la borne décolle (Burning Ship, Mandelbrot au dd), types non

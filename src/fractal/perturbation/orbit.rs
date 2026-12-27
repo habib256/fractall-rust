@@ -96,6 +96,10 @@ fn gmp_low_part(z: &Complex, zc: ComplexExp, scratch: &mut [Float; 2]) -> Comple
 #[inline]
 pub(crate) fn fast_sqr_step(z: &mut Complex, cref: &Complex, t1: &mut Float, t2: &mut Float) {
     use rug::Assign;
+    if z.prec().0 >= THREE_SQUARES_BITS {
+        three_squares_step(z, cref, t1);
+        return;
+    }
     let (re, im) = z.as_mut_real_imag();
     t1.assign(&*re + &*im);
     t2.assign(&*re - &*im);
@@ -106,6 +110,33 @@ pub(crate) fn fast_sqr_step(z: &mut Complex, cref: &Complex, t1: &mut Float, t2:
     *re += cref.real();
 }
 
+/// Précision à partir de laquelle trois carrés ne coûtent pas plus que deux
+/// produits (mesuré : 0,67 fois un produit) ; `orbit_par` les répartit.
+pub(super) const THREE_SQUARES_BITS: u32 = 2048;
+
+/// `z² + c` par trois carrés : `re² − im²` et `(re+im)² − re² − im²`.
+#[inline]
+pub(super) fn three_squares_step(z: &mut Complex, cref: &Complex, t1: &mut Float) {
+    use rug::Assign;
+    let (re, im) = z.as_mut_real_imag();
+    t1.assign(&*re + &*im);
+    t1.square_mut();
+    re.square_mut();
+    im.square_mut();
+    gather_squares(re, im, cref, t1);
+}
+
+/// Fin du pas : `re`, `im` et `t1` portent `re²`, `im²` et `(re+im)²`.
+#[inline]
+pub(super) fn gather_squares(re: &mut Float, im: &mut Float, cref: &Complex, t1: &mut Float) {
+    *t1 -= &*re;
+    *t1 -= &*im;
+    *re -= &*im;
+    *re += cref.real();
+    std::mem::swap(im, t1);
+    *im += cref.imag();
+}
+
 /// Espacement des points de contrôle GMP de la capture PARESSEUSE de la
 /// partie basse (G9.6 / G14.1). La capture eager (`gmp_low_part` à chaque
 /// itération) coûtait ~+25-40 % de l'orbite single-thread de dragon et
@@ -114,6 +145,13 @@ pub(crate) fn fast_sqr_step(z: &mut Complex, cref: &Complex, t1: &mut Float, t2:
 /// (dragon, 2 M iters : 2 k points, < 1 Mo) ; la correction rejoue l'orbite
 /// en parallèle depuis ces points (`lazy_low_parts`).
 pub(super) const LO_CHECKPOINT_INTERVAL: usize = 1024;
+
+/// Précision à partir de laquelle la partie basse est prise pendant l'orbite.
+const EAGER_LO_BITS: u32 = 1500;
+/// Précision à partir de laquelle l'orbite quad-double l'est aussi : la relire
+/// pour un seul pixel coûte alors la moitié de l'orbite (e22522 : 8 s), et une
+/// orbite aussi précise est trop courte pour que ses 64 octets par pas pèsent.
+const EAGER_QD_BITS: u32 = 16_384;
 
 /// `FRACTALL_LAZY_LO=0` revient à la capture eager (A/B).
 fn lazy_lo_enabled() -> bool {
@@ -130,7 +168,7 @@ fn lazy_lo_enabled() -> bool {
 /// La référence doit-elle capturer sa partie basse (`z_ref_lo`) ? Oui quand
 /// l'escalade de fiabilité (G9.6) peut corriger des pixels au tier dd :
 /// mêmes conditions que `perturbation::correct_pixels_dd` (Mandelbrot
-/// bytecode mono-phase, tier dd non demandé, sans nucleus) et réf non
+/// bytecode mono-phase, tier dd non demandé) et réf non
 /// compressée (la compression libère `z_ref_f64`, le `hi`).
 pub(crate) fn wants_dd_lo(params: &FractalParams) -> bool {
     use crate::fractal::bytecode::reliability::{reliability_mode, ReliabilityMode};
@@ -138,7 +176,6 @@ pub(crate) fn wants_dd_lo(params: &FractalParams) -> bool {
         && matches!(params.fractal_type, FractalType::Mandelbrot)
         && params.engine.use_bytecode_engine
         && !params.engine.use_dd_tier
-        && !params.engine.find_nucleus
         && !params.is_hybrid_formula()
         && !crate::fractal::wisdom::compression_active(params)
         // Tier exp (> 1e280) : seulement si son traqueur (opt-in) est actif ;
@@ -271,6 +308,9 @@ pub struct ReferenceOrbit {
     ///
     /// Access: `high_precision_data[iteration / data_storage_interval]`
     pub high_precision_data: Vec<Complex>,
+    /// Précision descendante (`orbit_descent`) : son état à chaque point de
+    /// contrôle ; vide si toute l'orbite est à pleine précision.
+    pub growth: Vec<super::orbit_descent::Growth>,
     /// Interval between stored high-precision orbit points.
     /// Inspired by rust-fractal-core's `data_storage_interval`.
     /// Default: 10 (stores every 10th iteration). 1 = store every iteration (original behavior).
@@ -302,6 +342,9 @@ pub struct ReferenceOrbit {
     /// RE-CALCULER l'orbite GMP (dragon : 2,5 s économisées pour 16 o/iter).
     /// Vide sinon.
     pub z_ref_lo: Vec<Complex64>,
+    /// La même orbite en quad-double, prise en passant à très haute précision
+    /// ([`EAGER_QD_BITS`]) ; `None` : relue des points de contrôle au besoin.
+    pub(crate) z_ref_qd: Option<Arc<super::orbit_qd::QdOrbit>>,
     /// La référence a été TRONQUÉE par le critère atom-domain F3 (l'orbite est
     /// quasi-périodique à l'échelle de la vue, cf. `atom_period_enabled`).
     /// Le pixel loop doit alors cycler la réf par REBASE-AT-END F3
@@ -346,7 +389,8 @@ pub struct ReferenceOrbit {
 #[derive(Clone, Debug)]
 pub struct OrbitTail {
     z: Complex,
-    atom_dz: ComplexExp,
+    growth: super::orbit_descent::Growth,
+    atom_dz: super::orbit_descent::AtomPeriod,
     key: OrbitTailKey,
 }
 
@@ -358,6 +402,7 @@ struct OrbitTailKey {
     build_dd: bool,
     build_lo: bool,
     lazy_lo: bool,
+    descent: bool,
     atom_period_enabled: bool,
     /// `atom_radius_sqr` (échelle de vue) : (mantisse en bits, exposant).
     atom_radius_sqr: (u64, i32),
@@ -440,11 +485,13 @@ impl ReferenceOrbit {
             phase_offset: self.phase_offset,
             extended_iterations: Vec::new(),
             high_precision_data: Vec::new(),
+            growth: Vec::new(),
             data_storage_interval: self.data_storage_interval,
             cycle_period: self.cycle_period,
             cycle_start: self.cycle_start,
             z_ref_dd,
             z_ref_lo: Vec::new(),
+            z_ref_qd: None,
             atom_truncated: self.atom_truncated,
             compressed_f64: None,
             hybrid_phase_refs: Vec::new(),
@@ -470,20 +517,34 @@ impl ReferenceOrbit {
         {
             return None;
         }
+        if self.z_ref_lo.len() == n {
+            return Some(self.z_ref_lo.clone());
+        }
         let mut low = vec![Complex64::new(0.0, 0.0); n];
         low.par_chunks_mut(iv).enumerate().for_each(|(k, chunk)| {
-            let mut z = self.high_precision_data[k].clone();
-            let prec = z.prec().0;
-            let (mut t1, mut t2) = (Float::new(prec), Float::new(prec));
             let mut scratch = [Float::new(64), Float::new(53)];
-            for (j, out) in chunk.iter_mut().enumerate() {
-                if j > 0 {
-                    fast_sqr_step(&mut z, &self.cref_gmp, &mut t1, &mut t2);
-                }
-                *out = gmp_low_part(&z, self.z_ref[k * iv + j], &mut scratch);
-            }
+            self.replay_chunk(k, chunk, |z, at| gmp_low_part(z, at, &mut scratch));
         });
         Some(low)
+    }
+
+    /// Rejoue la tranche `k` depuis son point de contrôle, au bit près.
+    pub(super) fn replay_chunk<T>(&self, k: usize, chunk: &mut [T], mut read: impl FnMut(&Complex, ComplexExp) -> T) {
+        let first = k * LO_CHECKPOINT_INTERVAL;
+        let mut z = self.high_precision_data[k].clone();
+        let mut growth = self.growth.get(k).copied();
+        let full = self.cref_gmp.prec().0;
+        let bits = z.prec().0;
+        let (mut t1, mut t2) = (Float::new(bits), Float::new(bits));
+        for (j, out) in chunk.iter_mut().enumerate() {
+            if j > 0 {
+                if let Some(g) = growth.as_mut() {
+                    g.prepare(&mut z, self.z_ref[first + j - 1], full, &mut t1, &mut t2);
+                }
+                fast_sqr_step(&mut z, &self.cref_gmp, &mut t1, &mut t2);
+            }
+            *out = read(&z, self.z_ref[first + j]);
+        }
     }
 
     /// Get the effective length of the reference orbit for this phase
@@ -647,6 +708,7 @@ impl ReferenceOrbit {
             // Glitch-resolving references store every iteration (interval=1)
             // since they are short-lived and need full precision access.
             high_precision_data: z_ref_gmp,
+            growth: Vec::new(),
             data_storage_interval: 1,
             cycle_period: 0,
             cycle_start: 0,
@@ -654,6 +716,7 @@ impl ReferenceOrbit {
             // concerné (le dd remplace la glitch-correction, pas l'inverse).
             z_ref_dd: Vec::new(),
             z_ref_lo: Vec::new(),
+            z_ref_qd: None,
             atom_truncated: false,
             compressed_f64: None,
             hybrid_phase_refs: Vec::new(),
@@ -1200,11 +1263,13 @@ fn build_hybrid_bla_references(
                 phase_offset,
                 extended_iterations: primary_orbit.extended_iterations.clone(),
                 high_precision_data: primary_orbit.high_precision_data.clone(),
+                growth: primary_orbit.growth.clone(),
                 data_storage_interval: primary_orbit.data_storage_interval,
                 cycle_period: primary_orbit.cycle_period,
                 cycle_start: primary_orbit.cycle_start,
                 z_ref_dd: primary_orbit.z_ref_dd.clone(),
                 z_ref_lo: primary_orbit.z_ref_lo.clone(),
+                z_ref_qd: primary_orbit.z_ref_qd.clone(),
                 atom_truncated: primary_orbit.atom_truncated,
                 // Phases hybrides (cycle détecté) : hors périmètre du routage
                 // compressé (gaté `cycle_period == 0`) — pas de réf compressée.
@@ -2155,13 +2220,25 @@ fn compute_reference_orbit_phase(
     // `lazy_low_parts`) et pas d'orbite GMP dense (qui occupe
     // `high_precision_data`).
     let lazy_lo = build_lo && !force_dense_gmp && fast_orbit_sqr_enabled() && lazy_lo_enabled();
-    let build_lo = build_lo && !lazy_lo;
+    // À haute précision l'extraire en passant coûte bien moins que rejouer.
+    let build_lo = build_lo && (!lazy_lo || prec >= EAGER_LO_BITS);
+    // Pas à la précision utile (cf. `orbit_descent`) ; les relectures denses et
+    // Brent supposent une précision unique.
+    let descent = matches!(params.fractal_type, FractalType::Mandelbrot)
+        && !is_hybrid
+        && !force_dense_gmp
+        && fast_orbit_sqr_enabled()
+        && !period_detection_requested(params)
+        && super::orbit_descent::enabled();
+    let mut growth = super::orbit_descent::Growth::default();
+    let mut growth_at = Vec::new();
     let mut z_ref_lo: Vec<Complex64> = Vec::with_capacity(if build_lo {
         orbit_reserve(params.iteration_max as usize + 1)
     } else {
         0
     });
     let mut lo_scratch = [Float::new(64), Float::new(53)];
+    let mut z_ref_qd = (lazy_lo && prec >= EAGER_QD_BITS).then(|| super::orbit_qd::QdOrbit::new(prec));
     let mut z_ref_dd = Vec::with_capacity(if build_dd {
         orbit_reserve(params.iteration_max as usize + 1)
     } else {
@@ -2209,6 +2286,7 @@ fn compute_reference_orbit_phase(
         build_dd,
         build_lo,
         lazy_lo,
+        descent,
         atom_period_enabled: atom_period_enabled_for(params, is_hybrid),
         atom_radius_sqr: {
             let r2 = atom_radius_sqr_for(params);
@@ -2235,8 +2313,12 @@ fn compute_reference_orbit_phase(
             z_ref_f64.extend_from_slice(&p.z_ref_f64);
             z_ref_dd.extend_from_slice(&p.z_ref_dd);
             z_ref_lo.extend_from_slice(&p.z_ref_lo);
+            // (Même clef de reprise, donc capture présente des deux côtés.)
+            z_ref_qd = z_ref_qd.and(p.z_ref_qd.as_deref().cloned());
             high_precision_data.extend_from_slice(&p.high_precision_data);
-            z.assign(&t.z);
+            z = t.z.clone();
+            growth = t.growth;
+            growth_at.extend_from_slice(&p.growth);
             if crate::fractal::perturbation::perf_enabled() {
                 eprintln!(
                     "[ORBIT RESUME] {} -> {} iters ({}b){}",
@@ -2262,12 +2344,18 @@ fn compute_reference_orbit_phase(
             if build_lo {
                 z_ref_lo.push(gmp_low_part(&z, *z_ref.last().unwrap(), &mut lo_scratch));
             }
+            if let Some(qd) = z_ref_qd.as_mut() {
+                qd.push(&z);
+            }
             if store_dense_gmp {
                 z_ref_gmp.push(z.clone());
                 high_precision_data.push(z.clone());
             }
             if lazy_lo {
                 high_precision_data.push(z.clone()); // point de contrôle d'index 0
+                if descent {
+                    growth_at.push(growth);
+                }
             }
             (0, false)
         }
@@ -2390,7 +2478,7 @@ fn compute_reference_orbit_phase(
     let atom_radius_sqr = atom_radius_sqr_for(params);
     let mut atom_dz = match resume {
         Some((_, t)) => t.atom_dz,
-        None => ComplexExp::zero(),
+        None => super::orbit_descent::AtomPeriod::new(atom_radius_sqr),
     };
     // J = dZ/dC mat2 row-major [j00, j01, j10, j11] en FloatExp (J₀ = 0).
     let mut atom_j = [
@@ -2438,7 +2526,7 @@ fn compute_reference_orbit_phase(
     // justifie (cf. `orbit_par`) — orbite identique au bit près.
     let mut par_sqr = fast_sqr_scratch
         .as_ref()
-        .and_then(|_| super::orbit_par::ParSqr::new(&cref, prec));
+        .and_then(|_| super::orbit_par::ParSqr::new(prec));
 
     let loop_end = if resumed_truncated { resume_from } else { params.iteration_max };
     for i in resume_from..loop_end {
@@ -2510,6 +2598,9 @@ fn compute_reference_orbit_phase(
         }
 
         if let Some((t1, t2)) = fast_sqr_scratch.as_mut() {
+            if descent {
+                growth.prepare(&mut z, z_ref[z_ref.len() - 1], prec, t1, t2);
+            }
             match par_sqr.as_mut() {
                 Some(par) => par.step(&mut z, &cref, t1, t2),
                 None => fast_sqr_step(&mut z, &cref, t1, t2),
@@ -2580,8 +2671,14 @@ fn compute_reference_orbit_phase(
         if build_lo {
             z_ref_lo.push(gmp_low_part(&z, *z_ref.last().unwrap(), &mut lo_scratch));
         }
+        if let Some(qd) = z_ref_qd.as_mut() {
+            qd.push(&z);
+        }
         if lazy_lo && (z_ref.len() - 1) % LO_CHECKPOINT_INTERVAL == 0 {
             high_precision_data.push(z.clone());
+            if descent {
+                growth_at.push(growth);
+            }
         }
         // GMP dense sauté hors correction glitch (cf. `store_dense_gmp`).
         if store_dense_gmp {
@@ -2593,27 +2690,16 @@ fn compute_reference_orbit_phase(
             }
         }
 
-        // Atom-domain : dZdC_{i+1} = 2·Z_i·dZdC_i + 1 (Z_i en ComplexExp) puis test.
+        // Atom-domain : dZdC_{i+1} = 2·Z_i·dZdC_i + 1, puis test.
         if atom_period_enabled {
             let n = z_ref.len();
-            let zi = z_ref[n - 2]; // Z_i (ComplexExp), avant le pas
-            let two_zi = ComplexExp {
-                re: zi.re + zi.re,
-                im: zi.im + zi.im,
-            };
-            atom_dz = atom_dz.mul(two_zi);
-            atom_dz.re = atom_dz.re + FloatExp::from_f64(1.0);
-            if i > 0 {
-                let z_norm = z_ref[n - 1].norm_sqr_fexp(); // |Z_{i+1}|²
-                let thresh = atom_radius_sqr * atom_dz.norm_sqr_fexp();
-                if z_norm.partial_cmp(&thresh) == Some(std::cmp::Ordering::Less) {
-                    // L'atome de la période courante couvre la vue (F3). Tronquer
-                    // ici (garder Z_{i+1} en dernier) ; cycle_period=0 → la boucle
-                    // pixel cycle par rebase-at-end (F3 hybrid.cc:301, tolère la
-                    // troncation, delta compense).
-                    atom_truncated = true;
-                    break;
-                }
+            if atom_dz.step(z_ref[n - 2], z_ref[n - 1]) && i > 0 {
+                // L'atome de la période courante couvre la vue (F3). Tronquer
+                // ici (garder Z_{i+1} en dernier) ; cycle_period=0 → la boucle
+                // pixel cycle par rebase-at-end (F3 hybrid.cc:301, tolère la
+                // troncation, delta compense).
+                atom_truncated = true;
+                break;
             }
         }
 
@@ -2658,6 +2744,7 @@ fn compute_reference_orbit_phase(
     // État de fin pour une prolongation ultérieure (cf. `OrbitTail`).
     let tail = resumable.then(|| OrbitTail {
         z: z.clone(),
+        growth,
         atom_dz,
         key: tail_key.clone(),
     });
@@ -2762,11 +2849,13 @@ fn compute_reference_orbit_phase(
             phase_offset: 0,
             extended_iterations,
             high_precision_data,
+            growth: growth_at,
             data_storage_interval,
             cycle_period: detected_period,
             cycle_start: detected_cycle_start,
             z_ref_dd,
             z_ref_lo,
+            z_ref_qd: z_ref_qd.map(Arc::new),
             atom_truncated,
             compressed_f64,
             hybrid_phase_refs,

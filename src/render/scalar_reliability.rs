@@ -114,7 +114,7 @@ use crate::fractal::bytecode::trapping::Rule;
 use crate::fractal::perturbation::bounded::split_bounded;
 use crate::fractal::perturbation::long_stages::{first_on_gpu, long_stages};
 use crate::fractal::perturbation::direct_points;
-use crate::render::scalar_newton;
+use crate::render::{barnsley_jumps, scalar_newton};
 use crate::render::scalar_qd::{qd_stage, Cqd};
 use crate::render::scalar_lanes;
 use crate::render::dd_trig::{self, dd_add_fast, DdTrig};
@@ -1373,7 +1373,7 @@ fn dd_stage(params: &FractalParams, points: &[(Dd, Dd)]) -> Option<Vec<(u32, Com
 }
 
 /// Coordonnée HP du centre (repli f64) à `prec` bits.
-fn parse_at(prec: u32, hp: &Option<String>, f: f64) -> Float {
+pub(super) fn parse_at(prec: u32, hp: &Option<String>, f: f64) -> Float {
     match hp.as_deref().map(Float::parse) {
         Some(Ok(v)) => Float::with_val(prec, v),
         _ => Float::with_val(prec, f),
@@ -1466,6 +1466,7 @@ pub fn correct(
     // compte exige, sous le budget de travail commun.
     if let Some(map) = fixed_map(params).filter(|_| !rest.is_empty()) {
         let before = rest.len();
+        let asked = if matches!(map, Map::Barnsley) { rest.clone() } else { Vec::new() };
         let (fixed, left) = long_stages(params, map, rest, cancel);
         if cancel.load(Ordering::Relaxed) {
             return None;
@@ -1475,6 +1476,9 @@ pub fn correct(
             zs[idx] = z;
         }
         rest = left;
+        if matches!(map, Map::Barnsley) {
+            crate::fractal::work::report(barnsley_jumps::work_of(params, &asked, iterations));
+        }
         if perf_enabled() {
             eprintln!(
                 "[RELIABILITY-SCALAR] flagged={} dd_fixed={} fixed_point={} left={} time={:.3}s",

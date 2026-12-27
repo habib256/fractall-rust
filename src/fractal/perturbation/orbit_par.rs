@@ -1,22 +1,21 @@
-//! Itération GMP de l'orbite de référence sur DEUX cœurs (G14.3).
+//! Itération GMP de l'orbite de référence sur TROIS cœurs (G14.3).
 //!
 //! L'orbite de référence est le seul travail strictement séquentiel du
-//! rendu : pendant qu'elle tourne, tous les autres cœurs attendent. Sur les
-//! zooms très profonds c'est elle qui fait le temps (corpus à 64², Apple M4 :
-//! triangle 14 s sur 17, wfs_extended 16 s sur 19, orion 6,5 s sur 10). Or
-//! chaque itération `fast_sqr_step` fait deux multiplications pleine
-//! précision INDÉPENDANTES :
+//! rendu : pendant qu'elle tourne, tous les autres cœurs attendent. À haute
+//! précision un pas est fait de trois carrés INDÉPENDANTS
+//! (`orbit::three_squares_step`) :
 //!
 //! ```text
-//! re' = (re+im)·(re−im) + cr        im' = 2·re·im + ci
+//! a = re²    b = im²    s = (re+im)²      re' = a − b + cr    im' = s − a − b + ci
 //! ```
 //!
-//! [`ParSqr`] confie `im'` à un fil assistant pendant que le fil appelant
-//! calcule `(re+im)·(re−im)`. Ce sont les mêmes opérations MPFR, aux mêmes
-//! précisions, dans le même ordre par composante : l'orbite est
-//! **identique au bit près** à celle de `fast_sqr_step` (verrou
-//! `par_sqr_matches_serial_step_bit_for_bit`), donc aussi à sa relecture
-//! `lazy_low_parts`.
+//! [`ParSqr`] confie `a` et `b` à deux fils assistants (un seul sur une machine
+//! à deux cœurs) pendant que le fil appelant calcule `s`. Mêmes opérations MPFR,
+//! mêmes précisions, même ordre : l'orbite est **identique au bit près** à celle
+//! du pas en série (verrou `par_sqr_matches_serial_step_bit_for_bit`), donc aussi
+//! à sa relecture. Un carré coûte 0,67 fois un produit au-delà de 2 000 bits : en
+//! série les trois carrés valent les deux produits de `fast_sqr_step`, à trois
+//! cœurs ils en font gagner un tiers.
 //!
 //! Synchronisation : une itération dure ~1 µs, un réveil de fil 10 à 50 µs —
 //! l'assistant ATTEND ACTIVEMENT entre deux tâches. Aucun `unsafe` : les
@@ -43,7 +42,8 @@
 //!   renvoient au pas série, assistant ENDORMI (`park`), pour une fenêtre
 //!   qui double à chaque récidive (`BACKOFF_ITERS` → `BACKOFF_MAX`) : sur
 //!   une machine saturée le coût converge vers celui de la série ;
-//! - **seuil de précision** (`FRACTALL_ORBIT_PAR_MIN_BITS`) : en dessous, la
+//! - **seuil de précision** (`FRACTALL_ORBIT_PAR_MIN_BITS`, au moins celui des
+//!   trois carrés, `orbit::THREE_SQUARES_BITS`) : en dessous, la
 //!   synchronisation coûte plus que la multiplication épargnée ;
 //! - `FRACTALL_ORBIT_PAR=0` coupe tout (A/B).
 
@@ -53,8 +53,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 /// Précision minimale (bits) par défaut à partir de laquelle l'assistant est
-/// lancé. Calibré sur Apple M4 (`examples/bench_orbit_join.rs`).
-pub const PAR_MIN_BITS_DEFAULT: u32 = 2048;
+/// lancé (Comet Lake : 1 021 ns contre 869 en série à 2 100 bits, 1 074 contre
+/// 1 151 à 2 560, moitié moins à 8 000 — `lone_pixel::tests::bench_step`).
+pub const PAR_MIN_BITS_DEFAULT: u32 = 2560;
 
 /// Première fenêtre série après une attente anormale ou une rafale de
 /// reprises ; doublée à chaque récidive jusqu'à `BACKOFF_MAX`, ramenée ici
@@ -92,25 +93,16 @@ fn par_min_bits() -> u32 {
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(PAR_MIN_BITS_DEFAULT)
+            .max(super::orbit::THREE_SQUARES_BITS)
     })
 }
 
 struct Shared {
-    /// Tâche postée : `(im, re)` à l'entrée du pas.
-    job: Mutex<Option<(Float, Float)>>,
-    /// Tâche faite : `(im', re)`.
-    result: Mutex<Option<(Float, Float)>>,
+    /// Nombre à élever au carré.
+    job: Mutex<Option<Float>>,
+    /// Son carré.
+    result: Mutex<Option<Float>>,
     state: AtomicU32,
-    /// Partie imaginaire de `c` (constante de l'orbite).
-    ci: Float,
-}
-
-/// `im' = 2·im·re + ci` — la moitié « imaginaire » de `fast_sqr_step`.
-#[inline]
-fn imag_half(im: &mut Float, re: &Float, ci: &Float) {
-    *im *= re;
-    *im <<= 1;
-    *im += ci;
 }
 
 fn helper_loop(sh: &Shared) {
@@ -135,14 +127,14 @@ fn helper_loop(sh: &Shared) {
                     .is_ok()
                 {
                     test_delay(DelayPoint::HelperClaimed);
-                    let (mut im, re) = sh
+                    let mut x = sh
                         .job
                         .lock()
                         .unwrap()
                         .take()
                         .expect("task claimed but slot empty");
-                    imag_half(&mut im, &re, &sh.ci);
-                    *sh.result.lock().unwrap() = Some((im, re));
+                    x.square_mut();
+                    *sh.result.lock().unwrap() = Some(x);
                     // `TAKEN → DONE` par échange : si l'appelant a été lâché
                     // entre-temps (`QUIT` posé par `Drop` pendant le
                     // déroulement d'une panique), ne pas l'écraser — sortir.
@@ -208,19 +200,104 @@ static TEST_DELAY_COUNT: AtomicU32 = AtomicU32::new(0);
 #[cfg(test)]
 static TEST_DELAY_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Pas d'orbite `z ← z² + c` sur deux cœurs, bit-identique à
-/// `orbit::fast_sqr_step`.
-pub(super) struct ParSqr {
+/// Un fil assistant.
+struct Helper {
     shared: Arc<Shared>,
     handle: Option<JoinHandle<()>>,
-    /// Tampon du produit `(re+im)(re−im)`, à la précision de l'orbite.
-    p: Float,
-    /// Deux `Float` de substitution logés dans `z` pendant que ses
-    /// composantes sont chez l'assistant (aucune allocation par itération).
-    spare_re: Option<Float>,
-    spare_im: Option<Float>,
+    /// Logé dans `z` pendant que sa composante est chez l'assistant (aucune
+    /// allocation par itération).
+    spare: Option<Float>,
+}
+
+impl Helper {
+    fn spawn() -> Option<Self> {
+        let shared = Arc::new(Shared {
+            job: Mutex::new(None),
+            result: Mutex::new(None),
+            state: AtomicU32::new(IDLE),
+        });
+        let sh = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("fractall-orbit-par".into())
+            .spawn(move || helper_loop(&sh))
+            .ok()?;
+        Some(Self { shared, handle: Some(handle), spare: Some(Float::new(2)) })
+    }
+
+    /// Confie le carré de `x` (remplacé par le substitut).
+    #[inline]
+    fn post(&mut self, x: &mut Float) {
+        let mut job = self.spare.take().expect("spare");
+        std::mem::swap(x, &mut job);
+        // État IDLE ici (seul l'appelant l'écrit, et il vient de le faire) :
+        // l'assistant ne peut rien réclamer avant le `POSTED` ci-dessous, et
+        // la case est pleine quand il le voit.
+        *self.shared.job.lock().unwrap() = Some(job);
+        test_delay(DelayPoint::CallerBetweenJobAndPost);
+        self.shared.state.store(POSTED, Ordering::Release);
+        test_delay(DelayPoint::CallerAfterPost);
+    }
+
+    /// Récupère le carré dans `x`. Rend (repris par l'appelant, attente trop
+    /// longue).
+    #[inline]
+    fn collect(&mut self, x: &mut Float, slow_wait: std::time::Duration) -> (bool, bool) {
+        let sh = &*self.shared;
+        // Reprise si l'assistant n'a pas RÉCLAMÉ la tâche (échange atomique :
+        // un seul des deux fils vide la case) ; sinon attente active.
+        test_delay(DelayPoint::CallerBeforeReclaim);
+        if sh.state.compare_exchange(POSTED, IDLE, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            let mut job = sh.job.lock().unwrap().take().expect("task reclaimed but slot empty");
+            job.square_mut();
+            std::mem::swap(x, &mut job);
+            self.spare = Some(job);
+            return (true, false);
+        }
+        let mut late = false;
+        let mut spins = 0u32;
+        let mut since: Option<std::time::Instant> = None;
+        while sh.state.load(Ordering::Acquire) != DONE {
+            spins = spins.wrapping_add(1);
+            if spins >= SPINS_BEFORE_CLOCK && spins % 256 == 0 {
+                let t0 = *since.get_or_insert_with(std::time::Instant::now);
+                if t0.elapsed() > slow_wait {
+                    late = true;
+                    // Assistant mort (panique) : mieux vaut une erreur
+                    // franche qu'une attente sans fin.
+                    if self.handle.as_ref().is_some_and(|h| h.is_finished()) {
+                        panic!("multi-core orbit: the helper thread stopped in the middle of a task");
+                    }
+                    std::thread::yield_now();
+                }
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        let mut done = sh.result.lock().unwrap().take().expect("helper result");
+        sh.state.store(IDLE, Ordering::Release);
+        std::mem::swap(x, &mut done);
+        self.spare = Some(done);
+        (false, late)
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        self.shared.state.store(QUIT, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            h.thread().unpark();
+            let _ = h.join();
+        }
+    }
+}
+
+/// Pas d'orbite `z ← z² + c` sur trois cœurs, bit-identique à
+/// `orbit::three_squares_step`.
+pub(super) struct ParSqr {
+    /// Un ou deux assistants.
+    helpers: Vec<Helper>,
     iter: u64,
-    /// Fin de la fenêtre série en cours (assistant endormi) ; 0 = aucune.
+    /// Fin de la fenêtre série en cours (assistants endormis) ; 0 = aucune.
     serial_until: u64,
     /// Longueur de la prochaine fenêtre série.
     backoff: u64,
@@ -228,44 +305,32 @@ pub(super) struct ParSqr {
     /// ramène `backoff` à son plancher.
     clean_since: u64,
     steals_in_a_row: u32,
-    /// Attente au-delà de laquelle l'assistant est jugé désordonnancé.
+    /// Attente au-delà de laquelle un assistant est jugé désordonnancé.
     slow_wait: std::time::Duration,
+    /// Précision sous laquelle un pas reste en série.
+    min_bits: u32,
 }
 
 impl ParSqr {
-    /// Assistant pour une orbite à `prec` bits autour de `cref`, ou `None`
-    /// si le dispositif ne s'applique pas (coupé, précision sous le seuil,
-    /// machine à un seul cœur).
-    pub(super) fn new(cref: &Complex, prec: u32) -> Option<Self> {
+    /// Assistants pour une orbite à `prec` bits, ou `None` si le dispositif ne
+    /// s'applique pas (coupé, précision sous le seuil, machine à un seul cœur).
+    pub(super) fn new(prec: u32) -> Option<Self> {
         if !par_enabled() || prec < par_min_bits() {
             return None;
         }
-        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        if cores < 2 || rayon::current_num_threads() < 2 {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(rayon::current_num_threads());
+        if cores < 2 {
             return None;
         }
-        Self::spawn(cref, prec)
+        let mut par = Self::spawn(prec, (cores - 1).min(2))?;
+        par.min_bits = par_min_bits();
+        Some(par)
     }
 
-    /// Sans les conditions d'entrée (tests, banc).
-    pub(super) fn spawn(cref: &Complex, prec: u32) -> Option<Self> {
-        let shared = Arc::new(Shared {
-            job: Mutex::new(None),
-            result: Mutex::new(None),
-            state: AtomicU32::new(IDLE),
-            ci: cref.imag().clone(),
-        });
-        let sh = Arc::clone(&shared);
-        let handle = std::thread::Builder::new()
-            .name("fractall-orbit-par".into())
-            .spawn(move || helper_loop(&sh))
-            .ok()?;
+    /// Sans les conditions d'entrée (tests).
+    fn spawn(prec: u32, helpers: usize) -> Option<Self> {
         Some(Self {
-            shared,
-            handle: Some(handle),
-            p: Float::new(prec),
-            spare_re: Some(Float::new(2)),
-            spare_im: Some(Float::new(2)),
+            helpers: (0..helpers).map(|_| Helper::spawn()).collect::<Option<_>>()?,
             iter: 0,
             serial_until: 0,
             backoff: BACKOFF_ITERS,
@@ -274,17 +339,25 @@ impl ParSqr {
             // ~30 µs + 2 ns par bit : large devant le décalage normal entre
             // deux multiplications de même taille, court devant un quantum.
             slow_wait: std::time::Duration::from_nanos(30_000 + 2 * prec as u64),
+            min_bits: 0,
         })
     }
 
-    /// Ouvre une fenêtre série : l'assistant s'endort, la fenêtre suivante
-    /// sera deux fois plus longue.
+    fn park(&mut self, iters: u64) {
+        self.serial_until = self.iter + iters;
+        self.steals_in_a_row = 0;
+        for h in &self.helpers {
+            h.shared.state.store(PARKED, Ordering::Release);
+        }
+    }
+
+    /// Ouvre une fenêtre série : les assistants s'endorment, la fenêtre
+    /// suivante sera deux fois plus longue.
     #[cold]
     fn back_off(&mut self) {
-        self.serial_until = self.iter + self.backoff;
+        let iters = self.backoff;
         self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
-        self.steals_in_a_row = 0;
-        self.shared.state.store(PARKED, Ordering::Release);
+        self.park(iters);
     }
 
     /// Un pas `z ← z² + cref`. `t1`/`t2` : tampons à la précision de `z`
@@ -292,109 +365,49 @@ impl ParSqr {
     #[inline]
     pub(super) fn step(&mut self, z: &mut Complex, cref: &Complex, t1: &mut Float, t2: &mut Float) {
         self.iter += 1;
+        if z.prec().0 < self.min_bits {
+            // Précision descendante : la synchronisation ne se paie plus.
+            if self.iter >= self.serial_until {
+                self.park(BACKOFF_ITERS);
+            }
+            super::orbit::fast_sqr_step(z, cref, t1, t2);
+            return;
+        }
         if self.serial_until != 0 {
             if self.iter < self.serial_until {
-                super::orbit::fast_sqr_step(z, cref, t1, t2);
+                super::orbit::three_squares_step(z, cref, t1);
                 return;
             }
-            // Fin de fenêtre série : réveil de l'assistant.
+            // Fin de fenêtre série : réveil des assistants.
             self.serial_until = 0;
             self.clean_since = self.iter;
-            self.shared.state.store(IDLE, Ordering::Release);
-            if let Some(h) = self.handle.as_ref() {
-                h.thread().unpark();
+            for h in &self.helpers {
+                h.shared.state.store(IDLE, Ordering::Release);
+                if let Some(j) = h.handle.as_ref() {
+                    j.thread().unpark();
+                }
             }
         } else if self.backoff > BACKOFF_ITERS && self.iter - self.clean_since > 4 * self.backoff {
             self.backoff = BACKOFF_ITERS;
         }
-        let sh = &*self.shared;
         let (re, im) = z.as_mut_real_imag();
         t1.assign(&*re + &*im);
-        t2.assign(&*re - &*im);
-        // Les composantes quittent `z` (remplacées par les substituts) et
-        // partent dans la case de tâche.
-        let mut job_re = self.spare_re.take().expect("spare re");
-        let mut job_im = self.spare_im.take().expect("spare im");
-        std::mem::swap(re, &mut job_re);
-        std::mem::swap(im, &mut job_im);
-        // État IDLE ici (seul l'appelant l'écrit, et il vient de le faire) :
-        // l'assistant ne peut rien réclamer avant le `POSTED` ci-dessous, et
-        // la case est pleine quand il le voit.
-        *sh.job.lock().unwrap() = Some((job_im, job_re));
-        test_delay(DelayPoint::CallerBetweenJobAndPost);
-        sh.state.store(POSTED, Ordering::Release);
-        test_delay(DelayPoint::CallerAfterPost);
-
-        self.p.assign(&*t1 * &*t2);
-
-        // Reprise si l'assistant n'a pas RÉCLAMÉ la tâche (échange atomique :
-        // un seul des deux fils vide la case) ; sinon attente active.
-        test_delay(DelayPoint::CallerBeforeReclaim);
-        let mut incident = false;
-        let reclaimed = sh
-            .state
-            .compare_exchange(POSTED, IDLE, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok();
-        let (mut new_im, mut old_re) = if reclaimed {
-            let (mut i2, r2) = sh
-                .job
-                .lock()
-                .unwrap()
-                .take()
-                .expect("task reclaimed but slot empty");
-            imag_half(&mut i2, &r2, &sh.ci);
-            self.steals_in_a_row += 1;
-            incident = self.steals_in_a_row >= STARVED_STEALS;
-            (i2, r2)
-        } else {
-            self.steals_in_a_row = 0;
-            let mut spins = 0u32;
-            let mut since: Option<std::time::Instant> = None;
-            while sh.state.load(Ordering::Acquire) != DONE {
-                spins = spins.wrapping_add(1);
-                if spins < SPINS_BEFORE_CLOCK {
-                    std::hint::spin_loop();
-                } else if spins % 256 == 0 {
-                    let t0 = *since.get_or_insert_with(std::time::Instant::now);
-                    if t0.elapsed() > self.slow_wait {
-                        incident = true;
-                        // Assistant mort (panique) : mieux vaut une erreur
-                        // franche qu'une attente sans fin.
-                        if self.handle.as_ref().is_some_and(|h| h.is_finished()) {
-                            panic!("two-core orbit: the helper thread stopped in the middle of a task");
-                        }
-                        std::thread::yield_now();
-                    }
-                } else {
-                    std::hint::spin_loop();
-                }
-            }
-            let r = sh.result.lock().unwrap().take().expect("helper result");
-            sh.state.store(IDLE, Ordering::Release);
-            r
+        self.helpers[0].post(re);
+        match self.helpers.get_mut(1) {
+            Some(second) => second.post(im),
+            None => im.square_mut(),
+        }
+        t1.square_mut();
+        let (stolen, late) = self.helpers[0].collect(re, self.slow_wait);
+        let (stolen2, late2) = match self.helpers.get_mut(1) {
+            Some(second) => second.collect(im, self.slow_wait),
+            None => (false, false),
         };
-        if incident {
+        self.steals_in_a_row = if stolen || stolen2 { self.steals_in_a_row + 1 } else { 0 };
+        if late || late2 || self.steals_in_a_row >= STARVED_STEALS {
             self.back_off();
         }
-
-        // Retour dans `z` : im ← im', re ← produit ; l'ancien tampon de `re`
-        // (à la précision de l'orbite) devient le tampon produit suivant.
-        std::mem::swap(im, &mut new_im);
-        std::mem::swap(re, &mut self.p);
-        std::mem::swap(&mut self.p, &mut old_re);
-        self.spare_im = Some(new_im);
-        self.spare_re = Some(old_re);
-        *re += cref.real();
-    }
-}
-
-impl Drop for ParSqr {
-    fn drop(&mut self) {
-        self.shared.state.store(QUIT, Ordering::Release);
-        if let Some(h) = self.handle.take() {
-            h.thread().unpark();
-            let _ = h.join();
-        }
+        super::orbit::gather_squares(re, im, cref, t1);
     }
 }
 
@@ -417,9 +430,12 @@ mod tests {
             let c = Complex::with_val(prec, (cr, ci));
             let mut zs = Complex::with_val(prec, (0.0, 0.0));
             let mut zp = Complex::with_val(prec, (0.0, 0.0));
-            let (mut s1, mut s2) = (Float::new(prec), Float::new(prec));
+            let mut s1 = Float::new(prec);
             let (mut p1, mut p2) = (Float::new(prec), Float::new(prec));
-            let mut par = ParSqr::spawn(&c, prec).expect("assistant");
+            for helpers in [1, 2] {
+            zs.assign((0.0, 0.0));
+            zp.assign((0.0, 0.0));
+            let mut par = ParSqr::spawn(prec, helpers).expect("assistant");
             for i in 0..iters {
                 // Force des fenêtres série (assistant endormi puis réveillé)
                 // au milieu de l'orbite.
@@ -427,15 +443,16 @@ mod tests {
                     par.back_off();
                     par.serial_until = par.iter + 50;
                 }
-                crate::fractal::perturbation::orbit::fast_sqr_step(&mut zs, &c, &mut s1, &mut s2);
+                crate::fractal::perturbation::orbit::three_squares_step(&mut zs, &c, &mut s1);
                 par.step(&mut zp, &c, &mut p1, &mut p2);
                 let same = |a: &Float, b: &Float| {
                     (a.is_nan() && b.is_nan()) || (a == b && a.prec() == b.prec())
                 };
                 assert!(
                     same(zs.real(), zp.real()) && same(zs.imag(), zp.imag()),
-                    "orbite ≠ à l'itération {i} (prec {prec})"
+                    "orbite ≠ à l'itération {i} (prec {prec}, {helpers} assistants)"
                 );
+            }
             }
         }
     }
@@ -481,12 +498,12 @@ mod tests {
                 let worker = std::thread::spawn(move || {
                     let mut zs = Complex::with_val(prec, (0.0, 0.0));
                     let mut zp = Complex::with_val(prec, (0.0, 0.0));
-                    let (mut s1, mut s2) = (Float::new(prec), Float::new(prec));
+                    let mut s1 = Float::new(prec);
                     let (mut p1, mut p2) = (Float::new(prec), Float::new(prec));
-                    let mut par = ParSqr::spawn(&c2, prec).expect("assistant");
+                    let mut par = ParSqr::spawn(prec, 2).expect("assistant");
                     let mut ok = true;
                     for _ in 0..400 {
-                        crate::fractal::perturbation::orbit::fast_sqr_step(&mut zs, &c2, &mut s1, &mut s2);
+                        crate::fractal::perturbation::orbit::three_squares_step(&mut zs, &c2, &mut s1);
                         par.step(&mut zp, &c2, &mut p1, &mut p2);
                         ok &= zs == zp;
                     }
@@ -506,11 +523,10 @@ mod tests {
     /// jamais reçu de tâche.
     #[test]
     fn helper_thread_stops_on_drop() {
-        let c = Complex::with_val(256, (-0.5, 0.1));
-        let par = ParSqr::spawn(&c, 256).expect("assistant");
+        let par = ParSqr::spawn(256, 2).expect("assistant");
         drop(par);
         // … et même endormi dans une fenêtre série.
-        let mut par = ParSqr::spawn(&c, 256).expect("assistant");
+        let mut par = ParSqr::spawn(256, 2).expect("assistant");
         par.back_off();
         std::thread::sleep(std::time::Duration::from_millis(5));
         drop(par);

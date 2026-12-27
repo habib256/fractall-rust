@@ -162,15 +162,12 @@ impl CxDd {
         CxDd::new(a.re.add(scale(b.re, f)), a.im.add(scale(b.im, f)), a.e)
     }
 
-    /// `self + x`, `x` en f64.
-    #[inline(always)]
-    fn plus(self, x: Cx) -> CxDd {
-        self.add(CxDd { re: Dd::from_f64(x.m.re), im: Dd::from_f64(x.m.im), e: x.e })
-    }
 }
 
 /// Coefficients linéaires au-delà du f64.
 pub(crate) trait Fine: Copy + Send + Sync {
+    /// Plus court saut gardé : `2^FIRST` pas (cf. `bla_quad::Coef::FIRST`).
+    const FIRST: usize;
     /// Point de la référence.
     type Point: Copy + Sync;
     fn exp(z: Self::Point) -> Cx;
@@ -179,6 +176,7 @@ pub(crate) trait Fine: Copy + Send + Sync {
 }
 
 impl Fine for () {
+    const FIRST: usize = 5;
     type Point = ComplexExp;
     #[inline(always)]
     fn exp(z: ComplexExp) -> Cx {
@@ -196,6 +194,7 @@ pub(crate) struct FineDd {
 }
 
 impl Fine for FineDd {
+    const FIRST: usize = 5;
     type Point = ComplexDDExp;
     fn exp(z: ComplexDDExp) -> Cx {
         CxDd::from_exp(z).hi()
@@ -226,17 +225,33 @@ pub(crate) struct StepExp<F: Fine = ()> {
 }
 
 impl StepExp<FineDd> {
-    /// `(A·δ + C·δ² + D·δc, B·c + E·c²)`, en double-double.
+    /// `δ'` en double-double, et la somme des `|·|₁` de ses parts en `δ` et en `c`.
+    /// Mantisses entre 1 et 2 : rien à renormaliser avant la fin.
     #[inline(always)]
-    pub fn apply_dd(&self, d: CxDd, dc: CxDd) -> (CxDd, CxDd) {
-        let bend = self.c.mul(d.hi()).add(self.d.mul(dc.hi()));
-        let p = self.fine.a.plus(bend);
-        let q = self.fine.b.plus(self.e.mul(dc.hi()));
-        (p.mul(d), q.mul(dc))
+    pub fn apply_dd(&self, d: CxDd, dc: CxDd) -> (CxDd, FloatExp) {
+        let (dm, cm) = (d.hi().m, dc.hi().m);
+        let (a, b) = (&self.fine.a, &self.fine.b);
+        let bend = self.c.m * dm * pow2i(self.c.e + d.e - a.e) + self.d.m * cm * pow2i(self.d.e + dc.e - a.e);
+        let tilt = self.e.m * cm * pow2i(self.e.e + dc.e - b.e);
+        let plus = |x: &CxDd, y: Complex64| (x.re.add(Dd::from_f64(y.re)), x.im.add(Dd::from_f64(y.im)));
+        let mul = |(x, y): (Dd, Dd), o: CxDd, f: f64| {
+            (scale(x.mul(o.re).sub(y.mul(o.im)), f), scale(x.mul(o.im).add(y.mul(o.re)), f))
+        };
+        let (ea, eb) = (a.e + d.e, b.e + dc.e);
+        let e = ea.max(eb);
+        let u = mul(plus(a, bend), d, pow2i(ea - e));
+        let v = mul(plus(b, tilt), dc, pow2i(eb - e));
+        let moved = u.0.hi.abs() + u.1.hi.abs() + v.0.hi.abs() + v.1.hi.abs();
+        (CxDd::new(u.0.add(v.0), u.1.add(v.1), e), FloatExp::new(moved, e))
     }
 }
 
 impl<F: Fine> StepExp<F> {
+    #[inline(always)]
+    pub fn fine(&self) -> &F {
+        &self.fine
+    }
+
     /// `(A·δ + C·δ² + D·δc, B·c + E·c²)` dans le cadre `2^e`, et `e`.
     #[inline(always)]
     pub fn apply(&self, d: Cx, dc: Cx) -> (Complex64, Complex64, i32) {
@@ -333,15 +348,17 @@ pub(crate) struct QuadTableExp<F: Fine = ()> {
     pub epsilon: f64,
 }
 
-/// Plus court saut gardé : `2^FIRST` pas (cf. `bla_quad::Coef::FIRST`).
-const FIRST: usize = 5;
-
 impl<F: Fine> QuadTableExp<F> {
     /// `z` : référence partant de 0 ; `c_max` : plus grand `|c|`.
     pub fn build(z: &[F::Point], c_max: FloatExp, epsilon: f64) -> Self {
+        Self::build_with(z.len(), |i| z[i], c_max, epsilon)
+    }
+
+    /// [`Self::build`], point par point.
+    pub fn build_with(len: usize, z: impl Fn(usize) -> F::Point + Sync, c_max: FloatExp, epsilon: f64) -> Self {
         let theta = (epsilon / (8.0 * f64::EPSILON)).clamp(4.0 * epsilon, WIDEST);
         let rule = Rule { epsilon: real(epsilon), theta: real(theta), g: c_max };
-        QuadTableExp { steps: Pyramid::build(z.len(), FIRST, |i| rule.single(z[i]), |x, y| rule.merge(x, y)), epsilon }
+        QuadTableExp { steps: Pyramid::build(len, F::FIRST, |i| rule.single(z(i)), |x, y| rule.merge(x, y)), epsilon }
     }
 
     #[inline(always)]
@@ -352,6 +369,22 @@ impl<F: Fine> QuadTableExp<F> {
     #[inline(always)]
     pub fn lookup(&self, m: usize, d_sqr: FloatExp) -> Option<&StepExp<F>> {
         self.steps.lookup(m, |n| d_sqr < n.r2)
+    }
+
+    /// Écart (en log2) entre deux indices d'où part un saut.
+    pub fn first(&self) -> usize {
+        F::FIRST
+    }
+
+    /// Plus grand `r²` par indice de départ `1 + (k << first)`, majoré d'un rien ;
+    /// 0 où aucun saut ne part.
+    pub fn reach(&self, len: usize) -> Vec<f64> {
+        let mut out = vec![0.0f64; (len >> F::FIRST) + 2];
+        self.steps.for_each(|m, n| {
+            let at = &mut out[(m - 1) >> F::FIRST];
+            *at = at.max(n.r2.to_f64() * (1.0 + 1e-12));
+        });
+        out
     }
 
     pub fn for_each_radius(&self, mut f: impl FnMut(usize, FloatExp)) {

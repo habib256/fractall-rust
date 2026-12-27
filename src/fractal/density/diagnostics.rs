@@ -16,7 +16,7 @@ pub fn profile_kernels(params: &FractalParams, samples: usize) -> serde_json::Va
         .map(|i| {
             let mut rng = ChainRng::new(params.density.seed.wrapping_add(i as u64));
             let c = sampler.uniform_chain(&mut rng);
-            let mut path = Vec::new();
+            let mut path = Trajectory::new();
             let trace = sampler.trace(&c, &spec, &mut path);
             if !trace.kept {
                 path.clear();
@@ -47,7 +47,7 @@ pub fn profile_kernels(params: &FractalParams, samples: usize) -> serde_json::Va
     let n = w * h;
     let world: Vec<_> = trajectories
         .iter()
-        .flat_map(|(path, _)| path)
+        .flat_map(|(path, _)| path.points().iter())
         .map(|p| {
             Complex64::new(
                 (p.0 / w as f64 - 0.5) * params.span_x + params.center_x,
@@ -66,7 +66,8 @@ pub fn profile_kernels(params: &FractalParams, samples: usize) -> serde_json::Va
     std::hint::black_box(projected);
     let projection_only = t.elapsed().as_secs_f64();
     let t = Instant::now();
-    let atomic = Density::new(channels, w, h);
+    let mut atomic = Density::new(channels, w, h);
+    atomic.locals.clear(); // plans partagés : l'objet de cette mesure
     trajectories
         .par_iter()
         .for_each(|(path, count)| atomic.splat(path, WEIGHT_SCALE, mask(*count), 0));
@@ -89,7 +90,7 @@ pub fn profile_kernels(params: &FractalParams, samples: usize) -> serde_json::Va
                 let mut coarse = vec![0u64; 192];
                 for (path, count) in paths {
                     let mask = mask(*count);
-                    for &(x, y) in path {
+                    for (x, y) in path.points().iter() {
                         if !(x >= 0.0 && y >= 0.0 && x < w as f64 && y < h as f64) {
                             continue;
                         }
@@ -137,7 +138,7 @@ pub fn profile_kernels(params: &FractalParams, samples: usize) -> serde_json::Va
                 })
                 .collect();
             let mut zs = vec![Complex64::default(); count];
-            let mut paths = vec![Vec::new(); count];
+            let mut paths = vec![Trajectory::new(); count];
             let mut depths = vec![0; count];
             let mut active = vec![true; count];
             let mut escaped = vec![false; count];

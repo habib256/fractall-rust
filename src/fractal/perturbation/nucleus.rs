@@ -17,13 +17,14 @@
 //!
 //! Limitations :
 //! - Mandelbrot z² + c uniquement (pas BS/Tricorn/Multibrot).
-//! - Itération de période en GMP (précis mais lent pour très deep zoom). F3
-//!   utilise floatexp pour la passe de détection ; à porter si la perf
-//!   devient bloquante (cf. e22522 prec ~80k bits).
+//! - Une passe de période ou de Newton coûte une orbite de référence.
 
-use rug::{Assign, Float};
+use rug::{Assign, Complex, Float};
 
-use crate::fractal::perturbation::types::FloatExp;
+use super::orbit_par::ParSqr;
+use num_complex::Complex64;
+
+use crate::fractal::perturbation::types::{ComplexExp, FloatExp};
 
 /// Résultat de la recherche de nucleus.
 #[derive(Clone, Debug)]
@@ -65,96 +66,79 @@ pub fn find_period_atom_domain(
     s: &Float,
     prec: u32,
 ) -> Option<u32> {
-    // Bailout très large (F3 utilise 10^10000, on prend 1e60 — plus que
-    // suffisant pour détecter une orbite non-bornée sans gêner la détection
-    // de boucle interne).
-    let bailout_sqr = Float::with_val(prec, 1e120);
-    let s_sqr = Float::with_val(prec, s * s);
+    first_period(cx, cy, max_iter, s, prec).map(|(n, _)| n)
+}
 
-    let mut z_re = Float::with_val(prec, 0);
-    let mut z_im = Float::with_val(prec, 0);
-    // dz initialisé à 0 (z_0 = 0, donc dz_0 = d0/dc = 0). Première iter :
-    //   dz_1 = 2 * 0 * 0 + 1 = 1
-    let mut dz_re = Float::with_val(prec, 0);
-    let mut dz_im = Float::with_val(prec, 0);
-
-    let mut z_norm_sqr = Float::with_val(prec, 0);
-    let mut dz_norm_sqr = Float::with_val(prec, 0);
-    let mut threshold = Float::with_val(prec, 0);
-
+/// [`find_period_atom_domain`], avec l'orbite arrêtée sur cette période : c'est
+/// la première passe de Newton.
+fn first_period(cx: &Float, cy: &Float, max_iter: u32, s: &Float, prec: u32) -> Option<(u32, Orbit)> {
+    let mut orbit = Orbit::new(cx, cy, prec);
+    let s = FloatExp::from_gmp(s);
+    let s_sqr = s * s;
     for n in 1..=max_iter {
-        // dz := 2 * z * dz + 1
-        //   re = 2*(z_re*dz_re - z_im*dz_im) + 1
-        //   im = 2*(z_re*dz_im + z_im*dz_re)
-        let dz_re_new = {
-            let a = Float::with_val(prec, &z_re * &dz_re);
-            let b = Float::with_val(prec, &z_im * &dz_im);
-            let mut t = a - b;
-            t *= 2;
-            t += 1;
-            t
-        };
-        let dz_im_new = {
-            let a = Float::with_val(prec, &z_re * &dz_im);
-            let b = Float::with_val(prec, &z_im * &dz_re);
-            let mut t = a + b;
-            t *= 2;
-            t
-        };
-
-        // z := z² + c
-        //   re = z_re² - z_im² + cx
-        //   im = 2*z_re*z_im + cy
-        let z_re_new = {
-            let a = Float::with_val(prec, &z_re * &z_re);
-            let b = Float::with_val(prec, &z_im * &z_im);
-            let mut t = a - b;
-            t += cx;
-            t
-        };
-        let z_im_new = {
-            let a = Float::with_val(prec, &z_re * &z_im);
-            let mut t = a * 2;
-            t += cy;
-            t
-        };
-
-        z_re = z_re_new;
-        z_im = z_im_new;
-        dz_re = dz_re_new;
-        dz_im = dz_im_new;
-
-        // Bailout — orbite hors Mandelbrot, pas de période détectable.
-        z_norm_sqr.assign(&z_re);
-        z_norm_sqr.square_mut();
-        let tmp = Float::with_val(prec, &z_im * &z_im);
-        z_norm_sqr += &tmp;
-        if z_norm_sqr > bailout_sqr {
+        orbit.step();
+        // Bailout très large (F3 : 10^10000) : au-delà, pas de période.
+        if orbit.at.re.abs().max(orbit.at.im.abs()) > FloatExp::from_f64(1e60) {
             return None;
         }
-
-        // Atom-domain criterion : |z|² < s² * |dz|²
         // F3 ne pose aucune borne inférieure sur n : pour un centre près du
         // cardioïde (période 1) ou de la bulbe principale (période 2),
         // retourner ces périodes courtes est correct. Le critère est lui-même
         // strict (un orbite chaotique ne satisfait pas |z|² < s²|dz|²).
-        dz_norm_sqr.assign(&dz_re);
-        dz_norm_sqr.square_mut();
-        let tmp = Float::with_val(prec, &dz_im * &dz_im);
-        dz_norm_sqr += &tmp;
-        threshold.assign(&s_sqr);
-        threshold *= &dz_norm_sqr;
-        if z_norm_sqr < threshold {
-            return Some(n);
+        if orbit.at.norm_sqr_fexp() < s_sqr * orbit.d.norm_sqr_fexp() {
+            return Some((n, orbit));
         }
     }
-
     None
 }
 
+/// Orbite de 0 sous `z² + c` avec sa dérivée `d = dz/dc`. `z` porte toute la
+/// précision ; `d`, qui ne sert qu'au critère de période et à la PENTE de
+/// Newton, se contente d'une mantisse f64 : la dériver en GMP doublait à
+/// triplait le prix du pas, et empêchait d'employer celui de l'orbite de
+/// référence (`orbit_par`).
+struct Orbit {
+    c: Complex,
+    z: Complex,
+    /// `z` arrondi.
+    at: ComplexExp,
+    d: ComplexExp,
+    par: Option<ParSqr>,
+    tmp: (Float, Float),
+}
+
+impl Orbit {
+    fn new(cx: &Float, cy: &Float, prec: u32) -> Self {
+        Orbit {
+            c: Complex::with_val(prec, (cx, cy)),
+            z: Complex::new(prec),
+            at: ComplexExp::zero(),
+            d: ComplexExp::zero(),
+            par: ParSqr::new(prec),
+            tmp: (Float::new(prec), Float::new(prec)),
+        }
+    }
+
+    fn step(&mut self) {
+        let mut d = self.at.mul(self.d);
+        (d.re, d.im) = (d.re * 2.0 + FloatExp::from_f64(1.0), d.im * 2.0);
+        self.d = d;
+        match self.par.as_mut() {
+            Some(par) => par.step(&mut self.z, &self.c, &mut self.tmp.0, &mut self.tmp.1),
+            None => super::orbit::fast_sqr_step(&mut self.z, &self.c, &mut self.tmp.0, &mut self.tmp.1),
+        }
+        self.at = ComplexExp::from_gmp(&self.z);
+    }
+}
+
 /// Newton-raffine le centre vers le nucleus exact de période `period`.
-/// Suit `hybrid_center` de F3.cc : itère `c := c - z_period(c) / z'_period(c)`
-/// avec dérivées propagées via dual numbers complexes.
+/// Suit `hybrid_center` de F3.cc : itère `c := c - z_period(c) / z'_period(c)`.
+///
+/// S'arrête quand un pas ne corrige plus que l'arrondi de l'orbite. L'arrondi
+/// de `z_period` est amplifié autant que `z'_period` : le pas ne descend jamais
+/// sous quelques milliers d'unités de `2^-prec`, et le critère de F3 (`|z|` ET
+/// le pas sous `2^(8-prec)`) n'était à peu près jamais atteint — les 64 passes
+/// tournaient toutes.
 pub fn newton_refine_center(
     cx_in: &Float,
     cy_in: &Float,
@@ -162,176 +146,77 @@ pub fn newton_refine_center(
     prec: u32,
     max_steps: u32,
 ) -> NucleusResult {
-    let mut cx = cx_in.clone();
-    let mut cy = cy_in.clone();
+    refine(cx_in, cy_in, period, prec, max_steps, None)
+}
 
-    // epsilon² = 2^(16 - 2*prec). À prec très grand (e.g., 3357 bits pour
-    // e1000), 2^(16-6714) underflow le `Float::pow` à zéro, ce qui rend
-    // toute itération "convergée" trivialement après 1 step. F3 utilise
-    // floatexp pour cette comparaison ; on émule via rebound (Float * 2^exp).
-    let exp_target: i32 = 16i32.saturating_sub(2i32.saturating_mul(prec as i32));
-    // Compute 2^exp_target via shift if exp_target valid for Float ; sinon
-    // construit explicitement.
-    let mut epsilon_sqr = Float::with_val(prec, 1.0);
-    if exp_target >= 0 {
-        epsilon_sqr <<= exp_target as u32;
-    } else {
-        epsilon_sqr >>= (-exp_target) as u32;
-    }
-
-    // Best-seen state pour return même si non strictement convergé.
-    let mut best_z_norm_sqr: Option<Float> = None;
-    let mut best_cx = cx.clone();
-    let mut best_cy = cy.clone();
-
-    for step in 0..max_steps {
-        // Itérer z + dérivées dz/dc sur period itérations.
-        // Dual: z = (z_re + i*z_im) ; dz = (dz_re + i*dz_im) = dz/dc.
-        // Récurrence :
-        //   dz_{n+1} = 2 * z_n * dz_n + 1
-        //   z_{n+1}  = z_n² + c
-        let mut z_re = Float::with_val(prec, 0);
-        let mut z_im = Float::with_val(prec, 0);
-        let mut dz_re = Float::with_val(prec, 0);
-        let mut dz_im = Float::with_val(prec, 0);
-
-        for _ in 0..period {
-            // dz_new = 2 * z * dz + 1
-            //   re = 2*(z_re*dz_re - z_im*dz_im) + 1
-            //   im = 2*(z_re*dz_im + z_im*dz_re)
-            let dz_re_new = {
-                let a = Float::with_val(prec, &z_re) * &dz_re;
-                let b = Float::with_val(prec, &z_im) * &dz_im;
-                let mut t = a - b;
-                t *= 2;
-                t += 1;
-                t
-            };
-            let dz_im_new = {
-                let a = Float::with_val(prec, &z_re) * &dz_im;
-                let b = Float::with_val(prec, &z_im) * &dz_re;
-                let mut t = a + b;
-                t *= 2;
-                t
-            };
-            // z_new = z² + c
-            //   re = z_re² - z_im² + cx
-            //   im = 2*z_re*z_im + cy
-            let z_re_new = {
-                let a = Float::with_val(prec, &z_re) * &z_re;
-                let b = Float::with_val(prec, &z_im) * &z_im;
-                let mut t = a - b;
-                t += &cx;
-                t
-            };
-            let z_im_new = {
-                let a = Float::with_val(prec, &z_re) * &z_im;
-                let mut t = a * 2;
-                t += &cy;
-                t
-            };
-            z_re = z_re_new;
-            z_im = z_im_new;
-            dz_re = dz_re_new;
-            dz_im = dz_im_new;
-        }
-
-        // Newton: c -= z / dz
-        // (z_re + i*z_im) / (dz_re + i*dz_im) = (z * conj(dz)) / |dz|²
-        // delta_re = (z_re*dz_re + z_im*dz_im) / |dz|²
-        // delta_im = (z_im*dz_re - z_re*dz_im) / |dz|²
-        let dz_norm_sqr = {
-            let mut t = Float::with_val(prec, &dz_re);
-            t.square_mut();
-            let mut u = Float::with_val(prec, &dz_im);
-            u.square_mut();
-            t += &u;
-            t
-        };
-        if dz_norm_sqr.is_zero() {
-            return NucleusResult {
-                center_x: cx,
-                center_y: cy,
-                period,
-                newton_steps: step,
-                converged: false,
-            };
-        }
-
-        let delta_re = {
-            let a = Float::with_val(prec, &z_re) * &dz_re;
-            let b = Float::with_val(prec, &z_im) * &dz_im;
-            (a + b) / &dz_norm_sqr
-        };
-        let delta_im = {
-            let a = Float::with_val(prec, &z_im) * &dz_re;
-            let b = Float::with_val(prec, &z_re) * &dz_im;
-            (a - b) / &dz_norm_sqr
-        };
-        cx -= &delta_re;
-        cy -= &delta_im;
-
-        let z_norm_sqr = {
-            let mut t = Float::with_val(prec, &z_re);
-            t.square_mut();
-            let mut u = Float::with_val(prec, &z_im);
-            u.square_mut();
-            t += &u;
-            t
-        };
-
-        // Best-seen tracking : on retient le centre qui minimise |z_period(c)|
-        // pour pouvoir retourner même si Newton n'atteint pas epsilon strict
-        // (improvement net sur le centre original).
-        let update_best = match best_z_norm_sqr {
-            None => true,
-            Some(ref b) => z_norm_sqr < *b,
-        };
-        if update_best {
-            best_z_norm_sqr = Some(z_norm_sqr.clone());
-            best_cx = cx.clone();
-            best_cy = cy.clone();
-        }
-
-        // Convergence : delta < epsilon (norme sub-précision).
-        let delta_norm_sqr = {
-            let mut t = Float::with_val(prec, &delta_re);
-            t.square_mut();
-            let mut u = Float::with_val(prec, &delta_im);
-            u.square_mut();
-            t += &u;
-            t
-        };
-        if delta_norm_sqr < epsilon_sqr && z_norm_sqr < epsilon_sqr {
-            return NucleusResult {
-                center_x: cx,
-                center_y: cy,
-                period,
-                newton_steps: step + 1,
-                converged: true,
-            };
-        }
-    }
-
-    // Pas de convergence stricte mais on a peut-être amélioré.
-    // Si |z_period(best_center)| < |z_period(center_original)|, considère succès.
-    let cx_final;
-    let cy_final;
-    if best_z_norm_sqr.is_some() {
-        cx_final = best_cx;
-        cy_final = best_cy;
-    } else {
-        cx_final = cx;
-        cy_final = cy;
-    }
-
-    NucleusResult {
-        center_x: cx_final,
-        center_y: cy_final,
+/// [`newton_refine_center`] ; `first` : orbite du centre de départ, déjà menée
+/// à la période.
+fn refine(
+    cx_in: &Float,
+    cy_in: &Float,
+    period: u32,
+    prec: u32,
+    max_steps: u32,
+    mut first: Option<Orbit>,
+) -> NucleusResult {
+    let mut result = NucleusResult {
+        center_x: Float::with_val(prec, cx_in),
+        center_y: Float::with_val(prec, cy_in),
         period,
-        newton_steps: max_steps,
+        newton_steps: 0,
         converged: false,
+    };
+    // Pas plus petit que ce que l'orbite peut encore résoudre.
+    let resolution = FloatExp::new(1.0, 8 - prec as i32);
+    let settled = FloatExp::new(1.0, 40 - prec as i32);
+    let mut last: Option<FloatExp> = None;
+    while result.newton_steps < max_steps {
+        let orbit = match first.take() {
+            Some(done) => done,
+            None => {
+                let mut orbit = Orbit::new(&result.center_x, &result.center_y, prec);
+                for _ in 0..period {
+                    orbit.step();
+                    // Parti trop loin : l'orbite s'évade, le pas n'aurait aucun sens.
+                    if orbit.at.re.abs().max(orbit.at.im.abs()) > FloatExp::from_f64(1e60) {
+                        return result;
+                    }
+                }
+                orbit
+            }
+        };
+        let slope = orbit.d.norm_sqr_fexp();
+        if slope.mantissa == 0.0 {
+            return result;
+        }
+        // z / d = z · conj(d) / |d|².
+        let conj = ComplexExp { re: orbit.d.re, im: orbit.d.im * -1.0 };
+        let q = orbit.at.mul(conj);
+        let (dx, dy) = (q.re.div(slope), q.im.div(slope));
+        let size = dx.abs().max(dy.abs());
+        result.newton_steps += 1;
+        // Sous 2^(40-prec) la convergence est quadratique : un pas qui ne
+        // décroît plus de moitié ne porte que de l'arrondi.
+        if size < settled && last.is_some_and(|l| !(size * 2.0 < l)) {
+            result.converged = true;
+            return result;
+        }
+        result.center_x -= dx.to_gmp(prec);
+        result.center_y -= dy.to_gmp(prec);
+        // Convergence quadratique : la contraction suivante est le carré de
+        // celle-ci, à la précision de la pente (f64) près. Inutile d'itérer
+        // une orbite de plus pour constater un pas sous la résolution.
+        let next = last.map_or(size, |l| {
+            let ratio = size.div(l);
+            size * (ratio * ratio).max(FloatExp::new(1.0, -30))
+        });
+        if size < resolution || (size < last.unwrap_or(size) && next < resolution) {
+            result.converged = true;
+            return result;
+        }
+        last = Some(size);
     }
+    result
 }
 
 /// Pipeline complet : détecte la période via le critère atom-domain puis
@@ -349,8 +234,8 @@ pub fn find_nucleus(
     s: &Float,
     prec: u32,
 ) -> Option<NucleusResult> {
-    let period = find_period_atom_domain(cx, cy, max_iter, s, prec)?;
-    let result = newton_refine_center(cx, cy, period, prec, 64);
+    let (period, orbit) = first_period(cx, cy, max_iter, s, prec)?;
+    let result = refine(cx, cy, period, prec, 64, Some(orbit));
     // Accepte le résultat même non strictement convergé : Newton améliore
     // souvent le centre suffisamment pour que la perturbation fonctionne,
     // sans atteindre l'epsilon sub-précision (qui est parfois inatteignable
@@ -405,180 +290,42 @@ impl HybridSize {
 /// (singularité — typiquement period 2 sur c=-1, atome dégénéré), ou si
 /// `K` contient des composantes non-finies.
 ///
-/// **Coût** : O(period × prec²) en GMP. Pour un zoom 1e1000 avec
-/// period ~10⁵ et prec ~3300 bits, l'appel prend plusieurs secondes.
-/// Acceptable comme étape unique avant un rendu deep zoom.
+/// **Coût** : une orbite de référence.
 pub fn hybrid_size_mat2(cx: &Float, cy: &Float, period: u32, prec: u32) -> Option<HybridSize> {
     if period == 0 {
         return None;
     }
-
-    // Z initial = C avec Jacobian identité (∂Re(Z)/∂cx = 1, ∂Im(Z)/∂cy = 1).
-    let mut z_re = cx.clone();
-    let mut z_im = cy.clone();
-    let mut zx_dx = Float::with_val(prec, 1); // ∂Re(Z)/∂cx
-    let mut zx_dy = Float::with_val(prec, 0); // ∂Re(Z)/∂cy
-    let mut zy_dx = Float::with_val(prec, 0); // ∂Im(Z)/∂cx
-    let mut zy_dy = Float::with_val(prec, 1); // ∂Im(Z)/∂cy
-
-    // Accumulateur b initialisé à l'identité 2×2.
-    let mut b00 = Float::with_val(prec, 1);
-    let mut b01 = Float::with_val(prec, 0);
-    let mut b10 = Float::with_val(prec, 0);
-    let mut b11 = Float::with_val(prec, 1);
-
-    // Bailout large : si Z s'évade pendant l'itération du nucleus, le centre
-    // n'est pas un nucleus valide. F3 utilise 1e10000 — 1e60 est suffisant
-    // pour distinguer une orbite bornée d'une orbite divergente.
-    let bailout_sqr = Float::with_val(prec, 1e120);
-
+    // Le jacobien de `z² + c` est conforme : `L` et `b` sont des complexes.
+    let mut orbit = Orbit::new(cx, cy, prec);
+    orbit.step();
+    let mut b = ComplexExp::from_complex64(Complex64::new(1.0, 0.0));
     for _ in 1..period {
-        // Recurrence dérivée (cf. doc HybridSize) :
-        //   ∂Z_new/∂cx = 2 Z (∂Z/∂cx) + 1
-        //   ∂Z_new/∂cy = 2 Z (∂Z/∂cy) + i
-        let zx_dx_new = {
-            let a = Float::with_val(prec, &z_re * &zx_dx);
-            let b = Float::with_val(prec, &z_im * &zy_dx);
-            let mut t = a - b;
-            t *= 2;
-            t += 1;
-            t
-        };
-        let zy_dx_new = {
-            let a = Float::with_val(prec, &z_re * &zy_dx);
-            let b = Float::with_val(prec, &z_im * &zx_dx);
-            let mut t = a + b;
-            t *= 2;
-            t
-        };
-        let zx_dy_new = {
-            let a = Float::with_val(prec, &z_re * &zx_dy);
-            let b = Float::with_val(prec, &z_im * &zy_dy);
-            let mut t = a - b;
-            t *= 2;
-            t
-        };
-        let zy_dy_new = {
-            let a = Float::with_val(prec, &z_re * &zy_dy);
-            let b = Float::with_val(prec, &z_im * &zx_dy);
-            let mut t = a + b;
-            t *= 2;
-            t += 1;
-            t
-        };
-
-        // Z_new = Z² + C
-        let z_re_new = {
-            let a = Float::with_val(prec, &z_re * &z_re);
-            let b = Float::with_val(prec, &z_im * &z_im);
-            let mut t = a - b;
-            t += cx;
-            t
-        };
-        let z_im_new = {
-            let a = Float::with_val(prec, &z_re * &z_im);
-            let mut t = a * 2;
-            t += cy;
-            t
-        };
-
-        z_re = z_re_new;
-        z_im = z_im_new;
-        zx_dx = zx_dx_new;
-        zx_dy = zx_dy_new;
-        zy_dx = zy_dx_new;
-        zy_dy = zy_dy_new;
-
-        // Bailout — orbite divergente, pas de nucleus stable.
-        let z_norm_sqr = {
-            let mut t = Float::with_val(prec, &z_re * &z_re);
-            t += Float::with_val(prec, &z_im * &z_im);
-            t
-        };
-        if z_norm_sqr > bailout_sqr {
+        orbit.step();
+        // Orbite divergente : pas de noyau stable.
+        if orbit.at.re.abs().max(orbit.at.im.abs()) > FloatExp::from_f64(1e60) {
             return None;
         }
-
-        // L = current Jacobian = [[zx_dx, zx_dy], [zy_dx, zy_dy]].
-        // det(L) = zx_dx * zy_dy - zx_dy * zy_dx.
-        // inv(L) = (1/det) * [[zy_dy, -zx_dy], [-zy_dx, zx_dx]].
-        let det_l = {
-            let a = Float::with_val(prec, &zx_dx * &zy_dy);
-            let b = Float::with_val(prec, &zx_dy * &zy_dx);
-            a - b
-        };
-        if det_l.is_zero() {
+        let det = orbit.d.norm_sqr_fexp();
+        if det.mantissa == 0.0 {
             return None;
         }
-        let inv_l_00 = Float::with_val(prec, &zy_dy / &det_l);
-        let inv_l_01 = -Float::with_val(prec, &zx_dy / &det_l);
-        let inv_l_10 = -Float::with_val(prec, &zy_dx / &det_l);
-        let inv_l_11 = Float::with_val(prec, &zx_dx / &det_l);
-        b00 += inv_l_00;
-        b01 += inv_l_01;
-        b10 += inv_l_10;
-        b11 += inv_l_11;
+        b = b.add(ComplexExp { re: orbit.d.re.div(det), im: orbit.d.im.div(det) * -1.0 });
     }
-
-    // Final L (Jacobian Z'_period) et accumulateur b.
-    let det_l_final = {
-        let a = Float::with_val(prec, &zx_dx * &zy_dy);
-        let b = Float::with_val(prec, &zx_dy * &zy_dx);
-        a - b
-    };
-    let det_b = {
-        let a = Float::with_val(prec, &b00 * &b11);
-        let b = Float::with_val(prec, &b01 * &b10);
-        a - b
-    };
-    if det_b.is_zero() {
-        // Atome dégénéré (e.g., period 2 c=-1) — pas de transformation
-        // canonique exploitable. L'appelant retombera sur le centre brut.
+    // λ² = |L|², β = |b|, size = 1/(λ²·β).
+    let det_b = b.norm_sqr_fexp();
+    let beta = floatexp_sqrt(det_b);
+    let llb = orbit.d.norm_sqr_fexp() * beta;
+    // Atome dégénéré (période 2, c = −1) : pas de transformation exploitable,
+    // l'appelant garde le centre brut.
+    if beta.mantissa == 0.0 || llb.mantissa == 0.0 {
         return None;
     }
-
-    // λ = sqrt|det L|, β = sqrt|det b|, size = 1/(λ²·β).
-    // Calcul en FloatExp pour absorber les très grands |det L| (zoom profond
-    // → |Z'_period| ~ 2^prec).
-    let det_l_fexp = FloatExp::from_gmp(&det_l_final).abs();
-    let det_b_fexp = FloatExp::from_gmp(&det_b).abs();
-    let lambda_fexp = floatexp_sqrt(det_l_fexp);
-    let beta_fexp = floatexp_sqrt(det_b_fexp);
-    if beta_fexp.mantissa == 0.0 {
-        return None;
-    }
-    // λ² · β. Pour Mandelbrot quadratique d = 2/(2-1) = 2.
-    let lambda_sqr_fexp = lambda_fexp.sqr();
-    let llb_fexp = lambda_sqr_fexp * beta_fexp;
-    if llb_fexp.mantissa == 0.0 {
-        return None;
-    }
-    let size = FloatExp::new(1.0 / llb_fexp.mantissa, -llb_fexp.exponent);
-
-    // K = inv(transp(b)) / β. transp(b) = [[b00, b10], [b01, b11]],
-    // det(transp(b)) = det(b), inv(transp(b)) = (1/det) * [[b11, -b10], [-b01, b00]].
-    // Pour éviter underflow/overflow lors de la conversion vers f64 (cas deep
-    // zoom où det_b · β a un exposant énorme), on combine les divisions en
-    // FloatExp puis on convertit.
-    let det_b_signed = FloatExp::from_gmp(&det_b);
-    if det_b_signed.mantissa == 0.0 {
-        return None;
-    }
-    let denom_fexp = det_b_signed * beta_fexp; // = det_b · |det_b|^(1/2), avec signe
-    if denom_fexp.mantissa == 0.0 {
-        return None;
-    }
-    let inv_denom = FloatExp::new(1.0 / denom_fexp.mantissa, -denom_fexp.exponent);
-    let k00 = (FloatExp::from_gmp(&b11) * inv_denom).to_f64();
-    let k01 = (FloatExp::from_gmp(&b10) * inv_denom).to_f64() * -1.0;
-    let k10 = (FloatExp::from_gmp(&b01) * inv_denom).to_f64() * -1.0;
-    let k11 = (FloatExp::from_gmp(&b00) * inv_denom).to_f64();
-    let k = [k00, k01, k10, k11];
-    if !k.iter().all(|x| x.is_finite()) {
-        return None;
-    }
-
-    Some(HybridSize { size, k })
+    let size = FloatExp::from_f64(1.0).div(llb);
+    // K = inv(transp(b)) / β.
+    let scale = det_b * beta;
+    let (re, im) = (b.re.div(scale).to_f64(), b.im.div(scale).to_f64());
+    let k = [re, -im, im, re];
+    k.iter().all(|x| x.is_finite()).then_some(HybridSize { size, k })
 }
 
 /// Racine carrée d'un `FloatExp` (assume `value` ≥ 0). Normalise pour gérer
@@ -861,6 +608,10 @@ pub fn newton_refine_center_formula(
     let mut best_cy = cy.clone();
     let mut converged = false;
     let mut steps_done = 0;
+    // Un pas qui ne décroît plus ne porte que l'arrondi de l'orbite
+    // (cf. `newton_refine_center`).
+    let settled = Float::with_val(64, 1.0) >> (2 * prec.max(41) - 80);
+    let mut last: Option<Float> = None;
 
     for step in 0..max_steps {
         let zero = Float::with_val(prec, 0);
@@ -910,7 +661,9 @@ pub fn newton_refine_center_formula(
             let b = Float::with_val(prec, &v * &v);
             a + b
         };
-        if delta < epsilon_sqr {
+        let stalled = delta < settled && last.as_ref().is_some_and(|l| Float::with_val(prec, &delta * 4u32) >= *l);
+        last = Some(delta.clone());
+        if delta < epsilon_sqr || stalled {
             converged = true;
             // Le dernier pas améliore par construction (delta sous epsilon).
             best_cx.assign(&cx);

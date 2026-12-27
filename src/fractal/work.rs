@@ -29,6 +29,12 @@ pub(crate) fn frame_budget() -> f64 {
     })
 }
 
+/// Durée qu'un seul pixel peut demander (5 s) : il n'occupe qu'un fil ou trois,
+/// et l'image entière l'attend.
+pub(crate) fn pixel_budget() -> f64 {
+    frame_budget() / 800.0
+}
+
 /// Une correction du rendu en cours exige `work` pour tout garantir. Appelé
 /// sur le fil qui rend l'image.
 pub(crate) fn report(work: f64) {

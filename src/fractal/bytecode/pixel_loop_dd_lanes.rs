@@ -25,7 +25,7 @@ use num_complex::Complex64;
 use rayon::prelude::*;
 
 use super::{BlaTableDd, ComplexDDExp, FloatExp};
-use crate::fractal::bytecode::bla_quad::{self, Cdd, Coef, QuadTable};
+use crate::fractal::bytecode::bla_quad::Cdd;
 use crate::fractal::bytecode::bla_quad_exp::{FineDd, QuadTableExp};
 use crate::fractal::bytecode::bla_dual::BLA_SKIP_LEVELS;
 use crate::fractal::bytecode::pixel_loop::PixelLoopLimits;
@@ -51,45 +51,23 @@ pub(crate) fn plain_orbit(z: &[ComplexDDExp]) -> Vec<[f64; 4]> {
         .collect()
 }
 
-/// Table de sauts : second ordre en production, linéaire (celle de la boucle
-/// mono-pixel) dans les verrous et avec `FRACTALL_BLA_ORDER=1`.
+/// Table de sauts : second ordre en production ([`deep`]), linéaire (celle de la
+/// boucle mono-pixel) dans les verrous et avec `FRACTALL_BLA_ORDER=1`.
 pub(crate) enum DdTable {
     Linear(BlaTableDd),
-    Quad(QuadTable<Cdd>),
-    /// `dc` sous le f64 : [`deep`].
-    Deep(QuadTableExp<FineDd>),
+    Quad(QuadTableExp<FineDd>, Vec<f64>),
 }
 
 impl DdTable {
     /// Table d'une vue où `|dc| ≤ c_max`.
     pub(crate) fn for_view(z: &[ComplexDDExp], c_max: FloatExp, epsilon: f64, quad: bool) -> Self {
-        if quad && is_deep(c_max) {
-            return DdTable::Deep(QuadTableExp::build(z, c_max, epsilon));
+        if quad {
+            let table = QuadTableExp::build(z, c_max, epsilon);
+            let reach = table.reach(z.len());
+            return DdTable::Quad(table, reach);
         }
-        Self::build(z, c_max.to_f64(), epsilon, quad)
+        DdTable::Linear(BlaTableDd::build_mandelbrot(z, c_max.to_f64(), epsilon))
     }
-
-    pub(crate) fn build(z: &[ComplexDDExp], c_norm: f64, epsilon: f64, quad: bool) -> Self {
-        let two_z = |i: usize| {
-            let (re, im) = (z[i].re.to_dd(), z[i].im.to_dd());
-            Cdd { re: re.mul_f64(2.0), im: im.mul_f64(2.0) }
-        };
-        let quad = quad.then(|| QuadTable::build(z.len(), two_z, c_norm, epsilon)).flatten();
-        quad.map_or_else(|| DdTable::Linear(BlaTableDd::build_mandelbrot(z, c_norm, epsilon)), DdTable::Quad)
-    }
-
-    fn epsilon(&self) -> f64 {
-        match self {
-            DdTable::Linear(t) => t.epsilon,
-            DdTable::Quad(t) => t.epsilon,
-            DdTable::Deep(t) => t.epsilon,
-        }
-    }
-}
-
-/// Au-delà, `dc` et les coefficients quittent le f64 : boucle [`deep`].
-pub(crate) fn is_deep(c_max: FloatExp) -> bool {
-    c_max.exponent < -600
 }
 
 /// Un saut `δ' = P·δ + Q·dc` prêt à appliquer.
@@ -99,15 +77,12 @@ struct Jump {
     /// `|∂δ'/∂δ|` et `|Q|`.
     sa: f64,
     sb: f64,
-    /// Arrondi, en unités de `GAMMA_DD`.
-    rounding: f64,
     l: u32,
 }
 
-/// Saut permis à l'indice `m` : `δ` et `dc` (parties hautes) valent `(x, y)·2^−s` et
-/// `(u, v)·2^−s`, `err` est l'erreur accumulée.
+/// Saut permis à l'indice `m` : `δ` (partie haute) vaut `(x, y)·2^−s`.
 #[inline(always)]
-fn jump(table: &DdTable, m: usize, (x, y): (f64, f64), (u, v): (f64, f64), s: i32, err: f64) -> Option<Jump> {
+fn jump(table: &DdTable, m: usize, (x, y): (f64, f64), s: i32) -> Option<Jump> {
     match table {
         DdTable::Linear(table) => {
             if m != 0 && (m.trailing_zeros() as usize) < BLA_SKIP_LEVELS {
@@ -124,33 +99,10 @@ fn jump(table: &DdTable, m: usize, (x, y): (f64, f64), (u, v): (f64, f64), s: i3
                 q: Cdd { re: b.m00, im: b.m10 },
                 sa: a.m00.hi.hypot(a.m10.hi),
                 sb: b.m00.hi.hypot(b.m10.hi),
-                rounding: 1.0,
                 l: node.l,
             })
         }
-        DdTable::Deep(_) => None,
-        DdTable::Quad(table) => {
-            if !table.aligned(m) {
-                return None;
-            }
-            let f = pow2i(-s) * table.up;
-            let w = Complex64::new(x * f, y * f);
-            let (size, spread) = (bla_quad::abs(w), 2.0 * err * table.up);
-            let node = table.lookup(m, |n| size < n.r)?;
-            if !(spread <= node.r) {
-                return None;
-            }
-            let (p, q) = node.bend(w, Complex64::new(u * f, v * f));
-            let plus = |a: Cdd, b: Complex64| Cdd { re: a.re.add(Dd::from_f64(b.re)), im: a.im.add(Dd::from_f64(b.im)) };
-            Some(Jump {
-                p: plus(node.a, p),
-                q: plus(node.b, q),
-                sa: bla_quad::abs(node.a.hi()) * (1.0 + 8e-6) + bla_quad::abs(node.c) * spread,
-                sb: bla_quad::abs(node.b.hi()) * (1.0 + 8e-6),
-                rounding: 2.0,
-                l: node.l,
-            })
-        }
+        DdTable::Quad(..) => None,
     }
 }
 
@@ -204,7 +156,10 @@ fn drive<const M: u8>(
     let b2 = bailout * bailout;
     // Sans suivi : la borne reste nulle, chaque pixel va à son terme.
     let stop = if track { reliability_runaway() } else { f64::INFINITY };
-    let eps = bla.map_or(0.0, DdTable::epsilon);
+    let eps = match bla {
+        Some(DdTable::Linear(t)) => t.epsilon,
+        _ => 0.0,
+    };
     let zero = <DdV<L, M> as LaneNum<L>>::splat(Dd::ZERO);
     let (mut dr, mut di, mut cr, mut ci) = (zero, zero, zero, zero);
     let (mut up, mut down) = (V::<L>::splat(1.0), V::<L>::splat(1.0));
@@ -341,8 +296,7 @@ fn drive<const M: u8>(
                 if idx[l] == FREE {
                     continue;
                 }
-                let (d, dc) = ((dr.hi().0[l], di.hi().0[l]), (cr.hi().0[l], ci.hi().0[l]));
-                let Some(node) = jump(table, m[l], d, dc, s[l], err[l]) else { continue };
+                let Some(node) = jump(table, m[l], (dr.hi().0[l], di.hi().0[l]), s[l]) else { continue };
                 if n[l].saturating_add(node.l) > iteration_max || m[l] + node.l as usize >= ref_len {
                     continue;
                 }
@@ -358,7 +312,7 @@ fn drive<const M: u8>(
                 pi.set_lane(l, node.p.im);
                 qr.set_lane(l, node.q.re);
                 qi.set_lane(l, node.q.im);
-                e2[l] = sa * err[l] + (eps * node.l as f64 + node.rounding * GAMMA_DD) * (sa * d_l1[l] + sb * dc_l1[l]);
+                e2[l] = sa * err[l] + (eps * node.l as f64 + GAMMA_DD) * (sa * d_l1[l] + sb * dc_l1[l]);
                 step[l] = node.l;
             }
             if any {
@@ -457,8 +411,8 @@ fn worker(
     track: bool,
 ) -> Vec<(usize, LaneResult)> {
     let z_ref = orbit.plain;
-    if let Some(DdTable::Deep(table)) = bla {
-        return deep::worker(orbit, table, dcs, queue, limits, track);
+    if let Some(DdTable::Quad(table, reach)) = bla {
+        return deep::worker(orbit, (table, reach), dcs, queue, limits, track);
     }
     #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
     if crate::fractal::eft::avx2_fma_dispatch() {
@@ -551,7 +505,7 @@ mod tests {
         p.engine.precision_bits = crate::fractal::perturbation::compute_perturbation_precision_bits(&p);
         let (orbit, _, _) = compute_reference_orbit(&p, None, false).expect("orbite");
         let c_norm = span / h as f64 * ((w * w + h * h) as f64).sqrt();
-        let table = DdTable::build(&orbit.z_ref_dd, c_norm, DD_BLA_EPSILON, false);
+        let table = DdTable::for_view(&orbit.z_ref_dd, FloatExp::from_f64(c_norm), DD_BLA_EPSILON, false);
         let (xr, yr) = crate::fractal::perturbation::effective_spans_dd(&p);
         let f = |i: u32, n: u32| DoubleDoubleExp::from_f64((i as f64 + 0.5) / n as f64 - 0.5);
         let dcs = (0..w * h)
@@ -637,13 +591,13 @@ mod tests {
             let (orbit, _, dcs) = scene(c.0, c.1, zoom, iters, 40, 25);
             let limits = PixelLoopLimits::uncapped(iters, 25.0);
             let c_norm = dcs.iter().map(|d| d.to_complex64_approx().norm()).fold(0.0, f64::max);
-            let fine = DdTable::build(&orbit.z_ref_dd, c_norm, DD_FINE_EPSILON, quad);
+            let fine = DdTable::for_view(&orbit.z_ref_dd, FloatExp::from_f64(c_norm), DD_FINE_EPSILON, quad);
             let z = plain_orbit(&orbit.z_ref_dd);
             let plain = pass(DdOrbit { plain: &z, exact: &orbit.z_ref_dd }, None, &dcs, &limits, true, true);
             let quick = pass(DdOrbit { plain: &z, exact: &orbit.z_ref_dd }, Some(&fine), &dcs, &limits, true, true);
             if quad {
                 // Table du premier essai, elle aussi du second ordre.
-                let first = DdTable::build(&orbit.z_ref_dd, c_norm, DD_BLA_EPSILON, true);
+                let first = DdTable::for_view(&orbit.z_ref_dd, FloatExp::from_f64(c_norm), DD_BLA_EPSILON, true);
                 for (p, q) in plain.iter().zip(pass(DdOrbit { plain: &z, exact: &orbit.z_ref_dd }, Some(&first), &dcs, &limits, true, true)) {
                     assert!(!(p.2 < runaway && q.2 < runaway) || p.0 == q.0, "{zoom:e} : {} ≠ {}", p.0, q.0);
                 }
@@ -678,7 +632,6 @@ mod tests {
         p.engine.precision_bits = crate::fractal::perturbation::compute_perturbation_precision_bits(&p);
         let (orbit, _, _) = compute_reference_orbit(&p, None, false).expect("orbite");
         let c_max = crate::fractal::perturbation::delta::bla_c_norm_fexp(&p);
-        assert!(is_deep(c_max));
         // Pixel central : l'arrondi d'une orbite de 1 478 bits est sous le f64, et ne
         // doit pas passer pour une erreur ; à 53 bits près, il en est une.
         let centre = |unit| crate::fractal::perturbation::delta::central_bound(&p, &orbit, iters, num_complex::Complex64::ZERO, unit);
@@ -690,11 +643,44 @@ mod tests {
             .map(|k| ComplexDDExp { re: xr.mul(f(k % w, w)), im: yr.mul(f(k / w, h)) })
             .collect();
         let limits = PixelLoopLimits::uncapped(iters, 25.0);
+        // Étage qd à exposant étendu, jugé contre le dd là où celui-ci garantit.
+        use crate::fractal::bytecode::pixel_loop_qd::deep as qd;
+        let zq = crate::fractal::perturbation::orbit_qd::build_qd_orbit(&orbit, orbit.z_ref_dd.len()).expect("orbite qd");
+        let wide = || qd::DeepOrbit { z: &zq.z, tiny: &zq.tiny, prec: zq.prec };
+        let (table, cancel) = (wide().table(c_max), std::sync::atomic::AtomicBool::new(false));
+        let frame = qd::Frame { orbit: wide(), table: Some(&table), iteration_max: iters, bailout: 25.0, cancel: &cancel };
+        let mut scratch = rug::Float::new(2000);
+        let mut same = 0;
+        for dc in dcs.iter().step_by(37) {
+            let (r, bound) = super::super::tracked_once(&orbit, None, *dc, ComplexDDExp::ZERO, limits, true);
+            let part = |x: &DoubleDoubleExp| {
+                let v = rug::Float::with_val(2000, x.mantissa.hi) + x.mantissa.lo;
+                v >> (-x.exponent) as u32
+            };
+            let exact = rug::Complex::with_val(2000, (part(&dc.re), part(&dc.im)));
+            let ((it, z, err), _) = qd::iterate(&frame, qd::CxQd::from_complex(&exact, &mut scratch));
+            assert!(err < 1e30);
+            if (bound as f64) < 1e-3 {
+                assert_eq!(r.iteration, it);
+                assert!((r.z_final - z).norm() <= 4.0 * (bound.max(err) as f64) + 1e-12 * z.norm());
+                same += 1;
+            }
+        }
+        assert!(same > 15, "{same} pixels jugés");
         let z = plain_orbit(&orbit.z_ref_dd);
         let z = DdOrbit { plain: &z, exact: &orbit.z_ref_dd };
         for epsilon in [DD_BLA_EPSILON, crate::fractal::bytecode::bla_dd::DD_FINE_EPSILON] {
             let table = DdTable::for_view(&orbit.z_ref_dd, c_max, epsilon, true);
-            assert!(matches!(table, DdTable::Deep(_)));
+            let DdTable::Quad(exp, _) = &table else { panic!("table à exposant étendu attendue") };
+            // Tour AVX2 et version portable : mêmes bits.
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                let [a, b] = deep::both_drives(z, exp, &dcs, &limits).map(|mut v| {
+                    v.sort_by_key(|r| r.0);
+                    v.iter().map(|r| (r.0, key(&r.1))).collect::<Vec<_>>()
+                });
+                assert_eq!(a, b);
+            }
             let got = pass(z, Some(&table), &dcs, &limits, true, true);
             let (mut both, mut lost, mut counts) = (0, 0, std::collections::HashSet::new());
             for (dc, g) in dcs.iter().zip(&got).step_by(3) {
