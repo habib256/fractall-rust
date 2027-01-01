@@ -438,7 +438,7 @@ impl<const L: usize> Kernel<L> for Phoenix<'_> {
 /// `iterations::iterate_point` d'un type non suivi.
 /// `iterations::nova` (p = 3). `p` = le pixel.
 #[derive(Clone, Copy)]
-struct Nova<'a>(&'a FractalParams);
+struct Nova<'a>(&'a FractalParams, nw::Bound);
 
 impl<const L: usize> Kernel<L> for Nova<'_> {
     const EACH: bool = true;
@@ -475,7 +475,7 @@ impl<const L: usize> Kernel<L> for Nova<'_> {
         let converged = lt(div(diff, denom), k(1e-7 * 1e-7));
         // Borne (`scalar_newton::nova_f64`, opération par opération ; `bad` y
         // est collant, `e` n'est lue que tant qu'il est faux).
-        let b = nw::Bound::new(3, U64);
+        let b = self.1;
         let (a, q, e, r) = (s.n2.sqrt(), three * s.n2, s.e, self.0.bailout);
         let inv = div(one, a);
         let sa = norm2(sr_, si_).sqrt();
@@ -556,7 +556,7 @@ impl<const L: usize> Kernel<L> for Pickover<'_> {
     }
 }
 
-pub(super) fn dispatch(p: &FractalParams, pts: (&[Complex64], &[f64]), out: &mut [(u32, Complex64, bool)]) {
+pub(super) fn dispatch(p: &FractalParams, pts: super::Lot<'_>, out: &mut [(u32, Complex64, bool)]) {
     let r = p.bailout;
     let c = Ctx { p, b2: r * r, two_r_emax_sq: (2.0 * r + E_MAX_NL) * (2.0 * r + E_MAX_NL) };
     match p.fractal_type {
@@ -572,7 +572,7 @@ pub(super) fn dispatch(p: &FractalParams, pts: (&[Complex64], &[f64]), out: &mut
         FractalType::Multibrot => run(Multibrot(c, false), pts, p, out),
         FractalType::MultibrotJulia => run(Multibrot(c, true), pts, p, out),
         FractalType::Phoenix => run(Phoenix(c), pts, p, out),
-        FractalType::Nova => run(Nova(p), pts, p, out),
+        FractalType::Nova => run(Nova(p, nw::Bound::new(3, U64)), pts, p, out),
         FractalType::PickoverStalks => run(Pickover(p, r * r), pts, p, out),
         other => unreachable!("{other:?} : type sans noyau par voies (`supported`)"),
     }

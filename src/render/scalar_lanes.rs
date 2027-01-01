@@ -52,6 +52,10 @@ use crate::render::scalar_reliability::{tracked_any_power, tracked_half_power};
 #[path = "scalar_lanes_num.rs"]
 mod num;
 pub(crate) use num::{div, SinNum};
+#[path = "scalar_lanes_settle.rs"]
+mod settle;
+pub(crate) use settle::lanes_settled;
+use settle::{td_enabled, Driven, Mid, Orbits, CALM, CALM_GROWTH};
 #[path = "scalar_lanes_steps.rs"]
 mod steps;
 use steps::{alpha_step, any_power_step, barnsley_step, newton_step, magnet_step, mandelbulb_step, multibrot_step};
@@ -218,8 +222,8 @@ where
     let mut j = [0usize; L];
     for l in 0..L {
         ok[l] = xh.0[l].abs() < SIN_MAX_ARG;
-        k[l] = if ok[l] { (xh.0[l] * (64.0 / std::f64::consts::PI)).round() } else { 0.0 };
-        j[l] = (k[l] as i64).rem_euclid(128) as usize;
+        k[l] = if ok[l] { (xh.0[l] * (64.0 / std::f64::consts::PI)).round_ties_even() } else { 0.0 };
+        j[l] = (k[l] as i64 & 127) as usize;
     }
     let tt = x.sub_fast(N::splat(t.pi64).mul(N::from_hi(V(k))));
     let u = tt.sqr();
@@ -237,13 +241,13 @@ where
     N::Scalar: Send + Sync + 'static,
 {
     let t = N::tables();
-    let m = vmap(a.hi(), |h| (h * std::f64::consts::LOG2_E).round());
+    let m = vmap(a.hi(), |h| (h * std::f64::consts::LOG2_E).round_ties_even());
     let mut s = a
         .sub_fast(N::from_hi(vmap(m, |m| m * t.ln2_hi)))
         .sub_fast(N::splat(t.ln2_lo).mul(N::from_hi(m)));
     let mut pos: Option<(N, N)> = None;
     for (scale, jmax, tab) in &t.exp_levels {
-        let jf = vmap(s.hi(), |h| (h * scale).round().clamp(-(*jmax as f64), *jmax as f64));
+        let jf = vmap(s.hi(), |h| (h * scale).round_ties_even().clamp(-(*jmax as f64), *jmax as f64));
         s = s.sub_fast(N::from_hi(vmap(jf, |j| j / scale)));
         let mut ip = [0usize; L];
         let mut im = [0usize; L];
@@ -347,6 +351,17 @@ where
     norm
 }
 
+/// Période des relevés de cycle (celle de `CycleCut::observe`) : les voies sont
+/// chargées en phase, elles y arrivent ensemble et les pas entre deux relevés ne
+/// regardent aucune voie une à une.
+const PACE: u32 = 8;
+
+/// Les voies sont-elles regardées une à une après chaque pas ? Newton et Nova y ont
+/// des sorties propres ; Alpha y gagne 10 % (son pas est court).
+const fn each_step(kind: u8) -> bool {
+    matches!(kind, NEWTON | NOVA | ALPHA)
+}
+
 /// Itération tracée de `points`, `L` pixels de front, par le pas `KIND`.
 /// `julia` : le point est `z₀` (borne initiale `U·|z₀|`) et `k` = `other` ;
 /// sinon `z₀` = `other` et `k` = le point (erreur `e_k = U·|k|`).
@@ -359,14 +374,14 @@ where
     inline(always)
 )]
 fn drive<N, const L: usize, const KIND: u8>(
-    points: &[(N::Scalar, N::Scalar)],
+    work: Orbits<'_, N::Scalar>,
     queue: &AtomicUsize,
     other: (N::Scalar, N::Scalar),
     julia: bool,
     iteration_max: u32,
     bailout: f64,
     power: f64,
-) -> Vec<(usize, (u32, Complex64, bool))>
+) -> Driven<N::Scalar>
 where
     N: SinNum<L>,
     N::Scalar: Send + Sync + 'static,
@@ -374,8 +389,14 @@ where
     const FREE: usize = usize::MAX;
     let u = N::U;
     let b2 = bailout * bailout;
-    let mut out = Vec::new();
+    let Orbits { points, mids, until: after, pause } = work;
+    let (mut out, mut paused) = (Vec::new(), Vec::new());
+    // Borne au dernier relevé ([`CALM`]).
+    let mut e_mark = [0.0f64; L];
+    let mut until = [0u32; L];
     let mut drained = false;
+    // Pas faits, modulo [`PACE`].
+    let mut tick = 0u32;
     let mut idx = [FREE; L];
     let mut x = N::splat(other.0);
     let mut y = N::splat(other.1);
@@ -398,6 +419,10 @@ where
                     }
                     out.push((idx[l], (it[l], Complex64::new(h, v), ok0)));
                     idx[l] = FREE;
+                }
+                // Une voie ne se recharge qu'au même rythme que les autres (`tick`).
+                if tick % PACE != 0 && !each_step(KIND) {
+                    break;
                 }
                 // File vide : ne plus toucher au compteur partagé (sinon chaque
                 // voie libre y écrit à chaque pas pendant toute la fin d'étage).
@@ -435,32 +460,69 @@ where
                     e[l] = 0.0;
                     e_k[l] = u * pa;
                 }
+                (e_mark[l], until[l]) = (0.0, after.get(next).copied().unwrap_or(0));
+                if let Some(m) = mids.get(next) {
+                    x.set_lane(l, m.x);
+                    y.set_lane(l, m.y);
+                    (it[l], e[l]) = (m.it, m.e);
+                }
             }
         }
         if idx.iter().all(|&k| k == FREE) {
-            break;
+            if drained {
+                break;
+            }
+            tick = 0;
+            continue;
         }
+        let live: [bool; L] = std::array::from_fn(|l| idx[l] != FREE);
+        // Pas à faire avant qu'une voie n'ait un relevé ou n'atteigne le plafond.
+        let mut budget = PACE - tick % PACE;
+        for l in 0..L {
+            if live[l] {
+                budget = budget.min(iteration_max - it[l]);
+            }
+        }
+        let mut done = 0;
         // Un pas sur toutes les voies (une voie libre calcule pour rien).
         // ⚠️ Appel DIRECT, jamais un `impl Fn` : l'enveloppe `Fn::call` d'une
         // fonction passée en valeur est compilée à part, SANS les cibles de
         // `kind_lanes_avx2` — le pas y tournait en SSE2 (étages ×2-3).
-        let mut exit = [Exit::No; L];
-        let before = (x.hi(), y.hi());
-        let norm = match KIND {
-            SIN => sin_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
-            MAGNET => magnet_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
-            ALPHA => alpha_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
-            BARNSLEY | BARNSLEY_M => barnsley_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
-            MULTIBROT => multibrot_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
-            ANY_POWER => any_power_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k, power),
-            NEWTON => newton_step::<N, L, false>(&mut x, &mut y, &kx, &ky, &mut e, &e_k, &mut exit),
-            NOVA => newton_step::<N, L, true>(&mut x, &mut y, &kx, &ky, &mut e, &e_k, &mut exit),
-            _ => mandelbulb_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
+        let (exit, before, norm) = loop {
+            let mut exit = [Exit::No; L];
+            let before = (x.hi(), y.hi());
+            let norm = match KIND {
+                SIN => sin_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
+                MAGNET => magnet_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
+                ALPHA => alpha_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
+                BARNSLEY | BARNSLEY_M => barnsley_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
+                MULTIBROT => multibrot_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
+                ANY_POWER => any_power_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k, power),
+                NEWTON => newton_step::<N, L, false>(&mut x, &mut y, &kx, &ky, &mut e, &e_k, &mut exit),
+                NOVA => newton_step::<N, L, true>(&mut x, &mut y, &kx, &ky, &mut e, &e_k, &mut exit),
+                _ => mandelbulb_step::<N, L>(&mut x, &mut y, &kx, &ky, &mut e, &e_k),
+            };
+            done += 1;
+            if each_step(KIND) {
+                break (exit, before, norm);
+            }
+            // Rien à décider sur aucune voie : pas suivant, sans regarder une à une.
+            let (h, v) = (x.hi(), y.hi());
+            let mut due = false;
+            for l in 0..L {
+                let inside = h.0[l] * h.0[l] + v.0[l] * v.0[l] < b2;
+                due |= live[l] & !(inside & step_ok(norm[l], bailout, e[l]));
+            }
+            if due || done == budget {
+                break (exit, before, norm);
+            }
         };
+        tick += done;
         for l in 0..L {
             if idx[l] == FREE {
                 continue;
             }
+            it[l] += done - 1;
             // Sorties de Newton / Nova dont le pas n'est pas compté.
             let done = match exit[l] {
                 Exit::No => None,
@@ -485,12 +547,21 @@ where
                 out.push((idx[l], (it[l], Complex64::new(x.hi().0[l], y.hi().0[l]), false)));
                 idx[l] = FREE;
             } else {
-                let (a, b) = (x.words(l), y.words(l));
-                cyc[l].observe(&mut it[l], iteration_max, [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], e[l]]);
+                if it[l] % PACE == 0 {
+                    let (a, b) = (x.words(l), y.words(l));
+                    cyc[l].observe(&mut it[l], iteration_max, [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], e[l]]);
+                }
+                if pause && it[l] % CALM == 0 && it[l] < iteration_max && norm[l] < bailout {
+                    if it[l] >= until[l] && e[l] <= CALM_GROWTH * e_mark[l] {
+                        paused.push((idx[l], Mid { it: it[l], x: x.lane(l), y: y.lane(l), e: e[l] }));
+                        idx[l] = FREE;
+                    }
+                    e_mark[l] = e[l];
+                }
             }
         }
     }
-    out
+    (out, paused)
 }
 
 /// Sortie d'un pas de Newton / Nova autre que l'évasion.
@@ -542,19 +613,19 @@ const ANY_POWER: u8 = 9;
 /// longue).
 #[inline(never)]
 fn drive_base<N, const L: usize, const KIND: u8>(
-    points: &[(N::Scalar, N::Scalar)],
+    work: Orbits<'_, N::Scalar>,
     queue: &AtomicUsize,
     other: (N::Scalar, N::Scalar),
     julia: bool,
     iteration_max: u32,
     bailout: f64,
     power: f64,
-) -> Vec<(usize, (u32, Complex64, bool))>
+) -> Driven<N::Scalar>
 where
     N: SinNum<L>,
     N::Scalar: Send + Sync + 'static,
 {
-    drive::<N, L, KIND>(points, queue, other, julia, iteration_max, bailout, power)
+    drive::<N, L, KIND>(work, queue, other, julia, iteration_max, bailout, power)
 }
 
 /// [`drive`] compilée avec `avx2,fma` (binaire baseline sur CPU récent),
@@ -562,31 +633,31 @@ where
 #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
 #[target_feature(enable = "avx2,fma")]
 fn drive_avx2<N, const L: usize, const KIND: u8>(
-    points: &[(N::Scalar, N::Scalar)],
+    work: Orbits<'_, N::Scalar>,
     queue: &AtomicUsize,
     other: (N::Scalar, N::Scalar),
     julia: bool,
     iteration_max: u32,
     bailout: f64,
     power: f64,
-) -> Vec<(usize, (u32, Complex64, bool))>
+) -> Driven<N::Scalar>
 where
     N: SinNum<L>,
     N::Scalar: Send + Sync + 'static,
 {
-    drive::<N, L, KIND>(points, queue, other, julia, iteration_max, bailout, power)
+    drive::<N, L, KIND>(work, queue, other, julia, iteration_max, bailout, power)
 }
 
 /// Itération tracée des points de `queue` par le pas `kind` (cf. [`drive`]).
 fn kind_lanes<N, const L: usize>(
     kind: LaneKind,
-    points: &[(N::Scalar, N::Scalar)],
+    work: Orbits<'_, N::Scalar>,
     queue: &AtomicUsize,
     other: (N::Scalar, N::Scalar),
     julia: bool,
     iteration_max: u32,
     bailout: f64,
-) -> Vec<(usize, (u32, Complex64, bool))>
+) -> Driven<N::Scalar>
 where
     N: SinNum<L>,
     N::Scalar: Send + Sync + 'static,
@@ -594,7 +665,7 @@ where
     let power = if let LaneKind::AnyPower(d) = kind { f64::from_bits(d) } else { 0.0 };
     macro_rules! go {
         ($kind:expr) => {
-            drive_base::<N, L, { $kind }>(points, queue, other, julia, iteration_max, bailout, power)
+            drive_base::<N, L, { $kind }>(work, queue, other, julia, iteration_max, bailout, power)
         };
     }
     match kind {
@@ -618,13 +689,13 @@ where
 #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
 unsafe fn kind_lanes_avx2<N, const L: usize>(
     kind: LaneKind,
-    points: &[(N::Scalar, N::Scalar)],
+    work: Orbits<'_, N::Scalar>,
     queue: &AtomicUsize,
     other: (N::Scalar, N::Scalar),
     julia: bool,
     iteration_max: u32,
     bailout: f64,
-) -> Vec<(usize, (u32, Complex64, bool))>
+) -> Driven<N::Scalar>
 where
     N: SinNum<L>,
     N::Scalar: Send + Sync + 'static,
@@ -633,7 +704,7 @@ where
     macro_rules! go {
         ($kind:expr) => {
             // SAFETY : condition de cette fonction.
-            unsafe { drive_avx2::<N, L, { $kind }>(points, queue, other, julia, iteration_max, bailout, power) }
+            unsafe { drive_avx2::<N, L, { $kind }>(work, queue, other, julia, iteration_max, bailout, power) }
         };
     }
     match kind {
@@ -655,13 +726,6 @@ where
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("FRACTALL_SIN_LANES").map_or(true, |v| v != "0"))
-}
-
-/// `FRACTALL_SCALAR_TD=0` : pas d'étage triple-double, les pixels que le dd
-/// ne détermine pas vont droit au qd (A/B). Lu une fois.
-fn td_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("FRACTALL_SCALAR_TD").map_or(true, |v| v != "0"))
 }
 
 /// Pas, convention Julia et second opérande d'un type traité en voies.
@@ -700,11 +764,11 @@ pub(crate) fn kind_for(params: &FractalParams) -> Option<(LaneKind, bool, Comple
 /// Étage triple-double sur `points` (point exact du pixel, arrondi en qd) :
 /// la plupart des pixels au-delà du dd n'ont besoin que de quelques dizaines
 /// de bits de plus. `None` : type sans étage td, ou étage coupé.
-pub(crate) fn td_stage(params: &FractalParams, points: &[Cqd]) -> Option<Vec<(u32, Complex64, bool)>> {
+pub(crate) fn td_stage(params: &FractalParams, points: &[Cqd], lost: &[u32]) -> Option<Vec<(u32, Complex64, bool)>> {
     let (kind, julia, other) = kind_for(params).filter(|_| enabled() && td_enabled())?;
     let pts: Vec<(Td, Td)> = points.iter().map(|p| (Td::from_qd(p.re), Td::from_qd(p.im))).collect();
     let other = (Td::from_f64(other.re), Td::from_f64(other.im));
-    Some(lanes_par::<TdV<8>, TdV<8, TP_FMA>, 8>(kind, &pts, other, julia, params.iteration_max, params.bailout))
+    Some(lanes_settled::<TdV<8>, TdV<8, TP_FMA>, 8>(params, kind, &pts, other, julia, lost))
 }
 
 /// [`kind_lanes`] sur tous les fils, points tirés d'une file COMMUNE : une
@@ -713,14 +777,15 @@ pub(crate) fn td_stage(params: &FractalParams, points: &[Cqd]) -> Option<Vec<(u3
 /// tenait seule son paquet ; 14 pixels qd tombaient sur un seul fil.)
 ///
 /// `NF` : le même nombre avec `two_prod` par FMA, pour la copie `avx2,fma`.
-pub(crate) fn lanes_par<N, NF, const L: usize>(
+fn lanes_par<N, NF, const L: usize>(
     kind: LaneKind,
-    points: &[(N::Scalar, N::Scalar)],
+    work: Orbits<'_, N::Scalar>,
     other: (N::Scalar, N::Scalar),
     julia: bool,
     iteration_max: u32,
     bailout: f64,
-) -> Vec<(u32, Complex64, bool)>
+    out: &mut [(u32, Complex64, bool)],
+) -> Vec<(usize, Mid<N::Scalar>)>
 where
     N: SinNum<L>,
     NF: SinNum<L, Scalar = N::Scalar>,
@@ -732,18 +797,21 @@ where
         if crate::fractal::eft::avx2_fma_dispatch() {
             // SAFETY : `avx2` et `fma` présents (détection `cpuid`, lue une fois).
             return unsafe {
-                kind_lanes_avx2::<NF, L>(kind, points, &queue, other, julia, iteration_max, bailout)
+                kind_lanes_avx2::<NF, L>(kind, work, &queue, other, julia, iteration_max, bailout)
             };
         }
-        kind_lanes::<N, L>(kind, points, &queue, other, julia, iteration_max, bailout)
+        kind_lanes::<N, L>(kind, work, &queue, other, julia, iteration_max, bailout)
     };
-    let threads = rayon::current_num_threads().max(1).min(points.len());
+    let threads = rayon::current_num_threads().max(1).min(work.points.len());
     let parts: Vec<_> = (0..threads).into_par_iter().with_max_len(1).map(worker).collect();
-    let mut out = vec![(0u32, Complex64::new(0.0, 0.0), false); points.len()];
-    for (i, r) in parts.into_iter().flatten() {
-        out[i] = r;
+    let mut paused = Vec::new();
+    for (done, rest) in parts {
+        for (i, r) in done {
+            out[i] = r;
+        }
+        paused.extend(rest);
     }
-    out
+    paused
 }
 
 #[cfg(test)]

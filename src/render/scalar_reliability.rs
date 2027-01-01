@@ -1285,7 +1285,7 @@ fn multibrot_any_dd_step(trig: &DdTrig, z: Cdd, e: f64, c: Cdd, d: f64, e_c: f64
 
 /// Étage double-double (voies entrelacées, tous les types suivis).
 /// `points` : point exact de chaque pixel, arrondi en dd.
-fn dd_stage(params: &FractalParams, points: &[(Dd, Dd)]) -> Option<Vec<(u32, Complex64, bool)>> {
+fn dd_stage(params: &FractalParams, points: &[(Dd, Dd)], lost: &[u32]) -> Option<Vec<(u32, Complex64, bool)>> {
     let (n, r) = (params.iteration_max, params.bailout);
     let seed = (Dd::from_f64(params.seed.re), Dd::from_f64(params.seed.im));
     let seed_c = Cdd { re: seed.0, im: seed.1 };
@@ -1299,7 +1299,7 @@ fn dd_stage(params: &FractalParams, points: &[(Dd, Dd)]) -> Option<Vec<(u32, Com
             use crate::fractal::bytecode::direct_simd::{DdV, TP_FMA};
             let (kind, julia, other) = scalar_lanes::kind_for(params)?;
             let other = (Dd::from_f64(other.re), Dd::from_f64(other.im));
-            Some(scalar_lanes::lanes_par::<DdV<8>, DdV<8, TP_FMA>, 8>(kind, points, other, julia, n, r))
+            Some(scalar_lanes::lanes_settled::<DdV<8>, DdV<8, TP_FMA>, 8>(params, kind, points, other, julia, lost))
         }
         // Barnsley : `z₀` = le point (julia = true) ; la variante Mandelbrot
         // reçoit aussi le point comme `c`, la Julia prend la graine exacte.
@@ -1413,6 +1413,14 @@ fn cut_rule(params: &FractalParams) -> Option<Rule<'static>> {
 /// Précision minimale de l'étage GMP qui suit le double-double.
 const GMP_FLOOR_BITS: u32 = 256;
 
+/// La correction du type refait-elle chaque pixel signalé sans rien lire de son
+/// compte f64 avant le GMP ? (La virgule fixe et les preuves d'orbite bornée s'en
+/// servent pour choisir leurs largeurs.) Réservé aux types dont les étages finissent
+/// leurs orbites en f64 : ailleurs, trop peu de pixels sont signalés pour y gagner.
+pub(crate) fn restarts_from_scratch(params: &FractalParams) -> bool {
+    crate::render::scalar_batch::resumable(params) && fixed_map(params).is_none() && cut_rule(params).is_none()
+}
+
 /// Recalcule les pixels `flagged` : double-double, puis GMP pur sous budget
 /// pour ceux que le double-double ne garantit pas. `None` si annulé.
 pub fn correct(
@@ -1423,6 +1431,8 @@ pub fn correct(
     zs: &mut [Complex64],
     // Reçoit les pixels laissés à leur valeur d'entrée.
     left_out: Option<&mut Vec<usize>>,
+    // Valeur f64 complète de pixels donnés, si celle d'entrée est provisoire.
+    f64_value: Option<&(dyn Fn(&[usize]) -> Vec<(u32, Complex64, bool)> + Sync)>,
 ) -> Option<()> {
     if flagged.is_empty() {
         return Some(());
@@ -1444,12 +1454,17 @@ pub fn correct(
     // La carte graphique d'abord, si elle sert ce type et ce travail : 224 bits en
     // virgule fixe à la place du double-double.
     let on_gpu = fixed_map(params).and_then(|map| first_on_gpu(params, map, flagged, Some(&iterations[..]), cancel));
+    // Pas où l'étage précédent a perdu chaque pixel de `rest`.
+    let mut lost_at: Vec<u32> = Vec::new();
     let (done, mut rest) = on_gpu.unwrap_or_else(|| {
         // Point exact de chaque pixel (centre HP + dc en GMP), arrondi en dd.
         let points: Vec<(Dd, Dd)> = direct_points(params, &cx, &cy, &dc_ctx, flagged, dd_from_gmp);
         // Tout type suivi a son étage dd ; sinon tout part au GMP.
-        let Some(res) = dd_stage(params, &points) else { return (Vec::new(), flagged.to_vec()) };
+        // Compte provisoire : le pas où le f64 a perdu le pixel.
+        let lost: Vec<u32> = if f64_value.is_some() { flagged.iter().map(|&i| iterations[i]).collect() } else { Vec::new() };
+        let Some(res) = dd_stage(params, &points, &lost) else { return (Vec::new(), flagged.to_vec()) };
         let (ok, ko): (Vec<_>, Vec<_>) = flagged.iter().zip(res).partition(|(_, r)| r.2);
+        lost_at = ko.iter().map(|r| r.1 .0).collect();
         (ok.into_iter().map(|(&i, (it, z, _))| (i, it, z)).collect(), ko.into_iter().map(|(&i, _)| i).collect())
     });
     if cancel.load(Ordering::Relaxed) {
@@ -1516,9 +1531,10 @@ pub fn correct(
         // Étage triple-double d'abord (Sin, Magnet) : il règle la plupart des
         // pixels au-delà du dd à une fraction du prix du qd.
         let t1 = std::time::Instant::now();
-        if let Some(res) = scalar_lanes::td_stage(params, &qpoints) {
+        if let Some(res) = scalar_lanes::td_stage(params, &qpoints, &lost_at) {
             let mut still = Vec::new();
             let mut still_points = Vec::new();
+            let mut lost = Vec::new();
             for ((&idx, &p), (it, z, ok)) in rest.iter().zip(&qpoints).zip(res) {
                 if ok {
                     iterations[idx] = it;
@@ -1526,17 +1542,19 @@ pub fn correct(
                 } else {
                     still.push(idx);
                     still_points.push(p);
+                    lost.push(it);
                 }
             }
             td_fixed = rest.len() - still.len();
             rest = still;
             qpoints = still_points;
+            lost_at = lost;
             t_td = t1.elapsed().as_secs_f64();
         }
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        if let Some(res) = qd_stage(params, &qpoints) {
+        if let Some(res) = qd_stage(params, &qpoints, &lost_at) {
             let mut still = Vec::new();
             for (&idx, (it, z, ok)) in rest.iter().zip(res) {
                 if ok {
@@ -1568,6 +1586,14 @@ pub fn correct(
         );
     }
     if !rest.is_empty() {
+        // Le GMP estime son travail sur ces comptes, et peut laisser le pixel.
+        if let Some(f64_value) = f64_value {
+            use rayon::prelude::*;
+            let values: Vec<_> = rest.par_chunks(64).flat_map_iter(f64_value).collect();
+            for (&i, (it, z, _)) in rest.iter().zip(values) {
+                (iterations[i], zs[i]) = (it, z);
+            }
+        }
         // Le GMP arbitre des pixels que le double-double (~106 b) n'a PAS su
         // déterminer : à la précision de la vue (128 b dès que
         // `precision_bits` < 128 sur une vue peu profonde) il n'a que ~20 bits
@@ -1942,7 +1968,7 @@ mod tests {
             let (mut td, mut dd_iters, mut beyond) = (f64::MAX, 0u64, 0usize);
             for _ in 0..3 {
                 let t = std::time::Instant::now();
-                let r = pool.install(|| dd_stage(&p, &fp)).unwrap();
+                let r = pool.install(|| dd_stage(&p, &fp, &[])).unwrap();
                 td = td.min(t.elapsed().as_secs_f64());
                 dd_iters = r.iter().map(|x| x.0 as u64).sum();
                 beyond = r.iter().filter(|x| !x.2).count();
@@ -2065,7 +2091,7 @@ mod tests {
             p.iteration_max = 5000;
             let flagged: Vec<Complex64> =
                 scene_points(&p, w, h).into_iter().filter(|&zp| iterate_tracked(&p, zp).2).collect();
-            let dd = dd_stage(&p, &dd_points(&flagged)).unwrap();
+            let dd = dd_stage(&p, &dd_points(&flagged), &[]).unwrap();
             let beyond: Vec<Complex64> =
                 flagged.iter().zip(&dd).filter(|(_, r)| !r.2).map(|(&zp, _)| zp).collect();
             let qpts: Vec<Cqd> = beyond
@@ -2076,7 +2102,7 @@ mod tests {
                 })
                 .collect();
             // Phoenix n'a pas d'étage qd (dd ellipsoïdal puis GMP).
-            let Some(qd) = qd_stage(&p, &qpts) else { continue };
+            let Some(qd) = qd_stage(&p, &qpts, &[]) else { continue };
             let mut gp = p.clone();
             gp.engine.precision_bits = 256;
             let g = crate::fractal::gmp::MpcParams::from_params(&gp);
@@ -2139,8 +2165,8 @@ mod tests {
                 .map(|(_, zp)| zp)
                 .collect();
             let q = |z: &Complex64| Cqd { re: Qd::from_f64(z.re), im: Qd::from_f64(z.im) };
-            let dd = dd_stage(&p, &dd_points(&pts)).unwrap();
-            let td = scalar_lanes::td_stage(&p, &pts.iter().map(q).collect::<Vec<_>>()).unwrap();
+            let dd = dd_stage(&p, &dd_points(&pts), &[]).unwrap();
+            let td = scalar_lanes::td_stage(&p, &pts.iter().map(q).collect::<Vec<_>>(), &[]).unwrap();
             // Alpha, Mandelbulb : voies vectorielles contre voies scalaires.
             let step: Option<fn(Cdd, f64, Cdd) -> (Cdd, f64, f64)> = match ft {
                 FractalType::AlphaMandelbrot => Some(alpha_dd_step),
@@ -2174,7 +2200,7 @@ mod tests {
             let floor = if ft == FractalType::BarnsleyMandelbrot { 100 } else { 300 };
             assert!(judged > floor, "{ft:?} : {judged} pixels jugés seulement");
             let beyond: Vec<usize> = (0..pts.len()).filter(|&i| !dd[i].2).collect();
-            let qd = qd_stage(&p, &beyond.iter().map(|&i| q(&pts[i])).collect::<Vec<_>>()).unwrap();
+            let qd = qd_stage(&p, &beyond.iter().map(|&i| q(&pts[i])).collect::<Vec<_>>(), &[]).unwrap();
             let mut gp = p.clone();
             gp.engine.precision_bits = 256;
             let g = crate::fractal::gmp::MpcParams::from_params(&gp);
@@ -2375,7 +2401,7 @@ mod tests {
         };
         let flagged: Vec<usize> = (0..pts.len()).filter(|&i| iterate_tracked(&p, pts[i]).2).collect();
         let fpts: Vec<Complex64> = flagged.iter().map(|&i| pts[i]).collect();
-        let dd = dd_stage(&p, &dd_points(&fpts)).unwrap();
+        let dd = dd_stage(&p, &dd_points(&fpts), &[]).unwrap();
         let qpts: Vec<Cqd> = fpts
             .iter()
             .map(|z| Cqd {
@@ -2383,7 +2409,7 @@ mod tests {
                 im: crate::fractal::perturbation::qd::Qd::from_f64(z.im),
             })
             .collect();
-        let qd = qd_stage(&p, &qpts).unwrap();
+        let qd = qd_stage(&p, &qpts, &[]).unwrap();
         let mut rows = Vec::new();
         for (n, &idx) in flagged.iter().enumerate() {
             let zp = pts[idx];
@@ -2468,7 +2494,7 @@ mod tests {
             let (mut dd_it, mut qd_it, mut nb, mut nq) = (0u64, 0u64, 0usize, 0usize);
             for _ in 0..5 {
                 let t = std::time::Instant::now();
-                let r = pool.install(|| dd_stage(&p, &fp)).unwrap();
+                let r = pool.install(|| dd_stage(&p, &fp, &[])).unwrap();
                 td = td.min(t.elapsed().as_secs_f64());
                 dd_it = r.iter().map(|x| x.0 as u64).sum();
                 let beyond: Vec<Cqd> = flagged
@@ -2482,7 +2508,7 @@ mod tests {
                     .collect();
                 nb = beyond.len();
                 let t = std::time::Instant::now();
-                let Some(q) = pool.install(|| qd_stage(&p, &beyond)) else { break };
+                let Some(q) = pool.install(|| qd_stage(&p, &beyond, &[])) else { break };
                 tq = tq.min(t.elapsed().as_secs_f64());
                 qd_it = q.iter().map(|x| x.0 as u64).sum();
                 nq = q.iter().filter(|x| x.2).count();
@@ -2517,7 +2543,7 @@ mod tests {
                     );
                     let (it, _, bad) = iterate_tracked(&p, zp);
                     if bad {
-                        let (dit, _, ok) = dd_stage(&p, &dd_points(&[zp])).unwrap()[0];
+                        let (dit, _, ok) = dd_stage(&p, &dd_points(&[zp]), &[]).unwrap()[0];
                         agree[(dit == it) as usize][ok as usize] += 1;
                         if !ok {
                             let mut gp = p.clone();
@@ -2711,7 +2737,7 @@ mod tests {
             p.iteration_max = 5000;
             let flagged: Vec<Complex64> =
                 scene_points(&p, w, h).into_iter().filter(|&zp| iterate_tracked(&p, zp).2).collect();
-            let dd = dd_stage(&p, &dd_points(&flagged)).unwrap();
+            let dd = dd_stage(&p, &dd_points(&flagged), &[]).unwrap();
             let dd_capped = dd.iter().filter(|r| r.2 && r.0 >= p.iteration_max).count();
             let beyond: Vec<Complex64> = if std::env::var("PROBE_SET").as_deref() == Ok("dd") {
                 flagged.iter().zip(&dd).filter(|(_, r)| r.2 && r.0 >= p.iteration_max).map(|(&zp, _)| zp).collect()
@@ -2970,7 +2996,7 @@ mod tests {
         p.engine.precision_bits = 64;
         let n = (w * h) as usize;
         let (mut it, mut zs) = (vec![0u32; n], vec![Complex64::new(0.0, 0.0); n]);
-        correct(&p, &AtomicBool::new(false), &[161], &mut it, &mut zs, None).unwrap();
+        correct(&p, &AtomicBool::new(false), &[161], &mut it, &mut zs, None, None).unwrap();
         assert_eq!(it[161], 1492, "pixel au-delà du dd mal arbitré par le GMP");
     }
 
@@ -3031,7 +3057,7 @@ mod tests {
         p.iteration_max = 50;
         // Vérité : |c| < R, donc pas d'évasion au premier pas.
         let pts = [(dd_from_gmp(&cr), dd_from_gmp(&ci))];
-        let res = dd_stage(&p, &pts).unwrap();
+        let res = dd_stage(&p, &pts, &[]).unwrap();
         let mut g = p.clone();
         g.engine.precision_bits = P;
         let gp = crate::fractal::gmp::MpcParams::from_params(&g);
@@ -3042,7 +3068,7 @@ mod tests {
         assert!(truth >= 2, "scène : le point exact ne doit pas s'évader au premier pas ({truth})");
         assert!(!(res[0].2 && res[0].0 != truth), "dd : évasion {} déclarée fiable, vérité {truth}", res[0].0);
         let q = [Cqd { re: qd_from_gmp(&cr), im: qd_from_gmp(&ci) }];
-        let rq = qd_stage(&p, &q).unwrap();
+        let rq = qd_stage(&p, &q, &[]).unwrap();
         assert!(!(rq[0].2 && rq[0].0 != truth), "qd : évasion {} déclarée fiable, vérité {truth}", rq[0].0);
         let prod = crate::render::render_escape_time(&p);
         assert_eq!(prod.iterations[0], truth, "rendu de production ≠ GMP pur");

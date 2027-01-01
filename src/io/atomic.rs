@@ -61,10 +61,35 @@ pub(crate) fn write_atomic(
     path: &Path,
     write: impl FnOnce(&mut File) -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    write_atomic_if(path, true, write)
+}
+
+/// Début du calcul d'un processus à une seule image (`fractall-cli`).
+static RUN_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Déclare que ce processus rend une image puis s'arrête.
+pub fn declare_single_run() {
+    let _ = RUN_START.set(std::time::Instant::now());
+}
+
+/// Attendre que l'image soit sur le disque ? Le `fsync` coûte 0,1 à 0,3 s, plus
+/// que bien des rendus : une image refaite en moins de temps qu'il n'en faut pour
+/// s'en apercevoir s'en passe (une coupure de COURANT dans les secondes qui suivent
+/// peut la perdre ; un arrêt du programme, jamais).
+pub(crate) fn worth_syncing() -> bool {
+    RUN_START.get().is_none_or(|t| t.elapsed().as_secs_f64() > 3.0)
+}
+
+/// [`write_atomic`], synchronisation facultative.
+pub(crate) fn write_atomic_if(
+    path: &Path,
+    sync: bool,
+    write: impl FnOnce(&mut File) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let (mut file, tmp) = reserve_temp(path, false)?;
     let result = write(&mut file)
         .and_then(|_| file.flush().map_err(Into::into))
-        .and_then(|_| file.sync_all().map_err(Into::into));
+        .and_then(|_| if sync { file.sync_all().map_err(Into::into) } else { Ok(()) });
     drop(file);
     if let Err(e) = result {
         let _ = std::fs::remove_file(&tmp);
