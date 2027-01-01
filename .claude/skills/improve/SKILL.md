@@ -15,12 +15,9 @@ revert propre + une note TODO si l'hypothèse échoue).
 python3 scripts/harness.py doctor
 ```
 
-Dit en 2 s ce qui est mesurable ICI : F3 présent (axes speed-ratio/parity),
-deps Python EXR, binaires bâtis, baseline de CETTE machine ou d'une autre
+Dit en 2 s ce qui est mesurable ICI : binaires bâtis, baseline de CETTE machine ou d'une autre
 (→ pas de delta vitesse tant qu'on n'a pas re-`baseline`), crash en suspens,
-quarantaine/slow-safe. Suivre ses « commandes recommandées ». **Sans F3, la
-boucle tourne quand même** : vitesse intrinsèque (temps fractall par cas vs
-baseline même machine), quality, fuzz, goldens, profil, bench.
+quarantaine/slow-safe. Suivre ses « commandes recommandées ».
 
 ## Étape 0b — Garde-fou crash (TOUJOURS, avant tout sweep)
 
@@ -96,17 +93,13 @@ python3 scripts/harness.py score --tier quick   # référence avant commit
   `python3 scripts/harness.py baseline` (→ `harness/baselines/<machine>.json`,
   la baseline de la machine de dev n'est pas touchée) puis committer — sinon
   aucune régression intrinsèque n'est détectable.
-- Binaire F3 absent (axes `f3_unavailable`) ou deps EXR absentes
-  (`f3_deps_missing`) ? `bash scripts/build_f3_linux.sh` + `pip3 install
-  numpy OpenEXR Pillow` si la parité est le sujet ; sinon continuer, les
-  axes intrinsèques suffisent au cycle vitesse/correction.
 
 ## Étape 2 — Reproduire petit
 
 Réduire le gap au plus petit cas reproductible : un seul stem
 (`--cases <stem>`), taille minimale qui montre le problème (48²–256²).
 Vérifier que le gap n'est pas déjà élucidé dans `TODO.md` (G1–G7) — beaucoup
-de divergences sont classées (bord chaotique, F3-dégénéré…) : ne pas
+de divergences sont classées (bord chaotique…) : ne pas
 re-litiger un cas tranché.
 
 ## Étape 3 — Diagnostiquer (avant TOUT patch)
@@ -135,17 +128,16 @@ re-litiger un cas tranché.
   sert ; un FAIL s'adjuge contre le GMP pur sur quelques pixels —
   `--algorithm gmp --output-map`, lecteur `.fmap` de
   `scripts/harnesslib/axes_precision.py`). Le dd n'est pas la vérité absolue.
-  Comparer au ground truth GMP (`fractall-quality compare`),
-  PAS seulement à F3 ; vérifier l'hypothèse F3-dégénéré (timing < 0.1 s +
-  uniformité) avant d'accuser fractall.
-- Consulter la référence : `fraktaler-3-3.1/fraktaler-3-analysis.md` puis le
-  source F3 (`hybrid.cc`, `bla.cc`, `engine.cc`, `wisdom.cc`).
+  Comparer au ground truth GMP (`fractall-quality compare`).
 
 ## Étape 4 — Patcher
 
-- F3 = source de vérité algorithmique ; porter son approche, pas improviser.
+- L'algorithme est libre : ce qui compte est le compte juste (juge : GMP à
+  précision doublée jusqu'à l'accord), puis la vitesse. Fraktaler-3 n'est plus
+  la référence, seulement une source d'idées parmi d'autres.
 - Respecter les invariants CLAUDE.md : chemin de rendu unique CLI↔GUI,
-  un seul dispatcher, fichiers < ~800 lignes.
+  un seul dispatcher. Fichiers < ~2000 lignes ; ceux qui dépassent déjà ne se
+  découpent pas en passant, mais dans un commit à part.
 - Patch minimal et ciblé ; pas de refactor opportuniste dans le même commit.
 - Toute hypothèse perf se teste d'abord en A/B isolé, AVANT de toucher le
   code quand une env/un flag le permet :

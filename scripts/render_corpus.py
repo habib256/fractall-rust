@@ -11,10 +11,6 @@ Usage:
   python3 scripts/render_corpus.py --only seahorse,spiral,dragon
   python3 scripts/render_corpus.py --timeout 120
   python3 scripts/render_corpus.py --rebuild   # force cargo build --release avant
-
-Contexte: harness P0 « parité F3 sur corpus toml/ ». Cf. TODO.md.
-Le côté F3 est dans scripts/compare_f3.py (bloqué tant que F3 binaire macOS
-ne sait pas écrire d'images).
 """
 
 from __future__ import annotations
@@ -96,8 +92,8 @@ def render_one(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--width", type=int, default=1024, help="Largeur (défaut F3: 1024)")
-    ap.add_argument("--height", type=int, default=576, help="Hauteur (défaut F3: 576)")
+    ap.add_argument("--width", type=int, default=1024, help="Largeur")
+    ap.add_argument("--height", type=int, default=576, help="Hauteur")
     ap.add_argument("--timeout", type=float, default=180.0, help="Timeout par rendu en secondes")
     ap.add_argument("--only", type=str, help="Liste CSV de stems à rendre (ex: seahorse,spiral)")
     ap.add_argument("--rebuild", action="store_true", help="Force cargo build --release")

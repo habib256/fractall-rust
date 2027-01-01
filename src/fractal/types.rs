@@ -1121,7 +1121,7 @@ pub struct EngineParams {
     /// minibrot, donnant une orbite référence non-évadée parfaitement
     /// adaptée à la perturbation.
     ///
-    /// Inspiré de Fraktaler-3.1 `hybrid_center` (`fraktaler-3-3.1/src/hybrid.cc:493`).
+    /// Inspiré de Fraktaler-3.1 `hybrid_center` (`hybrid.cc:493`).
     ///
     /// Désactivé par défaut : coût orbit_iter × prec_bits avant le render,
     /// peut être lent à très deep zoom. Activé via `--find-nucleus` CLI.

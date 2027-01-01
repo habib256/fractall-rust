@@ -1,4 +1,4 @@
-"""Axes de PERFORMANCE intrinsèque (sans F3) : profil par phase et débits.
+"""Axes de PERFORMANCE intrinsèque : profil par phase et débits.
 
 - `axis_profile` : rend chaque cas UNE fois en capturant les diagnostics stderr
   du moteur (`[FRACTALL]`, `[PERTURB PERF]`, `[WISDOM]`, `[DD-ESCALATION]`,

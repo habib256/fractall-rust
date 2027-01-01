@@ -58,14 +58,14 @@ jobs:
         run: cargo test --release --locked --test deep_navigation
 
       # Verrous du harness d'auto-amélioration (scripts/harnesslib) : pur
-      # Python, sans F3 ni OpenEXR — réconciliation journal↔quarantaine, gates
+      # Python, sans dépendance — réconciliation journal↔quarantaine, gates
       # de régression machine-sensibles, parseur du profil, seuils de vitesse
       # intrinsèque. Un harness qui ment coûte des heures (leçon G2).
       - name: Harness guard tests (python)
         if: matrix.suite == 'rendus'
         run: python3 scripts/test_harness_guard.py
 
-      # Axes INTRINSÈQUES du harness (truth, wisdom, types — ni F3 ni OpenEXR) :
+      # Axes INTRINSÈQUES du harness (truth, wisdom, types) :
       # le rendu de production jugé contre le tier dd et le GMP pur sur les 33
       # types, ~2 min sur 4 cœurs. Sans cette étape le scorecard n'était
       # rejoué qu'à la main : le 2026-12-04 l'axe `types` plantait à HEAD

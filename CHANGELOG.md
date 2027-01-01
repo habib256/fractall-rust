@@ -1,12 +1,21 @@
 # Changelog
 
 Tous les changements notables de **fractall-rust** (renderer de fractales
-deep-zoom, référence algorithmique Fraktaler-3.1).
+deep-zoom).
 
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/) et adapté :
 regroupement par type (Ajouté / Corrigé / Performance / Modifié), et sections par
 jalon (`Gx`) pour l'historique. Ce fichier est un résumé actionnable — le détail
 technique vit dans `TODO.md`, `CLAUDE.md`, `SCORECARD.md` et l'historique git.
+
+## [Non publié]
+
+### Retiré
+- Sources de Fraktaler-3 et mesures qui s'y comparaient : axe `parity` et ratio
+  de vitesse du harness, `harness.py adjudicate`, `compare_f3.py`,
+  `three_way_gmp.py`, `build_f3_linux.sh`, `build_viewer.py`, images de
+  comparaison de `bench/`. L'axe `speed` mesure le temps de fractall contre la
+  baseline de la machine. Les fichiers TOML de Fraktaler-3 se chargent toujours.
 
 ## [0.8.4] — 2026-11-18 — GUI pour débutants, path f64 standard juste
 

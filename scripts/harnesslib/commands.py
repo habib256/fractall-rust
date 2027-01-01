@@ -1,4 +1,4 @@
-"""Sous-commandes principales : score, baseline, gaps, journal, adjudicate."""
+"""Sous-commandes principales : score, baseline, gaps, journal."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .axes_f3 import axis_parity, axis_speed
+from .axes_speed import axis_speed
 from .axes_perf import axis_bench, axis_profile
 from .axes_ddtruth import axis_ddtruth
 from .axes_precision import axis_precision
@@ -18,29 +18,28 @@ from .axes_types import axis_types
 from .axes_wisdom import axis_wisdom
 from .levers import compute_levers, print_levers
 from .config import (
-    ALL_AXES, ADJUDICATIONS, BASELINE, BASELINES_DIR, BENCH, CRASH_JOURNAL, HISTORY_DIR,
+    ALL_AXES, BASELINE, BASELINES_DIR, CRASH_JOURNAL, HISTORY_DIR,
     REPO, SCHEMA, SCORECARD, baseline_path_for, load_baseline, machine_slug,
-    SEVERITY_LABEL, TOML_DIR, _now_iso, cargo_build, find_f3, git_dirty,
-    git_sha, load_compare_f3, machine_info, tier_config, CLI, QUALITY,
+    SEVERITY_LABEL, cargo_build, git_dirty,
+    git_sha, machine_info, tier_config, CLI, QUALITY,
 )
 from .gaps import (
-    compute_gaps, load_adjudications, load_wisdom_adjudications,
+    compute_gaps, load_wisdom_adjudications,
     gate_failures, self_speed_ratio, sort_gaps,
 )
 from .guard import (
-    check_stale_inflight, default_mem_limit_mb, journal_begin, journal_end,
-    load_quarantine, load_slow_safe, reconcile_quarantine_from_journal,
+    check_stale_inflight, default_mem_limit_mb, load_quarantine, load_slow_safe, reconcile_quarantine_from_journal,
 )
 from .scorecard import load_history, build_scorecard_md, latest_history, write_history
 
-def warm_binaries(f3_bin=None) -> None:
+def warm_binaries() -> None:
     """Lance chaque binaire une fois À BLANC avant toute mesure. Le premier
     lancement d'un exécutable fraîchement bâti paie des coûts qui ne sont pas
     du rendu (macOS : vérification de signature / XProtect, ~0,3 s ; partout :
     cache de pages froid) — sans cela le PREMIER cas chronométré les endosse
     (mesuré : test5 0,313 s au lieu de 0,018 s, « régression ×17 » fantôme)."""
-    for exe in (CLI, QUALITY, f3_bin):
-        if exe and Path(exe).exists():
+    for exe in (CLI, QUALITY):
+        if exe.exists():
             try:
                 subprocess.run([str(exe), "--help"], stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, timeout=30)
@@ -85,7 +84,6 @@ def cmd_score(args) -> None:
         if not cargo_build():
             sys.exit("cargo build a échoué")
 
-    f3_bin = find_f3()
     now = datetime.now(timezone.utc)
     stamp = now.strftime("%Y%m%dT%H%M%SZ")
 
@@ -104,13 +102,11 @@ def cmd_score(args) -> None:
             "quality_width": cfg.get("quality_width", 256),
             "quality_height": cfg.get("quality_height", 256),
             "runs": runs,
-            "f3_bin": str(f3_bin) if f3_bin else None,
             "mem_limit_mb": mem_limit_mb,
             "quarantined": sorted(quarantined),
             "slow_safe": sorted(slow_safe),
         },
         "speed": {"status": "skipped"},
-        "parity": {"status": "skipped"},
         "quality": {"status": "skipped"},
         "fuzz": {"status": "skipped"},
         "precision": {"status": "skipped"},
@@ -124,19 +120,13 @@ def cmd_score(args) -> None:
 
     print(f"→ tier={args.tier} cases={len(cases)} {width}×{height} "
           f"runs={runs} timeout={timeout}s axes={axes}")
-    print(f"→ F3: {f3_bin or 'INDISPONIBLE (speed/parity dégradés)'}")
 
-    warm_binaries(f3_bin)
+    warm_binaries()
     if "speed" in axes:
         print("\n== SPEED ==")
-        card["speed"] = axis_speed(cases, width, height, runs, timeout, f3_bin,
+        card["speed"] = axis_speed(cases, width, height, runs, timeout,
                                    mem_limit_mb=mem_limit_mb,
                                    quarantined=quarantined, slow_safe=slow_safe)
-    if "parity" in axes:
-        print("\n== PARITY ==")
-        card["parity"] = axis_parity(cases, width, height, timeout, f3_bin,
-                                     mem_limit_mb=mem_limit_mb,
-                                     iterations_cap=args.parity_iterations)
     if "quality" in axes:
         print("\n== QUALITY ==")
         card["quality"] = axis_quality(
@@ -187,13 +177,6 @@ def cmd_score(args) -> None:
     if "bench" in axes:
         print("\n== BENCH (iters/s par technique) ==")
         card["bench"] = axis_bench(mem_limit_mb=mem_limit_mb)
-
-    card["beyond_f3"] = {
-        "speed_wins": card.get("speed", {}).get("wins", []),
-        "correctness_wins": [
-            n for n, c in card.get("parity", {}).get("cases", {}).items()
-            if c.get("status") == "f3_degenerate"],
-    }
 
     base = load_baseline(card["meta"]["machine"])
     card["meta"]["baseline_file"] = base.get("_file") if base else None
@@ -317,62 +300,3 @@ def cmd_journal(_args) -> None:
               f"{r.get('case', '?')} "
               f"{('sig=' + str(r['signal'])) if r.get('signal') else ''} "
               f"{r.get('note', '')}")
-
-def cmd_adjudicate(args) -> None:
-    """Arbitre 3-voies (fractall-pert / F3 / GMP per-pixel) d'un cas parité,
-    et PERSISTE le verdict dans harness/adjudications.json (versionné). Les
-    scores suivants annotent les gaps parité avec ce verdict — un cas adjugé
-    `f3_wrong` est déclassé (sévérité 2→4) : F3 fautif ≠ gap moteur fractall.
-    ⚠️ coût : GMP per-pixel ≈ 1 µs/iter × size² — garder --size petit sur les
-    cas profonds (>100k iters)."""
-    compare_f3 = load_compare_f3()
-    if compare_f3 is None:
-        sys.exit("compare_f3 inimportable (numpy + OpenEXR requis : "
-                 "pip3 install numpy OpenEXR Pillow)")
-    import three_way_gmp as tw
-    if tw.c.F3 is None:
-        sys.exit("F3 binaire introuvable — bash scripts/build_f3_linux.sh")
-    outdir = BENCH / "three_way"
-    outdir.mkdir(parents=True, exist_ok=True)
-    adjudications = load_adjudications()
-    for stem in args.cases:
-        toml = TOML_DIR / f"{stem}.toml"
-        if not toml.exists():
-            print(f"  {stem}: toml absent — skip")
-            continue
-        t = compare_f3.parse_light_toml(toml)
-        iters = int(t.iterations or 1000)
-        print(f"→ adjudication {stem} ({args.size}² · {iters} iters · "
-              f"zoom {t.zoom})", flush=True)
-        jrec = journal_begin("adjudicate", stem, {"size": f"{args.size}"})
-        try:
-            _, _, fp, f3s, total = tw.compare(
-                stem, t.real, t.imag, t.zoom, iters, outdir,
-                args.size, args.size)
-        except Exception as e:  # rendu F3/fractall/GMP échoué
-            journal_end(jrec, "fail", {"note": str(e)})
-            print(f"  {stem}: ÉCHEC ({e})")
-            continue
-        journal_end(jrec, "ok")
-        # Verdict sur les erreurs LARGES (>5, débruité du ±1 cross-implé).
-        fb, f3b = fp["big"], f3s["big"]
-        if fb <= max(2, total // 5000) and f3b > 4 * max(fb, 1):
-            verdict = "f3_wrong"
-        elif f3b <= max(2, total // 5000) and fb > 4 * max(f3b, 1):
-            verdict = "fractall_wrong"
-        elif fb > 0 and f3b > 0:
-            verdict = "shared"
-        else:
-            verdict = "both_match_gmp"
-        adjudications[stem] = {
-            "date": _now_iso(), "git_sha": git_sha(), "size": args.size,
-            "iters": iters, "fractall_big": fb, "f3_big": f3b,
-            "fractall_max": fp["max"], "f3_max": f3s["max"],
-            "verdict": verdict,
-        }
-        print(f"  {stem}: fractall big={fb} (max {fp['max']}) · "
-              f"F3 big={f3b} (max {f3s['max']}) → {verdict}")
-    ADJUDICATIONS.write_text(json.dumps(adjudications, indent=1,
-                                        ensure_ascii=False) + "\n")
-    print(f"\n✓ {ADJUDICATIONS.relative_to(REPO)} mis à jour "
-          f"({len(adjudications)} cas adjugés)")

@@ -1730,7 +1730,7 @@ fn compute_reference_orbit_cached_impl(
             adjusted_params.center_y = result.center_y.to_f64();
 
             // P1.6.b — hybrid_size : extrait l'orientation du minibrot via la
-            // matrice K (port de `fraktaler-3-3.1/src/hybrid.cc:544`). Pour les
+            // matrice K (port de `Fraktaler-3.1 hybrid.cc:544`). Pour les
             // minibrots non-axis-aligned (flake, olbaid*), la rotation extraite
             // de K aligne le frame de rendu sur celui du minibrot, sinon les
             // pixels échantillonnent à travers les branches voisines.

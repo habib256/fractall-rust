@@ -24,19 +24,8 @@ Thumbs.db
 ## fractall-quality output
 /quality-reports/
 
-## F3 parity harness output (scripts/compare_f3.py)
+## Artefacts du harness et des bancs de mesure
 /bench/
-
-# Dépendances GUI Fraktaler-3 (optionnelles, non versionnées — clone local si besoin de compiler F3 avec GUI)
-/fraktaler-3-3.1/imgui/
-/fraktaler-3-3.1/imgui-filebrowser/
-/fraktaler-3-3.1/implot/
-
-## Build F3 Linux local (make SYSTEM=linux-batch ; cf. HARNESS.md — binaire par machine, non versionné)
-/fraktaler-3-3.1/src/*.o
-/fraktaler-3-3.1/src/*.d
-/fraktaler-3-3.1/*.linux
-/fraktaler-3-3.1/vendor/
 
 ## Generated test artifacts (CLI renders dropped at repo root)
 /out.png
@@ -53,7 +42,6 @@ Thumbs.db
 ## délibéré comme la baseline).
 /harness/inflight.json
 /harness/crash-journal.jsonl
-/fraktaler-3-3.1/build-linux-batch/
 
 ## Artefacts de release (CI)
 /dist/

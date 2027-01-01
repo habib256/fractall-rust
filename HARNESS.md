@@ -1,6 +1,6 @@
 # HARNESS.md — Protocole d'auto-amélioration du moteur fractall
 
-> **Mission** : égaler Fraktaler-3, puis le dépasser, sur des axes mesurables :
+> **Mission** : améliorer le moteur sans relâche, sur des axes mesurables :
 > **vitesse**, **génération** (couverture/correction), **qualité d'image** —
 > et, depuis 2026-11, **savoir OÙ va le temps** avant chaque optimisation.
 > Ce document est le protocole ; l'outil est `scripts/harness.py` (package
@@ -21,7 +21,7 @@
 │ 3. DIAGNOSTIQUER  le PROFIL dit déjà quel path tourne et   │
 │              quelle phase domine (leçon G2) ; affiner avec │
 │              FRACTALL_PERTURB_STATS / trend --case         │
-│ 4. PATCHER   Fraktaler-3.1 = source de vérité algorithmique│
+│ 4. PATCHER   algorithme libre, GMP = juge de correction    │
 │ 5. VÉRIFIER  unit + golden + quality suite + re-score      │
 │              → AUCUNE régression sur les autres axes       │
 │ 6. COMMITTER + archiver le scorecard + mettre à jour TODO  │
@@ -30,54 +30,32 @@
 
 ## Les axes et leurs métriques
 
-Deux familles. **Contre F3** (speed-ratio, parity) : exigent le binaire F3 et
-les deps Python EXR — sans eux ces axes sont marqués `f3_unavailable` /
-`f3_deps_missing` et **tout le reste tourne**. **Intrinsèques** (speed
-auto-relative, quality, fuzz, precision, goldens, profile, bench) : ne dépendent que du
-repo et de cargo — ce sont eux qui font tourner la boucle sur une machine
-neuve ou un conteneur CI, et eux qui détectent une régression de vitesse sans
-F3.
+Tous ne dépendent que du dépôt et de cargo : ils tournent sur une machine
+neuve comme en CI.
 
-### 1. Vitesse (`speed`) — ratio F3 **et** vitesse intrinsèque
-Head-to-head **fractall vs F3**, mêmes cas, même taille, mêmes itérations,
-même escape radius. Métrique par cas : `ratio = fractall_s / f3_s`
-(< 1.0 = fractall plus rapide). Agrégats : **médiane géométrique des ratios**
-(robuste aux outliers), pire ratio, nb de cas où fractall bat F3.
+### 1. Vitesse (`speed`)
+Temps mur de fractall sur les cas `toml/`, comparé à la baseline de la même
+machine.
 - Timing = wall-clock du process complet, N runs (défaut 1 en quick, 3 en
   standard, **médiane** retenue ; `fractall_s_min` et `fractall_s_spread` =
   (max−min)/médiane sont stockés : le spread est le **bruit de mesure**).
 - ⚠️ Ne jamais comparer des temps pris sur des machines différentes ; le
   baseline est par-machine (`meta.machine`).
-- **Vitesse intrinsèque (sans F3, 2026-11)** : chaque `fractall_s` est comparé
-  au MÊME cas de la baseline (même machine, même tier) → `speed_self`
-  (geomean cur/base, pire cas) et gaps « RÉGRESSION » par cas quand
-  `ratio > max(1.15, 1 + spread)` ET `Δ > 50 ms` (plancher : sous 50 ms le
-  chrono d'un process n'est pas fiable). Geomean > 1.10 ⇒ gap agrégé. C'est le
-  détecteur de régression qui marche sur TOUTE machine ; le ratio F3 reste le
-  juge « égaler/dépasser ».
-- **Cible « égaler »** : geomean ≤ 2.0 (critère TODO pilier 2).
-  **Cible « dépasser »** : geomean ≤ 1.0 (atteint : 0.19 quick, 80/80 full).
-
-### 2. Génération / correction (`parity`)
-Réutilise `scripts/compare_f3.py` (EXR N0/NF, Δsmooth-iter, détecteur
-F3-dégénéré). Métriques : % de cas pixel-équivalents (< 0.01 % rel),
-Δmean relatif par cas, inside_mismatch, statuts (ok / timeout / fail /
-f3_degenerate). Les victoires fractall (F3 dégénéré) comptent POUR fractall.
-- **Cible « égaler »** : 0 `fractall_fail`, 0 divergence non élucidée sur les
-  84 `toml/`. **Cible « dépasser »** : rendre correctement les cas où F3 est
-  dégénéré ou timeout (compteur `beyond_f3.wins`).
-- Prérequis : F3 + `numpy`, `OpenEXR`, `Pillow` (`harness.py doctor` le dit).
+- Chaque `fractall_s` est comparé au MÊME cas de la baseline (même machine,
+  même tier) → `speed_self` (geomean cur/base, pire cas) et gaps
+  « RÉGRESSION » par cas quand `ratio > max(1.15, 1 + spread)` ET `Δ > 50 ms`
+  (plancher : sous 50 ms le chrono d'un process n'est pas fiable). Geomean
+  > 1.10 ⇒ gap agrégé.
 
 ### 3. Qualité d'image (`quality`)
 `fractall-quality suite` : le chemin perturbation comparé au **ground truth
-GMP pur** pixel par pixel (le juge n'est pas F3 ici, c'est la mathématique).
+GMP pur** pixel par pixel (le juge, c'est la mathématique).
 Métriques : verdicts PASS/WARN/FAIL par preset (16 presets), div_ratio,
 max_iter_diff. Plus goldens (`tests/golden_images.rs`, pixel-exact) =
 non-régression absolue.
 - **Cible** : 0 FAIL sur la suite ; goldens toujours verts. État 2026-07-18 :
-  16/16 PASS (seahorse-valley PASS à ≤ 96², WARN plancher-f64 au-delà — adjugé
-  vs GMP : fractall ~600× plus fidèle que F3 sur ce cas).
-- Au-delà : AA multi-sample, smooth coloring, modes hors-F3 — toute nouvelle
+  16/16 PASS (seahorse-valley PASS à ≤ 96², WARN plancher-f64 au-delà).
+- Au-delà : AA multi-sample, smooth coloring, nouveaux modes — toute nouvelle
   feature de qualité DOIT arriver avec sa métrique dans la suite ou un golden.
 
 ### 4. Fuzz (`fuzz`, G8.2 2026-07-14)
@@ -113,7 +91,7 @@ puis comparaison des **itérations brutes** (lecteur `.fmap` stdlib, sans
 numpy). Les paths sans orbite GMP (`std_f64`) sont `n/a`. Verdicts : PASS
 ≤ 0,05 % de pixels ≠ juge, FAIL ≥ 0,5 %, WARN entre. 96² (quick), 128²
 (standard/full). Puissance vérifiée : le binaire d'AVANT la marge +64 b
-(formule F3 nue) FAIL les 3 sentinelles (4-5 % de pixels faux), le binaire
+(formule sans marge) FAIL les 3 sentinelles (4-5 % de pixels faux), le binaire
 corrigé les PASS (0-1 px). Juge convergé : ×2 == ×4 au pixel près.
 - Gap : FAIL = sévérité 1 (correction) ; WARN = 4.
 
@@ -335,24 +313,12 @@ qui l'ouvre (`ab`, `hotspots`, item TODO). C'est un classement de pistes, pas
 un budget (les scènes n'ont pas la même taille) ; planchers : 50 ms et 10 %
 du cas. C'est la liste de travail de la boucle quand `gaps` est vide.
 
-### Arbitre 3-voies (`adjudicate`, G8.2 2026-07-14)
-**F3 n'est PAS ground truth aux zooms modérés** (wisdom défaut = tier float
-24 b, cf. TODO G3 diag 2026-07-13). Une divergence parité ne dit donc pas qui
-a tort. `harness.py adjudicate <stem>` rend le cas en 3 voies (fractall-pert /
-F3 / GMP per-pixel, via `scripts/three_way_gmp.py`) et **persiste** le verdict
-(`fractall_wrong` / `f3_wrong` / `shared` / `both_match_gmp`) dans
-`harness/adjudications.json` (versionné). Les scores suivants annotent les
-gaps parité avec ce verdict — un cas `f3_wrong` est déclassé (sév. 2→4).
-Fin du re-litige manuel. ⚠️ GMP per-pixel ≈ 1 µs/iter × size² : `--size 64`
-sur les cas profonds. Adjugés au 2026-07-14 : test5 (`both_match_gmp`), rug
-(`shared` — mais fractall big=156 vs F3 big=3852 : ~25× plus fidèle même là).
-
 ## L'outil : `scripts/harness.py`
 
 ```bash
 python3 scripts/harness.py doctor            # prérequis, axes mesurables ICI, baseline
 python3 scripts/harness.py score [--tier micro|quick|standard|full] \
-        [--axes speed,parity,quality,fuzz,precision,truth,wisdom,types,goldens,profile,bench] [--cases a,b]
+        [--axes speed,quality,fuzz,precision,truth,wisdom,types,goldens,profile,bench] [--cases a,b]
                                              # micro = cycle d'A/B léger (128², axes essentiels)
 python3 scripts/harness.py types-scout       # régénère les scènes figées de l'axe types
 python3 scripts/harness.py ab --cases e50 --env FRACTALL_RELIABILITY=off,escalate --runs 3
@@ -363,7 +329,6 @@ python3 scripts/harness.py render [history]  # re-génère SCORECARD.md sans re-
 python3 scripts/harness.py trend [--case e50] [--bench] [--all-machines]
 python3 scripts/harness.py baseline          # fige le dernier score comme référence
 python3 scripts/harness.py gaps              # ré-affiche les gaps du dernier score
-python3 scripts/harness.py adjudicate <stem> # arbitre 3-voies d'un cas parité
 python3 scripts/harness.py levers            # où gagner : temps mesuré, trié (même sans gap)
 python3 scripts/harness.py wisdom-optimality [--only harmonic|algorithm|iter]
                                              # axe wisdom seul : regret des décisions auto
@@ -376,17 +341,14 @@ python3 scripts/test_harness_guard.py        # verrous du harness lui-même (CI)
 
 - **Structure** : `harness.py` est une enveloppe ; la logique vit dans
   `scripts/harnesslib/` (`config` chemins/registres/tiers · `guard` garde-fou ·
-  `axes_f3` speed+parity · `axes_truth` quality+fuzz+goldens ·
+  `axes_speed` speed · `axes_truth` quality+fuzz+goldens ·
   `axes_precision` juge orbite ×4 · `axes_perf`
   profile+bench · `gaps` · `scorecard` · `commands*` · `wisdom_opt` · `cli`),
-  chaque fichier < 800 lignes (pilier 5 — le harness respecte l'invariant
-  qu'il impose). `compare_f3` (numpy/OpenEXR) est importé **paresseusement** :
-  son absence éteint parity/adjudicate, pas le harness.
+  chaque fichier < 2000 lignes (pilier 5 — le harness respecte l'invariant
+  qu'il impose).
 - **Tiers** : `quick` ≈ 10 cas représentatifs à 256², 1 run (~5-10 min, l'outil
   du cycle interne) ; `standard` ≈ 25 cas, 3 runs (validation avant commit
-  perf) ; `full` = 84 cas (jalon, plusieurs heures — `preflight` d'abord, et
-  `--parity-iterations N` pour plafonner les itérations des deux moteurs sur
-  l'axe parité : à itérations natives trois cas coûtent 600 s chacun).
+  perf) ; `full` = 84 cas (jalon, plusieurs heures — `preflight` d'abord).
 - **Sorties** :
   - `harness/history/<UTC>-<sha>.json` — scorecard machine-readable complet
     (versionné : c'est la mémoire longue de la boucle ; schéma 2 depuis
@@ -401,17 +363,6 @@ python3 scripts/test_harness_guard.py        # verrous du harness lui-même (CI)
     tendance (6 derniers scores même machine), **gaps triés** (la liste de
     travail).
   - Les rendus/artefacts lourds restent dans `bench/` (gitignoré).
-- **Binaire F3** : auto-détection `fraktaler-3-3.1/fraktaler-3-3.1.linux`
-  (préféré sur Linux) puis `fraktaler-3.macos`, override `F3_BIN=…` — filtrée
-  par **format binaire** (ELF sous Linux, Mach-O sous macOS : le `.macos`
-  versionné n'est plus « trouvé » sous Linux, où il produisait 10 `fail`
-  silencieux). Sans F3, speed-ratio/parity sont `f3_unavailable` (le reste
-  tourne).
-  - **Build Linux** : `bash scripts/build_f3_linux.sh` compile un binaire F3
-    **batch GUI-free** (le mode raw-EXR N0/NF passe par `batch()`, sans SDL/GL/
-    imgui — submodules absents ici) et l'écrit à `fraktaler-3-3.1.linux`
-    (gitignoré, par-machine). Installe les deps apt (gmp/mpfr/mpc/openexr/glm/
-    sdl2/…) ; `SKIP_APT=1` si déjà présentes. macOS : `make SYSTEM=macos-batch`.
 
 ### Garde-fou crash / mémoire (sweeps étendus)
 
@@ -432,13 +383,11 @@ coincée dessus :
 - **Journal** `harness/crash-journal.jsonl` (gitignoré) + **quarantaine**
   `harness/quarantine.json` (versionné, commit délibéré comme la baseline ;
   les sweeps skippent ces cas, gap sévérité 2 dans le SCORECARD). Seuls les
-  crashs du binaire **fractall** quarantainent ; un abort côté F3 (phase
-  `speed_f3`) reste un simple `f3_aborted` de l'axe vitesse.
-- **Registres de déconflation** : `harness/slow-safe.json` (cas CORRECTS et
+  crashs du binaire **fractall** quarantainent (les entrées `speed_f3` des vieux
+  journaux sont ignorées).
+- **Registre de déconflation** : `harness/slow-safe.json` (cas CORRECTS et
   memory-safe mais hors budget temps — ex. e52465, 660 s d'orbite GMP ;
-  skippés SANS gap) et `harness/f3-degenerate.json` (F3 rend un fast-path
-  uniforme faux ; le ratio vitesse n'a pas de sens, exclu du geomean,
-  entretenu par l'axe parité). `harness/resolved.json` = tombstones des cas
+  skippés SANS gap). `harness/resolved.json` = tombstones des cas
   sortis de quarantaine après fix vérifié.
 
 **Avant tout sweep au-delà de `quick`**, passer `preflight` : il rend chaque
@@ -449,12 +398,12 @@ les gourmands/plantants — sans jamais risquer l'OS.
 ## Priorités de choix du gap (ordre strict)
 
 1. **Correction** — toute sortie fausse silencieuse, golden rouge, FAIL
-   quality/fuzz, divergence parité non élucidée. On ne travaille JAMAIS la
+   quality/fuzz. On ne travaille JAMAIS la
    vitesse avec une correction ouverte sur le même path.
 2. **Robustesse** — artefacts (anneaux, blobs, uniformes), crashs, warnings
    de précision, cas quarantainés.
 3. **Vitesse** — régression intrinsèque vs baseline d'abord (c'est un recul
-   certain), puis pire ratio vs F3 (le geomean suit), puis la **phase
+   certain), puis la **phase
    dominante du profil** sur les cas les plus lents ; ne compte que si mesuré
    sur le path réel (colonne `path` du profil).
 4. **Qualité/différenciation** — AA, coloring, features superset (G4
@@ -468,7 +417,7 @@ sur 8 cas/10 vaut plus qu'un cas isolé.
 
 ## Invariants (ne JAMAIS transiger)
 
-- **Zéro régression échangée** : un gain de vitesse qui dégrade parité,
+- **Zéro régression échangée** : un gain de vitesse qui dégrade la
   quality suite, fuzz ou goldens est un échec — on revert.
 - **Goldens verts avant tout commit** ; s'ils changent légitimement,
   régénérer + **revue visuelle** obligatoire + justification dans le message
@@ -477,35 +426,18 @@ sur 8 cas/10 vaut plus qu'un cas isolé.
   perdues à optimiser la perturbation quand les cas rendaient en GMP).
   Instrument : colonne `path` + ventilation du **profil**, puis
   `FRACTALL_PERTURB_STATS`, compteurs par fonction.
-- **F3 = source de vérité algorithmique** (`fraktaler-3-3.1/src/`,
-  `fraktaler-3-3.1/fraktaler-3-analysis.md`) — sauf cas F3-dégénéré prouvé ;
-  et **GMP = juge de correction** (F3 n'est pas ground truth aux zooms modérés).
+- **GMP = juge de correction**, à précision doublée jusqu'à l'accord.
 - **Un seul chemin de rendu CLI ↔ GUI** (cf. CLAUDE.md, invariant absolu).
 - **Mesures propres** : machine idle, tier `standard` (3 runs) pour toute
   affirmation de perf committée ; méfiance envers les A/B back-to-back
   (throttling thermique, leçon M4) ; un delta inférieur au `spread` mesuré
   n'est pas un résultat. Les ratios **ne se comparent qu'à machine égale**
   (`doctor` signale une baseline d'une autre machine).
-- **Fichiers < ~800 lignes** (pilier 5) — le harness lui-même y compris
+- **Fichiers < ~2000 lignes** (pilier 5) — le harness lui-même y compris
   (package `harnesslib/`).
 - **Le harness est testé** : `scripts/test_harness_guard.py` (réconciliation
   journal↔quarantaine, gates de régression machine-sensibles, parseur du
   profil, seuils de vitesse intrinsèque) tourne en CI et DOIT rester vert.
-
-## Dépasser F3 : définition opérationnelle
-
-Le scorecard trace une section `beyond_f3` :
-- `speed_wins` : cas où fractall < F3 en wall-clock.
-- `correctness_wins` : cas F3-dégénéré/timeout rendus correctement par
-  fractall (aujourd'hui : glitch_test_1, glitch_test_5).
-- `feature_superset` : features mesurées absentes de F3 (27 palettes, 15
-  coloring, 7 plane transforms, GUI, types non-escape-time, drag-drop PNG,
-  vidéo, hybrides opcodes) — protégées par goldens/tests, listées
-  statiquement dans TODO §« Ne pas régresser ».
-- Franchir « dépasser » = `geomean_ratio ≤ 1.0` ET `correctness_wins ≥ 2`
-  ET 0 régression du superset. **Atteint (2026-07-14, full 80/80).** La barre
-  suivante n'est plus F3 : c'est notre propre baseline (`speed_self`,
-  `bench`) et les moteurs GPU (FractalShark, cf. TODO G8.2/G14).
 
 ## Protocole de vérification (étape 5, obligatoire)
 
@@ -526,27 +458,22 @@ correction ⇒ ajouter un golden ou un preset quality qui fige le cas
 
 1. `cargo build --release` (GMP/MPFR/MPC natifs ou bundle `gmp-mpfr-sys`).
 2. `python3 scripts/harness.py doctor` → liste des axes mesurables ; suivre
-   les « commandes recommandées » (build F3, deps EXR, baseline).
-3. `python3 scripts/harness.py score --tier quick` — sans F3, le scorecard
-   contient déjà : temps par cas, profil, bench, quality, fuzz, goldens.
+   les « commandes recommandées » (baseline).
+3. `python3 scripts/harness.py score --tier quick` — le scorecard
+   contient : temps par cas, profil, bench, quality, fuzz, goldens.
 4. `python3 scripts/harness.py baseline` → `harness/baselines/<machine>.json`
    (les régressions intrinsèques se mesurent dès le score suivant, sans
    toucher la baseline de la machine de dev).
-5. Si F3 est voulu : `bash scripts/build_f3_linux.sh` puis
-   `pip3 install numpy OpenEXR Pillow`, re-`doctor`.
-6. **macOS** : le Python système (3.9) n'a pas `tomllib` → lancer le harness
+5. **macOS** : le Python système (3.9) n'a pas `tomllib` → lancer le harness
    avec un Python ≥ 3.11 (ex. venv `bench/venv` : `python3.14 -m venv
-   bench/venv && bench/venv/bin/pip install numpy OpenEXR Pillow`). Le cap
+   bench/venv`). Le cap
    mémoire (RLIMIT_AS) n'existe pas sous macOS : le garde-fou crash repose
-   sur le breadcrumb + la quarantaine. Le binaire `fraktaler-3.macos`
-   versionné dépend des dylibs Homebrew d'OpenEXR/Imath : `doctor` signale
-   s'il n'est pas lançable.
+   sur le breadcrumb + la quarantaine.
 
 ## Où regarder (rappels)
 
 | Besoin | Où |
 |--------|-----|
-| Protocole détaillé parité | `scripts/compare_f3.py` (docstring) + TODO G1 |
 | Presets quality | `src/quality/presets.rs` (ajouter = 1 struct literal) |
 | Où va le temps (par cas) | `SCORECARD.md` §Profil, `bench/harness/profile/<cas>.log` |
 | Timing interne par phase | `FRACTALL_PERTURB_STATS` (orbit/BLA/pixels/post), `[WISDOM]` via `FRACTALL_WISDOM=1` |
@@ -554,6 +481,5 @@ correction ⇒ ajouter un golden ou un preset quality qui fige le cas
 | Timing CLI parseable | `main.rs` « Done in Xs (render: Ys…) » (ex-« Génération terminée en … ») |
 | Débit par tier numérique | `SCORECARD.md` §Bench, `trend --bench` |
 | Évolution d'un cas | `harness.py trend --case <stem>` |
-| Algorithmes F3 | `fraktaler-3-3.1/fraktaler-3-analysis.md` + `src/` F3 |
 | Algorithmes Imagina (post-BLA) | `docs/imagina-algorithms-analysis.md` |
 | Roadmap / gaps connus | `TODO.md` (G1–G14 ; G14 = plan des optimisations) |

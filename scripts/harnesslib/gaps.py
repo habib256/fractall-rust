@@ -7,18 +7,7 @@ import math
 
 from .axes_types import types_gaps
 from .axes_wisdom import wisdom_gaps
-from .config import ADJUDICATIONS, WISDOM_ADJUDICATIONS
-
-def load_adjudications() -> dict:
-    """Verdicts 3-voies persistés (harness adjudicate) : case → qui avait tort
-    (fractall/F3/partagé) vs GMP ground truth. Consommés par compute_gaps pour
-    annoter les divergences parité — fin du re-litige manuel."""
-    if ADJUDICATIONS.exists():
-        try:
-            return json.loads(ADJUDICATIONS.read_text())
-        except json.JSONDecodeError:
-            return {}
-    return {}
+from .config import WISDOM_ADJUDICATIONS
 
 def load_wisdom_adjudications() -> dict:
     """Tradeoffs correction déjà tranchés de l'axe wisdom-optimality : case →
@@ -43,13 +32,10 @@ def _comparable(card: dict, base: dict) -> bool:
     return (base.get("meta", {}).get("tier") == card["meta"]["tier"])
 
 def _same_machine(card: dict, base: dict) -> bool:
-    """Baseline par machine (cf. HARNESS.md) : les métriques de VITESSE (ratios
-    fractall/F3, geomean) ne sont comparables qu'entre runs de la MÊME machine —
-    le nombre de cœurs et le CPU changent l'équilibre orbite-série (F3 et fractall
-    ne scalent pas identiquement). Sans ce garde-fou, rejouer le harness sur une
-    autre machine que la baseline flagge une fausse « RÉGRESSION geomean » (ex.
-    baseline i7-10700F 16 threads vs Xeon 4 threads → geomean 0.33→0.63 alarme à
-    tort). Les axes de CORRECTION (parité pixel-equiv, quality FAIL, goldens) sont
+    """Baseline par machine (cf. HARNESS.md) : les métriques de VITESSE ne
+    sont comparables qu'entre runs de la MÊME machine. Sans ce garde-fou, rejouer
+    le harness ailleurs que sur la machine de la baseline signale une fausse
+    régression. Les axes de CORRECTION (quality FAIL, goldens) sont
     machine-indépendants → non gatés."""
     cm = card.get("meta", {}).get("machine", {}) or {}
     bm = base.get("meta", {}).get("machine", {}) or {}
@@ -106,28 +92,6 @@ def compute_gaps(card: dict, base: dict | None) -> list[dict]:
     # --- wisdom (décisions automatiques : regret, itérations auto) ---
     gaps += wisdom_gaps(card, load_wisdom_adjudications())
     gaps += types_gaps(card)
-    # --- parity ---
-    adjudications = load_adjudications()
-    p = card.get("parity", {})
-    for name, c in p.get("cases", {}).items():
-        if c.get("status") == "fractall_fail":
-            gaps.append(_gap("parity", name, "status", "fractall_fail", None,
-                             1, "rendu fractall échoué"))
-        rel = c.get("rel_dsi_pct")
-        if rel is not None and rel > 2.0 and c.get("status") == "ok":
-            adj = adjudications.get(name)
-            note = "divergence parité >2%"
-            sev = 2
-            if adj:
-                note += (f" — ADJUGÉ {adj.get('verdict')} vs GMP "
-                         f"({adj.get('date', '?')[:10]}, harness adjudicate)")
-                # F3 fautif vs ground truth → pas un gap moteur fractall
-                if adj.get("verdict") == "f3_wrong":
-                    sev = 4
-            else:
-                note += " — non adjugé (harness adjudicate " + name + ")"
-            gaps.append(_gap("parity", name, "rel_dsi_pct", round(rel, 4),
-                             None, sev, note))
     # --- robustesse : cas tués mémoire / en quarantaine (sévérité 2) ---
     s = card.get("speed", {})
     for name, c in s.get("cases", {}).items():
@@ -141,19 +105,6 @@ def compute_gaps(card: dict, base: dict | None) -> list[dict]:
             gaps.append(_gap("speed", name, "status", st, None, 2,
                              "cas tué (mémoire) sous cap — voir "
                              "harness/crash-journal.jsonl"))
-    # --- speed (triées par ratio décroissant) ---
-    speed_gaps = []
-    for name, c in s.get("cases", {}).items():
-        r = c.get("ratio")
-        if c.get("f3_degenerate"):
-            # F3 fast-path FAUX sur ce cas (registre f3-degenerate.json) : le
-            # ratio n'est pas un gap moteur — listé à part dans le scorecard.
-            continue
-        if r is not None and r > 2.0:
-            speed_gaps.append(_gap("speed", name, "ratio", round(r, 4), None,
-                                   3, f"{r:.2f}× plus lent que F3"))
-    speed_gaps.sort(key=lambda x: -x["value"])
-    gaps += speed_gaps
     gaps += _profile_gaps(card)
     # --- régressions vs baseline (>10%) ---
     if base and _comparable(card, base):
@@ -172,7 +123,7 @@ BENCH_REGRESSION = 0.85     # iters/s : plus bas = plus lent
 
 
 def self_speed_ratio(card: dict, base: dict) -> dict:
-    """Vitesse fractall vs baseline SANS F3 : ratio médian par cas
+    """Vitesse fractall vs baseline : ratio médian par cas
     (cur/base, <1 = plus rapide) sur les cas communs mesurés, geomean + pire.
     Même machine ET même tier requis (sinon {}), cf. `_same_machine`."""
     if not (base and _comparable(card, base) and _same_machine(card, base)):
@@ -213,7 +164,7 @@ def _profile_gaps(card: dict) -> list[dict]:
 def _regression_gaps(card: dict, base: dict) -> list[dict]:
     out = []
     if _same_machine(card, base):
-        # --- vitesse intrinsèque par cas (sans F3) ---
+        # --- vitesse par cas ---
         ss = self_speed_ratio(card, base)
         if ss and ss["geomean"] > SELF_GEOMEAN_REGRESSION:
             out.append(_gap("speed", "<self-geomean>", "self_geomean",
@@ -260,19 +211,6 @@ def _regression_gaps(card: dict, base: dict) -> list[dict]:
             if cur and prev and cur < prev * BENCH_REGRESSION:
                 out.append(_gap("bench", key, "iters_per_sec", cur, prev, 3,
                                 f"RÉGRESSION débit {cur/prev:.2f}× vs baseline"))
-    # Régression VITESSE : machine-sensible → seulement si même machine que la
-    # baseline (HARNESS.md « baseline par machine »). Évite la fausse alarme
-    # geomean cross-machine (cf. `_same_machine`).
-    cg = card.get("speed", {}).get("geomean_ratio")
-    bg = base.get("speed", {}).get("geomean_ratio")
-    if cg and bg and cg > bg * 1.10 and _same_machine(card, base):
-        out.append(_gap("speed", "<geomean>", "geomean_ratio", cg, bg, 3,
-                        "RÉGRESSION vs baseline (>10%)"))
-    cpe = card.get("parity", {}).get("n_pixel_equiv")
-    bpe = base.get("parity", {}).get("n_pixel_equiv")
-    if cpe is not None and bpe and cpe < bpe * 0.90:
-        out.append(_gap("parity", "<agg>", "n_pixel_equiv", cpe, bpe, 2,
-                        "RÉGRESSION vs baseline (>10%)"))
     cf = card.get("quality", {}).get("n_fail")
     bf = base.get("quality", {}).get("n_fail")
     if cf is not None and bf is not None and cf > bf:

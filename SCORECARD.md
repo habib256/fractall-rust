@@ -1,48 +1,31 @@
 <!-- généré par scripts/harness.py — ne pas éditer à la main -->
 
-# SCORECARD — fractall vs Fraktaler-3
+# SCORECARD — fractall
 
 - **Date** : 2027-01-01T08:44:39+00:00
 - **Commit** : `ba8567a`  ⚠️ arbre modifié (dirty)
 - **Machine** : Intel(R) Core(TM) i7-10700F CPU @ 2.90GHz · 16 threads · Linux 7.0.0-56-generic
 - **Tier** : quick · 256×256 · quality 96×96 · runs=1 · axes=speed,parity,quality,fuzz,precision,truth,wisdom,types,goldens,profile,bench
-- **F3** : /home/gistarcade/src/fractall-rust/fraktaler-3-3.1/fraktaler-3-3.1.linux
 - **Baseline** : `harness/baseline.json` (cd05f6a · tier standard · 2026-07-12)
 - _baseline présente mais tier différent (standard) — pas de delta._
 
-## Vitesse (ratio fractall/F3, <1 = fractall gagne)
+## Vitesse — temps fractall par cas
 
-_F3 indisponible — timings fractall seuls (voir history JSON)._
-
-| Métrique | Valeur | vs baseline |
-|---|---:|---|
-| geomean ratio | — |  |
-| pire ratio | — | |
-| wins (ratio<1) | 0 | |
-| timeouts | 0 | |
-| cas comparés | 0/10 | |
-
-### Temps fractall par cas (vitesse intrinsèque)
-
-- _pas d'auto-ratio : baseline d'une autre machine._
+- _pas d'auto-ratio : baseline d'un autre tier._
 - temps cumulé : **2.546 s** sur 10 cas mesurés
 
-| Cas | fractall (s) | min (s) | bruit | vs baseline | ratio F3 |
-|---|---:|---:|---:|---:|---:|
-| `test5` | 0.010 | 0.010 | — | — | — |
-| `spiral` | 0.018 | 0.018 | — | — | — |
-| `flake` | 0.065 | 0.065 | — | — | — |
-| `glitch_test_2` | 0.033 | 0.033 | — | — | — |
-| `e50` | 0.116 | 0.116 | — | — | — |
-| `e113` | 0.066 | 0.066 | — | — | — |
-| `e401` | 0.066 | 0.066 | — | — | — |
-| `e1000` | 0.068 | 0.068 | — | — | — |
-| `floral_fantasy` | 0.034 | 0.034 | — | — | — |
-| `dragon` | 2.071 | 2.071 | — | — | — |
-
-## Parité (compare_f3 — Δsmooth-iter vs F3)
-
-_F3 présent mais deps Python EXR absentes (numpy/OpenEXR/Pillow) — axe non exécuté (`harness.py doctor`)._
+| Cas | fractall (s) | min (s) | bruit | vs baseline |
+|---|---:|---:|---:|---:|
+| `test5` | 0.010 | 0.010 | — | — |
+| `spiral` | 0.018 | 0.018 | — | — |
+| `flake` | 0.065 | 0.065 | — | — |
+| `glitch_test_2` | 0.033 | 0.033 | — | — |
+| `e50` | 0.116 | 0.116 | — | — |
+| `e113` | 0.066 | 0.066 | — | — |
+| `e401` | 0.066 | 0.066 | — | — |
+| `e1000` | 0.068 | 0.068 | — | — |
+| `floral_fantasy` | 0.034 | 0.034 | — | — |
+| `dragon` | 2.071 | 2.071 | — | — |
 
 ## Qualité (fractall-quality suite — perturbation vs GMP)
 
@@ -75,7 +58,7 @@ _F3 présent mais deps Python EXR absentes (numpy/OpenEXR/Pillow) — axe non ex
 | `e227` ⚑ | 905 | 3620 | 0 | 0.000 | PASS |
 | `evolution_trees` ⚑ | 906 | 3624 | 0 | 0.000 | PASS |
 
-_⚑ = sentinelle (précision F3 nue : 2-4 % faux avant la marge +64 b)._
+_⚑ = sentinelle (formule de précision sans marge : 2-4 % faux avant la marge +64 b)._
 
 ## Vérité (rendu de production vs tier dd)
 
@@ -217,7 +200,7 @@ _Le juge GMP double sa précision jusqu'à converger, et juge alors tous les pix
 
 - 🟢 VERT
 
-## Profil — où va le temps (sans F3, 1 run par cas)
+## Profil — où va le temps (1 run par cas)
 
 - **répartition cumulée** : orbit 32.4 % · bla 6.9 % · pixels 15.5 % · post 33.8 % · save 0.4 % · other 11.1 % (sur 10 cas, 16 threads)
 - **phase dominante** : other ×7, post ×2, pixels ×1
@@ -251,14 +234,14 @@ _Le juge GMP double sa précision jusqu'à converger, et juge alors tous les pix
 
 ## Tendance (même machine, 6 derniers scores)
 
-| Date (UTC) | Commit | Tier | geomean/F3 | wins | fractall Σs | auto-ratio | parité ok/équiv | Q P/W/F | fuzz P/W/F | goldens | px % | gaps |
-|---|---|---|---:|---:|---:|---:|---|---|---|---|---:|---:|
-| 2026-12-25 22:14 | `9ddefe5` | micro | — | — | — | — | —/— | — | — | — | — | 0 |
-| 2026-12-26 04:31 | `62fc171` | micro | — | 0 | 2.402 | — | —/— | — | — | — | 18.4 | 0 |
-| 2026-12-26 12:28 | `8a420c2` | micro | — | 0 | 2.967 | — | —/— | — | — | — | 18.0 | 2 |
-| 2026-12-26 21:40 | `c3f88b6` | micro | — | 0 | 2.001 | — | —/— | — | — | — | 5.5 | 0 |
-| 2026-12-27 15:21 | `8ecf5a0` | micro | — | 0 | 1.940 | — | —/— | — | — | — | 5.9 | 0 |
-| 2027-01-01 08:44 | `ba8567a` | quick | — | 0 | 2.546 | — | —/— | 17/0/0 | 4/0/0 | 🟢 | 15.5 | 0 |
+| Date (UTC) | Commit | Tier | fractall Σs | auto-ratio | Q P/W/F | fuzz P/W/F | goldens | px % | gaps |
+|---|---|---|---:|---:|---|---|---|---:|---:|
+| 2026-12-25 22:14 | `9ddefe5` | micro | — | — | — | — | — | — | 0 |
+| 2026-12-26 04:31 | `62fc171` | micro | 2.402 | — | — | — | — | 18.4 | 0 |
+| 2026-12-26 12:28 | `8a420c2` | micro | 2.967 | — | — | — | — | 18.0 | 2 |
+| 2026-12-26 21:40 | `c3f88b6` | micro | 2.001 | — | — | — | — | 5.5 | 0 |
+| 2026-12-27 15:21 | `8ecf5a0` | micro | 1.940 | — | — | — | — | 5.9 | 0 |
+| 2027-01-01 08:44 | `ba8567a` | quick | 2.546 | — | 17/0/0 | 4/0/0 | 🟢 | 15.5 | 0 |
 
 _`python3 scripts/harness.py trend` pour l'historique complet (`--case <stem>` pour un cas)._
 

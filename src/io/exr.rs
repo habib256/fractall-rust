@@ -1,7 +1,6 @@
 //! Export EXR raw au format Fraktaler-3 (N + NF channels, IterationsBias=1024).
 //!
-//! Permet la comparaison apples-to-apples avec F3 via `scripts/compare_f3.py`.
-//! Le format imite `fraktaler-3-3.1/src/image_raw.cc` :
+//! Le format imite celui de Fraktaler-3.1 (`image_raw.cc`) :
 //!
 //! - **Channel `N`** (UINT) : `iter + Nbias` si pixel échappé, sinon `0xFFFFFFFF`.
 //! - **Channel `NF`** (FLOAT) : smooth fraction `1 - log(log(|Z|²) / log(ER²)) / log(degree)`
