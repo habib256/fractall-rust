@@ -510,7 +510,7 @@ pub(super) fn work_of(params: &FractalParams, flagged: &[usize], iterations: &[u
 const REFUSED: DirectDdResult = DirectDdResult { iteration: 0, z: Complex64::new(0.0, 0.0), reliable: false };
 
 /// Majorant de `log₂|c|` sur la vue (0 si |c| ≤ 1).
-fn rate_bound(p: &FractalParams) -> f64 {
+pub(crate) fn rate_bound(p: &FractalParams) -> f64 {
     let abs = if p.fractal_type == FractalType::BarnsleyJulia {
         p.seed.re.hypot(p.seed.im)
     } else {
