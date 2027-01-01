@@ -14,7 +14,7 @@ import sys
 import time
 
 from .config import (
-    BENCH, CLI, CRASH_JOURNAL, F3_DEGENERATE, HARD_CRASH_OUTCOMES,
+    BENCH, CLI, CRASH_JOURNAL, HARD_CRASH_OUTCOMES,
     HARNESS_DIR, INFLIGHT, QUARANTINE, REPO, RESOLVED, SLOW_SAFE, TOML_DIR,
     _now_iso, git_sha, mem_total_mb,
 )
@@ -113,15 +113,6 @@ def save_quarantine(d: dict) -> None:
     HARNESS_DIR.mkdir(parents=True, exist_ok=True)
     QUARANTINE.write_text(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
 
-def load_f3_degenerate() -> dict:
-    if not F3_DEGENERATE.exists():
-        return {}
-    try:
-        d = json.loads(F3_DEGENERATE.read_text())
-        return d if isinstance(d, dict) else {}
-    except Exception:
-        return {}
-
 def load_slow_safe() -> dict:
     if not SLOW_SAFE.exists():
         return {}
@@ -134,27 +125,6 @@ def load_slow_safe() -> dict:
 def save_slow_safe(d: dict) -> None:
     HARNESS_DIR.mkdir(parents=True, exist_ok=True)
     SLOW_SAFE.write_text(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
-
-def update_f3_degenerate(parity_cases: dict) -> None:
-    """Réconcilie le registre avec le dernier run parité : ajoute les cas
-    classés `f3_degenerate`, retire ceux re-mesurés `ok` (F3 corrigé/re-testé).
-    Les cas non couverts par ce run restent tels quels."""
-    d = load_f3_degenerate()
-    changed = False
-    for name, c in parity_cases.items():
-        if c.get("status") == "f3_degenerate":
-            if name not in d:
-                d[name] = {"added_utc": _now_iso(),
-                           "note": "F3 uniforme (fast-path faux), fractall "
-                                   "structuré — cf. bench/harness/parity"}
-                changed = True
-        elif c.get("status") == "ok" and name in d:
-            del d[name]
-            changed = True
-    if changed:
-        HARNESS_DIR.mkdir(parents=True, exist_ok=True)
-        F3_DEGENERATE.write_text(
-            json.dumps(d, indent=2, ensure_ascii=False) + "\n")
 
 def load_resolved() -> dict:
     """Tombstones {case: resolved_utc} : cas retirés MANUELLEMENT de la
@@ -220,11 +190,9 @@ def latest_hard_crashes() -> dict:
             continue
         if rec.get("outcome") not in HARD_CRASH_OUTCOMES:
             continue
-        # Seuls les crashs du binaire FRACTALL justifient la quarantaine (elle
-        # protège la machine des sweeps fractall). Un abort/OOM CÔTÉ F3
-        # (phase `speed_f3` — ex. seahorse 1e1392 : F3 sig 6, fractall rend en
-        # 119 s) ne doit PAS exclure le cas ; il apparaît déjà comme
-        # `f3_aborted`/`f3_timeout` dans l'axe vitesse.
+        # Seuls les crashs du binaire FRACTALL justifient la quarantaine. Les
+        # journaux d'avant 2027 contiennent des abandons de Fraktaler-3 (phase
+        # `speed_f3`, axe retiré) : ils n'excluent pas le cas.
         if rec.get("phase") == "speed_f3":
             continue
         case = rec.get("case")
@@ -350,17 +318,15 @@ def install_signal_handlers() -> None:
             pass  # hors thread principal — best effort
 
 def timed_runs(cmd: list[str], env: dict, timeout: float, runs: int,
-               accept_nonzero: bool = False,
                mem_limit_mb: int = 0) -> tuple[str, float | None]:
     """Chronomètre `cmd` `runs` fois. Renvoie (status, médiane|None).
     Enveloppe de `timed_runs_detail` (API historique)."""
-    st, det = timed_runs_detail(cmd, env, timeout, runs, accept_nonzero,
+    st, det = timed_runs_detail(cmd, env, timeout, runs,
                                 mem_limit_mb)
     return st, (det["median"] if det else None)
 
 
 def timed_runs_detail(cmd: list[str], env: dict, timeout: float, runs: int,
-                      accept_nonzero: bool = False,
                       mem_limit_mb: int = 0) -> tuple[str, dict | None]:
     """Chronomètre `cmd` `runs` fois. Renvoie (status, {median, min, max,
     spread, all}|None) — `spread` = (max−min)/median, le bruit de mesure
@@ -368,9 +334,7 @@ def timed_runs_detail(cmd: list[str], env: dict, timeout: float, runs: int,
     régression.
 
     status : ok | timeout | fail | killed_oom | aborted | killed.
-    `accept_nonzero=True` enregistre quand même le temps si le process va au
-    bout avec rc != 0 (cas F3 batch sans EXR : rendu complet mais save_exr
-    no-op → rc != 0). `mem_limit_mb` pose RLIMIT_AS sur l'enfant (garde-fou
+    `mem_limit_mb` pose RLIMIT_AS sur l'enfant (garde-fou
     anti-plantage-OS) ; un runaway est alors tué (rc<0) au lieu de saturer la
     RAM — statut `killed_oom`/`aborted` propagé au caller.
     """
@@ -391,7 +355,7 @@ def timed_runs_detail(cmd: list[str], env: dict, timeout: float, runs: int,
         rc = proc.returncode
         if rc < 0:
             return _classify_rc(rc), None
-        if rc != 0 and not accept_nonzero:
+        if rc != 0:
             return "fail", None
         times.append(time.monotonic() - t0)
     med = statistics.median(times)

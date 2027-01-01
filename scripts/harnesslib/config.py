@@ -35,8 +35,6 @@ SCORECARD = REPO / "SCORECARD.md"
 
 BENCH = REPO / "bench" / "harness"
 
-ADJUDICATIONS = HARNESS_DIR / "adjudications.json"
-
 # Adjudications persistées de l'axe wisdom-optimality : case → tradeoff
 # correction déjà tranché vs GMP (l'alternative rapide rend une AUTRE image mais
 # FAUSSE, le wisdom a raison de router le plus lent-mais-correct). Évite de
@@ -51,7 +49,7 @@ WISDOM_ADJUDICATIONS = HARNESS_DIR / "wisdom-adjudications.json"
 FUZZ_SEED_DEFAULT = 20260714
 
 # Axes de `score`. Défaut : tous, sauf si le tier en fixe une liste (`micro`).
-ALL_AXES = ("speed,parity,quality,fuzz,precision,truth,wisdom,types,"
+ALL_AXES = ("speed,quality,fuzz,precision,truth,wisdom,types,"
             "goldens,profile,bench")
 
 SCHEMA = 2   # 2 (2026-11) : sections profile, bench, speed.self, trend
@@ -77,121 +75,23 @@ QUARANTINE = HARNESS_DIR / "quarantine.json"
 
 RESOLVED = HARNESS_DIR / "resolved.json"
 
-# Cas où F3 rend une image DÉGÉNÉRÉE (fast-path uniforme faux, cf. glitch_test_5)
-# alors que fractall rend la vraie structure. Détecté par l'axe parité
-# (compare_f3 status `f3_degenerate`), persisté ici pour que l'axe VITESSE
-# (qui peut tourner seul) exclue ces cas du geomean et des gaps : comparer un
-# rendu correct à un fast-path faux n'a pas de sens. Auto-entretenu : un run
-# parité qui re-classe le cas `ok` le retire.
-F3_DEGENERATE = HARNESS_DIR / "f3-degenerate.json"
-
 # Cas CORRECTS et memory-safe mais dont le rendu dépasse le budget TEMPS des
 # sweeps (deep-zoom extrême : l'orbite référence GMP single-thread domine —
 # ex. e52465 zoom 1e52465, orbite 639k pas × 174kbit ≈ 660s, pic RSS 237MB,
-# exit 0 ; F3 aussi hors budget). ATTESTÉ PAR L'OPÉRATEUR (mesure : rendu
+# exit 0). ATTESTÉ PAR L'OPÉRATEUR (mesure : rendu
 # complet exit 0 + pic RSS < cap), PAS auto-détecté — un timeout ne rapporte
 # pas de RSS (cf. run_case_measured → peak_rss_kb=None), donc preflight ne peut
 # distinguer « lent-mais-sûr » d'un runaway. But : NE PAS conflater lent-safe
 # avec crash/OOM. Ces cas sont skippés des sweeps time-bounded (comme la
 # quarantaine) MAIS ne produisent PAS de faux gap robustesse-2 (ils rendent
-# juste ; hors enveloppe d'excellence perf ≤1e1000). Miroir de F3_DEGENERATE.
+# juste ; hors enveloppe d'excellence perf ≤1e1000).
 SLOW_SAFE = HARNESS_DIR / "slow-safe.json"
 
 # Issues du journal qui prouvent qu'un cas a fait tomber la machine ou a été tué
 # sous cap : la quarantaine DOIT les couvrir. On EXCLUT `interrupted` (Ctrl-C
-# gracieux), `fail` (rc≠0 bénin — ex. F3 HAVE_EXR=0), `timeout` et `ok`.
+# gracieux), `fail` (rc≠0 bénin), `timeout` et `ok`.
 HARD_CRASH_OUTCOMES = frozenset(
     {"died_uncleanly", "killed_oom", "aborted", "killed"})
-
-def find_f3() -> Path | None:
-    """Localise le binaire Fraktaler-3 — miroir de `compare_f3.find_f3` SANS
-    importer compare_f3 (qui exige numpy + OpenEXR et `sys.exit` sinon) : le
-    harness doit démarrer sur une machine dépourvue des deps EXR (quality,
-    fuzz, goldens, profile, bench restent mesurables). Ordre : env `F3_BIN`,
-    `fraktaler-3-3.1.linux`, `fraktaler-3.linux`, `fraktaler-3.macos`."""
-    d = REPO / "fraktaler-3-3.1"
-    candidates: list[Path] = []
-    env = os.environ.get("F3_BIN")
-    if env:
-        candidates.append(Path(env))
-    candidates += [d / "fraktaler-3-3.1.linux", d / "fraktaler-3.linux",
-                   d / "fraktaler-3.macos"]
-    for c in candidates:
-        if (c.exists() and os.access(c, os.X_OK) and binary_runs_here(c)
-                and not missing_dylibs(c)):
-            return c
-    return None
-
-
-def f3_unlaunchable() -> tuple[Path, list[str]] | None:
-    """Premier binaire F3 du bon format mais NON lançable (dylibs absentes) —
-    pour que `doctor` dise POURQUOI les axes F3 sont éteints."""
-    d = REPO / "fraktaler-3-3.1"
-    for c in (d / "fraktaler-3-3.1.linux", d / "fraktaler-3.linux",
-              d / "fraktaler-3.macos"):
-        if c.exists() and os.access(c, os.X_OK) and binary_runs_here(c):
-            missing = missing_dylibs(c)
-            if missing:
-                return c, missing
-    return None
-
-
-def missing_dylibs(path: Path) -> list[str]:
-    """macOS : dylibs référencées par chemin absolu et ABSENTES du disque
-    (`otool -L`). Un binaire F3 lié à une version Homebrew disparue
-    (`libOpenEXR-3_4.33.dylib`) est « trouvé » mais meurt dans dyld : 10 cas
-    `f3_aborted` et un score sans ratio, sans rien signaler. Les chemins
-    système (`/usr/lib`, `/System`) vivent dans le cache dyld, pas sur disque
-    → ignorés. Ailleurs que macOS : [] (pas de sonde)."""
-    if sys.platform != "darwin":
-        return []
-    try:
-        out = subprocess.check_output(["otool", "-L", str(path)], text=True,
-                                      stderr=subprocess.DEVNULL, timeout=10)
-    except Exception:
-        return []
-    missing = []
-    for line in out.splitlines()[1:]:
-        lib = line.strip().split(" (", 1)[0]
-        if (lib.startswith("/") and not lib.startswith(("/usr/lib/", "/System/"))
-                and not Path(lib).exists()):
-            missing.append(lib)
-    return missing
-
-
-def binary_runs_here(path: Path) -> bool:
-    """Le binaire est-il du bon format pour CET OS ? (le `.macos` versionné est
-    exécutable au sens des droits mais pas lançable sous Linux → l'axe vitesse
-    ne doit pas le « trouver », sinon 10 `fail` silencieux). Décision par
-    magic bytes : ELF sous Linux, Mach-O sous macOS, PE sous Windows."""
-    try:
-        magic = path.open("rb").read(4)
-    except OSError:
-        return False
-    if sys.platform.startswith("linux"):
-        return magic == b"\x7fELF"
-    if sys.platform == "darwin":
-        return magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe",
-                         b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")
-    if sys.platform.startswith("win"):
-        return magic[:2] == b"MZ"
-    return True
-
-
-def load_compare_f3():
-    """Import PARESSEUX de `scripts/compare_f3.py` (numpy + OpenEXR + PIL).
-    Renvoie le module, ou None si ses deps manquent (il `sys.exit` à l'import)
-    — les axes speed/parity se marquent alors `f3_deps_missing` au lieu de
-    tuer tout le harness."""
-    sys.path.insert(0, str(REPO / "scripts"))
-    try:
-        import compare_f3  # noqa: F401
-    except SystemExit:
-        return None
-    except ImportError:
-        return None
-    return compare_f3
-
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()

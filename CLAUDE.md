@@ -1,8 +1,9 @@
 # CLAUDE.md
 
 > Carte rapide du repo pour reprendre une session sans relire tout le code.
-> Référence algorithmique : **Fraktaler-3.1** (`fraktaler-3-3.1/src/`,
-> `fraktaler-3-3.1/fraktaler-3-analysis.md`).
+> Juge de correction : le **GMP** à précision doublée jusqu'à l'accord.
+> Fraktaler-3.1 (F3) n'est que l'origine de techniques portées : ses sources et les mesures
+> qui s'y comparaient sont retirées du dépôt.
 > **Boucle d'auto-amélioration** : protocole dans `HARNESS.md`, outil
 > `scripts/harness.py`, itération via le skill `/improve`, dernier état dans
 > `SCORECARD.md` + `harness/history/`.
@@ -108,10 +109,8 @@ X11/xkbcommon/Wayland/GL par `dlopen` depuis le système.
 
 ## Harness d'auto-amélioration (HARNESS.md)
 
-Axes **contre Fraktaler-3** (exigent F3 + numpy/OpenEXR) : **vitesse-ratio**
-(wall-clock head-to-head, geomean des ratios), **parité** (`compare_f3.py`,
-EXR N0/NF). Axes **intrinsèques** (tournent partout, dont CI/conteneur) :
-**vitesse auto-relative** (temps fractall par cas vs baseline même machine),
+Axes (tournent partout, dont CI/conteneur) :
+**vitesse** (temps fractall par cas vs baseline même machine),
 **qualité** (`fractall-quality` vs ground truth GMP + goldens), **fuzz**
 (sondes pert-vs-GMP), **truth** (rendu de PRODUCTION vs tier dd sur les cas
 du corpus — le seul axe qui juge la sortie par défaut là où elle est
@@ -160,10 +159,8 @@ python3 scripts/test_harness_guard.py            # verrous du harness (CI)
 Sorties : `harness/history/<date>-<sha>.json` (mémoire longue, versionnée),
 `SCORECARD.md` (dernier score + profil + gaps triés), artefacts lourds dans
 `bench/` (gitignoré). Baseline **par machine** (`harness/baselines/<slug>.json`,
-repli `baseline.json`). Binaire F3 : auto-détection
-(`fraktaler-3-3.1/fraktaler-3-3.1.linux` Linux, `.macos` sinon, filtrée par
-format ELF/Mach-O, override `F3_BIN`) — sans F3 le reste tourne. Code :
-`scripts/harnesslib/` (fichiers < 800 lignes ; `harness.py` = enveloppe).
+repli `baseline.json`). Code :
+`scripts/harnesslib/` (`harness.py` = enveloppe).
 Priorités de gap : correction > robustesse > vitesse > qualité. Détail,
 invariants et checklist machine neuve : `HARNESS.md` ; plan des optimisations
 à venir : `TODO.md` G14.
@@ -713,7 +710,7 @@ dont l'orbite ne s'évade pas. Sans K, un minibrot rotated apparaît noir
 ou en bandes diagonales car les pixels échantillonnent à travers les
 branches voisines.
 
-Reste pour la parité/perf F3 (cf. TODO G2/G4) : **auto-firing dd par
+Reste à faire (cf. TODO G2/G4) : **auto-firing dd par
 sensibilité** (l'échelle wisdom est livrée, cf. §Wisdom ci-dessous) et
 **nucleus phase-aware** pour les hybrides. La rotation de vue est gérée au
 pixel→c (CPU + GPU bytecode) ; `Op::Rot` reste un opcode CPU dormant, utile
@@ -767,7 +764,7 @@ B = I car Add terminal), J en FloatExp, critère `|adj(J)·Z|² < r²·det(J)²`
 (≡ critère complexe pour J conforme — [M,M] tronque au MÊME index que [M] ⟹
 **[M,M] e50 == [M] à 0 px**, verrou `hybrid_mm_equals_mandelbrot_deep_f64_
 e50`). Perf e50 : 0.50 → 0.38 s. **Jalon 5e — parité vs F3 NATIF** : light-toml
-`phases = "…"` (loader CLI + `compare_f3.py` → blocs `[[formula]]` F3) ; cas
+`phases = "…"` (loader CLI) ; cas
 corpus `hybrid_mbs_smooth_e8` (f64-std, Δmean 0.0026) et `hybrid_mbs_smooth_
 e13` (**perturbation multi-phase : Δ = 0.0000 PIXEL-IDENTIQUE à F3**) — juge
 externe du stack G4. ⚠️ Les zones speckle hybrides BS-famille sont
@@ -795,8 +792,7 @@ F3 (`add sqr mul store absx absy negx negy rot{DEG}`, `add` termine une
 phase, need_store mirroré, cos/sin **f32** parité F3) → champ
 `params.hybrid_opcodes` (prioritaire sur `hybrid_phases`, PNG-roundtrip).
 Entrées : CLI `--opcodes "sqr rot{30} add"`, blocs `[[formula]]` F3 natifs
-dans les TOML (structurés abs/neg/power + `opcodes`), clé légère `opcodes`
-(compare_f3.py). ⚠️ Prédicat UNIQUE `params.is_hybrid_formula()` (types.rs)
+dans les TOML (structurés abs/neg/power + `opcodes`), clé légère `opcodes`. ⚠️ Prédicat UNIQUE `params.is_hybrid_formula()` (types.rs)
 = hybride OU opcodes — TOUT gate z²+c hardcodé doit l'utiliser (une formule
 opcodes MÊME mono-phase n'est pas z²+c). Verrous : grille GMP-cyclant rot30
 160/160 exact (+ garde anti-vacuité spread) + juge F3 natif
@@ -1744,18 +1740,3 @@ défaut 256×256. La suite peut prendre plusieurs minutes au-delà de 1e15.
 3. Pour chaque FAIL, lire `report.md` + top 10 divergents.
 4. Localiser via coordonnées pixel ↔ modules `bla/delta/nonconformal/orbit`.
 5. Patcher, relancer, vérifier l'amélioration.
-
-## Référence Fraktaler-3.1
-
-Source de vérité algorithmique. Sources versionnées dans
-`fraktaler-3-3.1/src/`. Analyse complète dans `fraktaler-3-3.1/fraktaler-3-analysis.md` ;
-roadmap parité + perf dans `TODO.md` (goals G1/G2).
-
-Fichiers F3 clés à consulter :
-- `hybrid.h` / `hybrid.cc` — hybrid_period (atom-domain), hybrid_center
-  (Newton), hybrid_size (matrice K), hybrid_render, opcodes
-- `bla.h` / `bla.cc` — blaR2 multi-niveaux, merge F3, dual-number BLA
-- `engine.cc` — pipeline complet newton_thread + render_thread
-- `floatexp.h` / `softfloat.h` / `float128.h` — hiérarchie de types
-- `wisdom.cc` / `wisdom.h` — sélection auto de précision (TOML persistant)
-- `dual.h` — propagation Jacobienne par dual-numbers

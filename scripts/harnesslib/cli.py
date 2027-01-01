@@ -6,7 +6,7 @@ import argparse
 
 from .commands import (
     cmd_render,
-    cmd_adjudicate, cmd_baseline, cmd_gaps, cmd_journal, cmd_levers,
+    cmd_baseline, cmd_gaps, cmd_journal, cmd_levers,
     cmd_score,
 )
 from .ab import cmd_ab
@@ -18,16 +18,13 @@ from .guard import clear_inflight_after_harness_error, install_signal_handlers
 from .wisdom_opt import cmd_wisdom_opt
 from .axes_types import cmd_types_scout
 
-USAGE = """Scorecard orchestrator — mesure fractall vs Fraktaler-3 (protocole HARNESS.md).
+USAGE = """Scorecard orchestrator — mesure le moteur fractall (protocole HARNESS.md).
 
 Produit `harness/history/<UTC>-<sha>.json` + `SCORECARD.md` (gaps triés).
-Axes : speed (ratio wall-clock vs F3), parity (compare_f3.py), quality
+Axes : speed (temps mur vs baseline de la machine), quality
 (fractall-quality suite vs GMP), fuzz (sondes pert vs GMP), precision, truth,
 wisdom (regret des décisions automatiques + itérations auto), goldens, profile,
 bench. `levers` : où gagner quand aucun gap ne le dit.
-
-F3 auto-détecté (F3_BIN sinon fraktaler-3-3.1/) ; sans lui speed/parity sont
-`f3_unavailable` et le reste tourne. Sans numpy/OpenEXR : `f3_deps_missing`.
 """
 
 
@@ -51,9 +48,6 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--fuzz-seed", type=int, default=FUZZ_SEED_DEFAULT,
                     help="seed des sondes fuzz (défaut committé ; le faire "
                          "tourner au rebaseline)")
-    sc.add_argument("--parity-iterations", type=int, default=0,
-                    help="plafond d'itérations COMMUN fractall/F3 pour l'axe "
-                         "parity (0 = natif ; utile en tier full)")
     sc.add_argument("--no-rebuild", action="store_true")
     sc.add_argument("--cases", default=None,
                     help="liste CSV de stems (override du tier)")
@@ -144,15 +138,6 @@ def build_parser() -> argparse.ArgumentParser:
                     help="écrire le repli historique harness/baseline.json")
     bl.set_defaults(func=cmd_baseline)
 
-    aj = sub.add_parser("adjudicate",
-                        help="Arbitre 3-voies fractall/F3/GMP d'un cas parité "
-                             "et persiste le verdict (fin du re-litige).")
-    aj.add_argument("cases", nargs="+", help="stems toml/ à adjuger")
-    aj.add_argument("--size", type=int, default=96,
-                    help="résolution (GMP per-pixel ~1µs/iter — petit sur "
-                         "les cas profonds)")
-    aj.set_defaults(func=cmd_adjudicate)
-
     gp = sub.add_parser("gaps", help="Ré-affiche les gaps du dernier history.")
     gp.set_defaults(func=cmd_gaps)
 
@@ -215,7 +200,7 @@ def build_parser() -> argparse.ArgumentParser:
                     default=None)
     tr.add_argument("--all-machines", action="store_true")
     tr.add_argument("--case", default=None,
-                    help="stem : temps/ratio/ns-iter de CE cas au fil des scores")
+                    help="stem : temps/ns-iter de CE cas au fil des scores")
     tr.add_argument("--bench", action="store_true",
                     help="débits --wisdom-bench par technique")
     tr.add_argument("--out", default=None, help="écrire le markdown ici")

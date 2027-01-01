@@ -124,38 +124,22 @@ def run():
 
 
 def run_regression_gates():
-    """Verrou (2026-07-11) : la régression geomean VITESSE ne se déclenche que
-    sur la MÊME machine que la baseline (HARNESS.md « baseline par machine »).
-    Une baseline d'une autre machine (≠ cpu/nproc) NE DOIT PAS flagger une fausse
-    régression de vitesse ; les régressions de CORRECTION (quality FAIL) restent
-    machine-indépendantes."""
-    def _card(cpu, nproc, geomean, n_fail=0):
+    """Verrou (2026-07-11) : les régressions de CORRECTION (quality FAIL) sont
+    machine-indépendantes (la vitesse, elle, ne se compare que sur la même
+    machine : `run_self_speed_gates`)."""
+    def _card(cpu, nproc, n_fail=0):
         return {
             "meta": {"tier": "quick", "machine": {"cpu": cpu, "nproc": nproc}},
-            "speed": {"geomean_ratio": geomean},
+            "speed": {"cases": {}},
             "quality": {"n_fail": n_fail, "fail_presets": [], "warn_presets": []},
-            "parity": {"cases": {}},
             "goldens": {"passed": True},
         }
 
     i7 = ("Intel i7-10700F", 16)
     xeon = ("Intel Xeon", 4)
 
-    # (a) Même machine, geomean dégradé >10 % → régression flaggée.
-    base = _card(*i7, 0.32)
-    card = _card(*i7, 0.40)  # +25 %
-    gaps = gaps_mod.compute_gaps(card, base)
-    _check(any(g["axis"] == "speed" and g["case"] == "<geomean>" for g in gaps),
-           "geomean régresse sur MÊME machine → flaggé")
-
-    # (b) Machine différente, geomean « pire » → PAS de fausse alarme vitesse.
-    card_x = _card(*xeon, 0.63)  # 0.63 > 0.32*1.1 mais autre machine
-    gaps_x = gaps_mod.compute_gaps(card_x, base)
-    _check(not any(g["axis"] == "speed" and g["case"] == "<geomean>" for g in gaps_x),
-           "geomean cross-machine → PAS de fausse régression vitesse")
-
-    # (c) Correction (quality FAIL) reste machine-indépendante.
-    card_xf = _card(*xeon, 0.30, n_fail=2)
+    base = _card(*i7)
+    card_xf = _card(*xeon, n_fail=2)
     gaps_xf = gaps_mod.compute_gaps(card_xf, base)
     _check(any(g["axis"] == "quality" and "n_fail" in str(g.get("metric"))
                for g in gaps_xf),
@@ -242,15 +226,15 @@ def run_profile_parsing():
 
 
 def run_self_speed_gates():
-    """Verrou vitesse INTRINSÈQUE (sans F3) : régression par cas détectée sur la
+    """Verrou vitesse INTRINSÈQUE : régression par cas détectée sur la
     même machine, jamais cross-machine, jamais sous le plancher de bruit."""
     def _card(cpu, nproc, cases, profile=None, bench=None):
         return {
             "meta": {"tier": "quick", "machine": {"cpu": cpu, "nproc": nproc},
                      "git_sha": "abc"},
-            "speed": {"geomean_ratio": None, "cases": cases},
+            "speed": {"cases": cases},
             "quality": {"n_fail": 0, "fail_presets": [], "warn_presets": []},
-            "parity": {"cases": {}}, "goldens": {"passed": True},
+            "goldens": {"passed": True},
             "profile": {"cases": profile or {}}, "bench": {"entries": bench or {}},
         }
     i7 = ("i7", 16)

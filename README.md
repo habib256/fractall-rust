@@ -186,7 +186,7 @@ cargo test --release --lib
 # Pixel-exact golden image tests (regression guard for the render pipeline)
 cargo test --release --test golden_images
 
-# Self-improvement harness: speed / parity vs Fraktaler-3, quality vs GMP,
+# Self-improvement harness: speed vs this machine's baseline, quality vs GMP,
 # fuzz, goldens, per-phase profile, per-technique throughput (see HARNESS.md)
 python3 scripts/harness.py doctor            # what can be measured on this machine
 python3 scripts/harness.py score --tier quick
@@ -364,8 +364,8 @@ fractall-cli --wisdom-bench
 
 ### Roadmap toward excellence
 
-The deep-zoom corpus (`toml/*.toml`, 84 configs) is the Fraktaler-3 parity
-yardstick. The full roadmap — with measurable "definition of excellence" and
+The deep-zoom corpus (`toml/*.toml`, 84 configs) is the speed and
+correctness yardstick. The full roadmap — with measurable "definition of excellence" and
 per-goal acceptance criteria — lives in `TODO.md`.
 
 **Deep-zoom performance: solved.** Escape-time deep centers used to fall back to
@@ -376,9 +376,8 @@ on the fast perturbation path. Result: **e50 1e50 544 s → 1.6 s, e1000 742 s �
 
 Open frontier:
 
-1. **Visual F3 parity** across the whole corpus — a full re-sweep now that every
-   case renders fast (the 36 ex-"perf-bound" cases are tractable), to confirm
-   per-case parity and classify any residual edge-of-chaos divergences.
+1. **Correctness against GMP** across the whole corpus, including the
+   edge-of-chaos views that need the longest precisions.
 
 Already landed: the unified bytecode engine, perturbation + `mat2` BLA + F3
 rebasing (incl. rebase-at-end for escape-time references), a single CPU render
@@ -397,7 +396,7 @@ MIT.
 
 ## Acknowledgments
 
-- Inspired by [XaoS](https://xaos-project.github.io/), [Kalles Fraktaler](https://mathr.co.uk/kf/kf.html) and [Fraktaler-3](https://fraktaler.mathr.co.uk/) (the latter is the algorithmic reference for the deep-zoom engine — see `docs/fraktaler-3-analysis.md`)
+- Inspired by [XaoS](https://xaos-project.github.io/), [Kalles Fraktaler](https://mathr.co.uk/kf/kf.html) and [Fraktaler-3](https://fraktaler.mathr.co.uk/) (the latter is the origin of several deep-zoom techniques)
 - Color palettes from [rust-fractal-core](https://github.com/rust-fractal/rust-fractal-core) (Blues, Coffee, Classic, Dimensions, Earth, FireIce, Habs, Jays, LightYears, Slice, Stardust, Strobe, SynthRed, SynthBlue)
 - Perturbation algorithms based on research by K. I. Martin and Claude Heiland-Allen
 - Built with [egui](https://github.com/emilk/egui), [wgpu](https://wgpu.rs/) and [rug](https://docs.rs/rug/)

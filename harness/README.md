@@ -5,12 +5,10 @@ Protocole : `../HARNESS.md`. Outil : `../scripts/harness.py` (package
 
 | Fichier | Versionné | Rôle | Écrit par |
 |---|---|---|---|
-| `history/<UTC>-<sha>.json` | oui | scorecard complet (mémoire longue ; schéma 1 = axes speed/parity/quality/fuzz/goldens, schéma 2 (2026-11) + `profile`, `bench`, `speed_self`) | `harness.py score` |
+| `history/<UTC>-<sha>.json` | oui | scorecard complet (mémoire longue ; schéma 1 = axes speed/quality/fuzz/goldens, schéma 2 (2026-11) + `profile`, `bench`, `speed_self` ; les scores d'avant 2027 portent aussi les mesures contre Fraktaler-3, axe retiré) | `harness.py score` |
 | `baselines/<machine>.json` | oui | référence **par machine** (slug cpu+threads) — lue en priorité par `score`/`render`/`doctor` | `harness.py baseline` |
 | `baseline.json` | oui | repli historique (machine de dev i7) quand la machine n'a pas sa baseline | `harness.py baseline --legacy` |
-| `adjudications.json` | oui | verdicts 3-voies fractall/F3/GMP par cas parité (`f3_wrong` déclasse le gap) | `harness.py adjudicate` |
 | `wisdom-adjudications.json` | oui | tradeoffs correction tranchés de l'axe wisdom-optimality (évite le re-litige tant que le régime est stable) | manuel, après vérification GMP |
-| `f3-degenerate.json` | oui | cas où F3 rend un fast-path uniforme FAUX → exclus du geomean vitesse | axe parité (auto-entretenu) |
 | `quarantine.json` | oui | cas exclus des sweeps (crash/OOM prouvé) — gap robustesse sév. 2 | `preflight`, `score`, réconciliation journal, `quarantine add` |
 | `resolved.json` | oui | tombstones : cas sortis de quarantaine après fix VÉRIFIÉ (non re-quarantainés sauf incident postérieur) | `quarantine remove` |
 | `slow-safe.json` | oui | cas corrects + memory-safe mais hors budget temps (skip SANS gap) — attesté par l'opérateur après mesure | `slow-safe add` |

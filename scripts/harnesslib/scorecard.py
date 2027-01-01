@@ -26,7 +26,7 @@ def build_scorecard_md(card: dict, base: dict | None) -> str:
     m = card["meta"]
     comparable = bool(base and _comparable(card, base))
     b = base if comparable else None
-    L = [MARKER, "", "# SCORECARD — fractall vs Fraktaler-3", ""]
+    L = [MARKER, "", "# SCORECARD — fractall", ""]
     L.append(f"- **Date** : {m['date_utc']}")
     L.append(f"- **Commit** : `{m['git_sha']}`"
              + ("  ⚠️ arbre modifié (dirty)" if m["git_dirty"] else ""))
@@ -37,7 +37,6 @@ def build_scorecard_md(card: dict, base: dict | None) -> str:
     qual_note = "" if (qw, qh) == (m["width"], m["height"]) else f" · quality {qw}×{qh}"
     L.append(f"- **Tier** : {m['tier']} · {m['width']}×{m['height']}{qual_note} · "
              f"runs={m['runs']} · axes={','.join(m['axes'])}")
-    L.append(f"- **F3** : {m['f3_bin'] or '— (indisponible)'}")
     if base:
         bmeta = base.get("meta", {})
         L.append(f"- **Baseline** : `{base.get('_file') or m.get('baseline_file') or 'harness/baseline.json'}` "
@@ -52,10 +51,7 @@ def build_scorecard_md(card: dict, base: dict | None) -> str:
     # Speed
     s = card.get("speed")
     if s and s.get("status") != "skipped":
-        L += ["## Vitesse (ratio fractall/F3, <1 = fractall gagne)", ""]
-        if s.get("status") in ("f3_unavailable", "f3_deps_missing"):
-            L.append("_F3 indisponible — timings fractall seuls "
-                     "(voir history JSON)._\n")
+        L += ["## Vitesse — temps fractall par cas", ""]
         # Delta vitesse : seulement si même machine (ratios machine-sensibles,
         # cf. `_same_machine`). Sur une autre machine, on n'affiche pas de delta
         # trompeur (ni fausse alarme geomean côté gaps).
@@ -63,87 +59,39 @@ def build_scorecard_md(card: dict, base: dict | None) -> str:
         bs = (b or {}).get("speed", {}) if speed_comparable else {}
         if b and not speed_comparable:
             L.append("_baseline d'une autre machine — pas de delta vitesse "
-                     "(ratios machine-sensibles ; correction comparée ci-dessous)._\n")
-        L.append("| Métrique | Valeur | vs baseline |")
-        L.append("|---|---:|---|")
-        L.append(f"| geomean ratio | {_fmt(s.get('geomean_ratio'))} | "
-                 f"{_delta(s.get('geomean_ratio'), bs.get('geomean_ratio'))} |")
-        wr = s.get("worst_ratio")
-        worst_txt = f"{_fmt(wr['ratio'])} ({wr['case']})" if wr else "—"
-        L.append(f"| pire ratio | {worst_txt} | |")
-        L.append(f"| wins (ratio<1) | {len(s.get('wins', []))} | |")
-        L.append(f"| timeouts | {len(s.get('timeouts', []))} | |")
-        L.append(f"| cas comparés | {s.get('n_compared', 0)}/"
-                 f"{s.get('n_cases', 0)} | |")
-        excl = s.get("excluded_f3_degenerate") or []
-        if excl:
-            names = ", ".join(
-                f"{n} ({_fmt(s['cases'][n].get('ratio'))})" for n in excl)
-            L.append(f"| exclus (F3-dégénéré, ratio sans objet) | {names} | |")
+                     "(correction comparée ci-dessous)._\n")
         slow = s.get("excluded_slow_safe") or []
         if slow:
-            L.append(f"| exclus (slow-safe, correct hors budget temps) | "
-                     f"{', '.join(slow)} | |")
-        L.append("")
-        # Vitesse INTRINSÈQUE (sans F3) : temps fractall par cas, comparés à
-        # la baseline même machine/tier (régression détectable sans F3).
+            L.append(f"- exclus (slow-safe, corrects mais hors budget temps) : "
+                     f"{', '.join(slow)}")
         ss = card.get("speed_self") or {}
-        L += ["### Temps fractall par cas (vitesse intrinsèque)", ""]
         if ss:
             w = ss.get("worst") or {}
             L.append(f"- **auto-ratio vs baseline `{ss.get('baseline_sha')}`** "
                      f"(même machine, geomean cur/base sur {ss.get('n')} cas, "
                      f"<1 = plus rapide) : **{_fmt(ss.get('geomean'))}** · pire "
                      f"{_fmt(w.get('ratio'))} ({w.get('case')})")
-        elif base and not speed_comparable:
-            L.append("- _pas d'auto-ratio : baseline d'une autre machine._")
         elif base and not comparable:
             L.append("- _pas d'auto-ratio : baseline d'un autre tier._")
+        elif base and not speed_comparable:
+            L.append("- _pas d'auto-ratio : baseline d'une autre machine._")
         L.append(f"- temps cumulé : **{_fmt(s.get('fractall_total_s'))} s** "
                  f"sur {s.get('n_measured', 0)} cas mesurés")
         L.append("")
-        L.append("| Cas | fractall (s) | min (s) | bruit | vs baseline | ratio F3 |")
-        L.append("|---|---:|---:|---:|---:|---:|")
+        L.append("| Cas | fractall (s) | min (s) | bruit | vs baseline |")
+        L.append("|---|---:|---:|---:|---:|")
         bcases = (bs.get("cases") or {}) if speed_comparable else {}
         for name, c in s.get("cases", {}).items():
             fs = c.get("fractall_s")
             if fs is None:
-                L.append(f"| `{name}` | — ({c.get('status')}) | | | | |")
+                L.append(f"| `{name}` | — ({c.get('status')}) | | | |")
                 continue
             prev = (bcases.get(name) or {}).get("fractall_s")
             vsb = f"{fs / prev:.2f}×" if prev else "—"
             sp = c.get("fractall_s_spread")
             L.append(f"| `{name}` | {fs:.3f} | {_fmt(c.get('fractall_s_min'))} | "
-                     f"{(f'{100*sp:.0f} %' if sp is not None else '—')} | {vsb} | "
-                     f"{_fmt(c.get('ratio'))} |")
+                     f"{(f'{100*sp:.0f} %' if sp is not None else '—')} | {vsb} |")
         L.append("")
-
-    # Parity
-    p = card.get("parity")
-    if p and p.get("status") != "skipped":
-        L += ["## Parité (compare_f3 — Δsmooth-iter vs F3)", ""]
-        if p.get("status") == "f3_unavailable":
-            L.append("_F3 indisponible — axe non exécuté._\n")
-        elif p.get("status") == "f3_deps_missing":
-            L.append("_F3 présent mais deps Python EXR absentes (numpy/"
-                     "OpenEXR/Pillow) — axe non exécuté (`harness.py doctor`)._\n")
-        elif p.get("status") == "f3_no_exr":
-            L.append("_F3 build Linux sans support EXR (HAVE_EXR=0) — parité "
-                     "impossible tant que F3 n'est pas rebuilé avec OpenEXR._\n")
-        else:
-            bp = (b or {}).get("parity", {})
-            L.append("| Métrique | Valeur | vs baseline |")
-            L.append("|---|---:|---|")
-            for key, label, better in [
-                ("n_ok", "n_ok", "higher"),
-                ("n_pixel_equiv", "pixel-équivalents (<0.01%)", "higher"),
-                ("n_fail", "échecs", "lower"),
-                ("n_timeout", "timeouts", "lower"),
-                ("n_f3_degenerate", "F3-dégénéré (win fractall)", "higher"),
-            ]:
-                L.append(f"| {label} | {p.get(key, 0)} | "
-                         f"{_delta(p.get(key), bp.get(key), better)} |")
-            L.append("")
 
     # Quality
     q = card.get("quality")
@@ -205,7 +153,7 @@ def build_scorecard_md(card: dict, base: dict | None) -> str:
                 tag = " ⚑" if c.get("sentinel") else ""
                 L.append(f"| `{name}`{tag} | {c['prec']} | {c['judge_prec']} | "
                          f"{c['diff_px']} | {100 * c['frac']:.3f} | {c['verdict']} |")
-            L.append("\n_⚑ = sentinelle (précision F3 nue : 2-4 % faux avant la marge +64 b)._\n")
+            L.append("\n_⚑ = sentinelle (formule de précision sans marge : 2-4 % faux avant la marge +64 b)._\n")
 
     # Vérité : production vs tier dd
     tc = card.get("truth")
@@ -254,7 +202,7 @@ def build_scorecard_md(card: dict, base: dict | None) -> str:
     # Profil : où va le temps
     pr = card.get("profile")
     if pr and pr.get("status") != "skipped":
-        L += ["## Profil — où va le temps (sans F3, 1 run par cas)", ""]
+        L += ["## Profil — où va le temps (1 run par cas)", ""]
         if pr.get("status") != "ok":
             L.append(f"_axe indisponible : {pr.get('status')}._\n")
         else:
@@ -328,17 +276,6 @@ def build_scorecard_md(card: dict, base: dict | None) -> str:
                  "(`--case <stem>` pour un cas)._")
         L.append("")
 
-    # beyond_f3
-    bf = card.get("beyond_f3", {})
-    if bf.get("speed_wins") or bf.get("correctness_wins"):
-        L += ["## Au-delà de F3", ""]
-        if bf.get("speed_wins"):
-            L.append(f"- **speed_wins** : {', '.join(bf['speed_wins'])}")
-        if bf.get("correctness_wins"):
-            L.append(f"- **correctness_wins** (F3 dégénéré rendu par "
-                     f"fractall) : {', '.join(bf['correctness_wins'])}")
-        L.append("")
-
     # Leviers : où gagner, même sans gap
     L += levers_md(card.get("levers") or compute_levers(card))
 
@@ -394,19 +331,15 @@ def load_history(same_machine_as: dict | None = None,
 def trend_row(c: dict) -> dict:
     """Ligne de tendance (métriques clés) d'une carte — tolère le schéma 1."""
     m = c.get("meta", {})
-    s, p, q = c.get("speed", {}) or {}, c.get("parity", {}) or {}, c.get("quality", {}) or {}
+    s, q = c.get("speed", {}) or {}, c.get("quality", {}) or {}
     f, g = c.get("fuzz", {}) or {}, c.get("goldens", {}) or {}
     prof = c.get("profile", {}) or {}
     share = prof.get("cumulative_share_pct") or {}
     return {
         "date": m.get("date_utc", "?")[:16].replace("T", " "),
         "sha": m.get("git_sha", "?"), "tier": m.get("tier", "?"),
-        "geomean": s.get("geomean_ratio"),
-        "wins": len(s.get("wins", []) or []) if s.get("cases") else None,
         "fractall_total_s": s.get("fractall_total_s"),
         "self_geomean": (c.get("speed_self") or {}).get("geomean"),
-        "parity_ok": p.get("n_ok") if p.get("cases") else None,
-        "parity_equiv": p.get("n_pixel_equiv") if p.get("cases") else None,
         "q": (q.get("n_pass"), q.get("n_warn"), q.get("n_fail")) if q.get("presets") else None,
         "fuzz": (f.get("n_pass"), f.get("n_warn"), f.get("n_fail")) if f.get("cases") else None,
         "goldens": g.get("passed"),
@@ -420,17 +353,14 @@ def _pwf(v):
 
 
 def trend_table(cards: list[dict]) -> list[str]:
-    L = ["| Date (UTC) | Commit | Tier | geomean/F3 | wins | fractall Σs | "
-         "auto-ratio | parité ok/équiv | Q P/W/F | fuzz P/W/F | goldens | "
+    L = ["| Date (UTC) | Commit | Tier | fractall Σs | "
+         "auto-ratio | Q P/W/F | fuzz P/W/F | goldens | "
          "px % | gaps |",
-         "|---|---|---|---:|---:|---:|---:|---|---|---|---|---:|---:|"]
+         "|---|---|---|---:|---:|---|---|---|---:|---:|"]
     for c in cards:
         r = trend_row(c)
         L.append(f"| {r['date']} | `{r['sha']}` | {r['tier']} | "
-                 f"{_fmt(r['geomean'])} | {r['wins'] if r['wins'] is not None else '—'} | "
                  f"{_fmt(r['fractall_total_s'])} | {_fmt(r['self_geomean'])} | "
-                 f"{r['parity_ok'] if r['parity_ok'] is not None else '—'}/"
-                 f"{r['parity_equiv'] if r['parity_equiv'] is not None else '—'} | "
                  f"{_pwf(r['q'])} | {_pwf(r['fuzz'])} | "
                  f"{'🟢' if r['goldens'] else ('🔴' if r['goldens'] is False else '—')} | "
                  f"{r['pixels_share'] if r['pixels_share'] is not None else '—'} | "

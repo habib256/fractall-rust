@@ -3,7 +3,7 @@
 Pourquoi : la suite quality juge la perturbation contre un rendu GMP calculé
 avec la MÊME formule de précision — elle ne peut pas voir une précision
 d'orbite insuffisante. Le 2026-11-05, ce juge a trouvé en une passe 2-4 % de
-pixels FAUX sur golden_spider / e227 / evolution_trees à la précision F3 nue
+pixels FAUX sur golden_spider / e227 / evolution_trees sans marge de précision
 (corrigé par `ORBIT_PRECISION_MARGIN_BITS` = +64 b).
 
 Méthode, par cas : rendu de production → `.fmap` ; rendu juge avec
@@ -28,7 +28,7 @@ from pathlib import Path
 from .config import BENCH, CLI, TOML_DIR, cargo_build
 from .guard import _classify_rc, _rlimit_preexec, journal_begin, journal_end
 
-# Cas SENTINELLES : scènes où la précision F3 nue laissait 2-4 % de pixels
+# Cas SENTINELLES : scènes où la formule de précision sans marge laissait 2-4 % de pixels
 # faux (2026-11-05). Toujours mesurées en plus des cas du tier.
 SENTINEL_CASES = ["golden_spider", "e227", "evolution_trees"]
 JUDGE_FACTOR = 4

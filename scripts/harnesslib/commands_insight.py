@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .config import (
     CLI, CRASH_JOURNAL, HISTORY_DIR, INFLIGHT, QUALITY, REPO,
-    baseline_path_for, f3_unlaunchable, find_f3, git_dirty, git_sha, load_baseline, machine_info,
+    baseline_path_for, git_dirty, git_sha, load_baseline, machine_info,
     mem_total_mb,
 )
 from .gaps import _same_machine
@@ -65,24 +65,6 @@ def doctor_report() -> dict:
         checks.append((OK if path.exists() else WARN, label,
                        str(path.relative_to(REPO)) if path.exists()
                        else "non bâti — `cargo build --release` (score le fait sauf --no-rebuild)"))
-    f3 = find_f3()
-    broken = None if f3 else f3_unlaunchable()
-    if broken:
-        f3_detail = (f"{broken[0].name} présent mais NON lançable — "
-                     f"{len(broken[1])} dylib(s) absente(s) (ex. "
-                     f"{Path(broken[1][0]).name}) → axes speed(ratio)/parity "
-                     "éteints ; `brew install openexr imath` ou rebâtir F3")
-    else:
-        f3_detail = ("absent → axes speed(ratio)/parity éteints ; "
-                     "build : bash scripts/build_f3_linux.sh (ou F3_BIN=…)")
-    checks.append((OK if f3 else WARN, "Fraktaler-3",
-                   str(f3) if f3 else f3_detail))
-    deps = {m: _importable(m) for m in ("numpy", "OpenEXR", "PIL")}
-    missing = [m for m, ok in deps.items() if not ok]
-    checks.append((OK if not missing else WARN, "deps Python EXR (parité)",
-                   "numpy, OpenEXR, Pillow OK" if not missing
-                   else f"manquent : {', '.join(missing)} → "
-                        f"pip3 install numpy OpenEXR Pillow (axe parity + adjudicate)"))
     checks.append((OK if _importable("mpmath") else INFO, "mpmath",
                    "OK (independent_probe.py)" if _importable("mpmath")
                    else "absent — optionnel (scripts/independent_probe.py)"))
@@ -124,9 +106,7 @@ def doctor_report() -> dict:
                    f"{n_inc} incident(s) · {len(q)} en quarantaine "
                    f"{sorted(q) if q else ''} · {len(ss)} slow-safe {sorted(ss) if ss else ''}"))
     axes = {
-        "speed (ratio F3)": bool(f3) and not missing,
-        "speed (intrinsèque)": CLI.exists() or bool(cargo),
-        "parity": bool(f3) and not missing,
+        "speed": CLI.exists() or bool(cargo),
         "quality": QUALITY.exists() or bool(cargo),
         "fuzz": QUALITY.exists() or bool(cargo),
         "goldens": bool(cargo),
@@ -134,15 +114,6 @@ def doctor_report() -> dict:
         "bench": (CLI.exists() or bool(cargo)) and py_ok,
     }
     rec = ["python3 scripts/harness.py score --tier quick"]
-    if not f3:
-        rec.append(("brew install openexr imath       # dylibs du F3 macOS versionné"
-                    if broken else
-                    "cd fraktaler-3-3.1 && make SYSTEM=macos-batch"
-                    if sys.platform == "darwin" else
-                    "bash scripts/build_f3_linux.sh")
-                   + "      # rallume speed-ratio + parity")
-    if missing:
-        rec.append("pip3 install numpy OpenEXR Pillow   # parité + adjudicate")
     if not base or not _same_machine({"meta": {"machine": mi}}, base):
         rec.append("python3 scripts/harness.py baseline  # après le 1er score sur CETTE machine")
     return {"checks": checks, "axes": axes, "recommended": rec,
@@ -175,11 +146,11 @@ def cmd_trend(args) -> None:
          + (f", tier {args.tier}" if args.tier else ""), ""]
     if args.case:
         n = args.case
-        L.append(f"Cas `{n}` : temps fractall / F3 / ratio / boucle pixel")
+        L.append(f"Cas `{n}` : temps fractall / boucle pixel")
         L.append("")
-        L.append("| Date (UTC) | Commit | Tier | fractall (s) | F3 (s) | ratio | "
+        L.append("| Date (UTC) | Commit | Tier | fractall (s) | "
                  "ns/iter | path | orbite % | pixels % |")
-        L.append("|---|---|---|---:|---:|---:|---:|---|---:|---:|")
+        L.append("|---|---|---|---:|---:|---|---:|---:|")
         for c in cards:
             m = c["meta"]
             s = (c.get("speed", {}).get("cases", {}) or {}).get(n) or {}
@@ -189,8 +160,7 @@ def cmd_trend(args) -> None:
                 continue
             L.append(f"| {m.get('date_utc', '?')[:16].replace('T', ' ')} | "
                      f"`{m.get('git_sha')}` | {m.get('tier')} | "
-                     f"{_fmt(s.get('fractall_s'))} | {_fmt(s.get('f3_s'))} | "
-                     f"{_fmt(s.get('ratio'))} | {_fmt(pcase.get('ns_per_iter'))} | "
+                     f"{_fmt(s.get('fractall_s'))} | {_fmt(pcase.get('ns_per_iter'))} | "
                      f"{pcase.get('path') or '—'} | {sh.get('orbit', '—')} | "
                      f"{sh.get('pixels', '—')} |")
     elif args.bench:

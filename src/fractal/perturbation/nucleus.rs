@@ -1,5 +1,5 @@
 //! Nucleus finder pour Mandelbrot (port fidèle de Fraktaler-3.1
-//! `hybrid_period` + `hybrid_center`, cf. `fraktaler-3-3.1/src/hybrid.cc:417`).
+//! `hybrid_period` + `hybrid_center`, cf. `Fraktaler-3.1 hybrid.cc:417`).
 //!
 //! À deep zoom, l'utilisateur cible un point near-minibrot dont l'orbite
 //! escape avant `iteration_max`. La perturbation tronque alors l'orbite
@@ -43,7 +43,7 @@ pub struct NucleusResult {
 }
 
 /// Détecte la période du minibrot le plus proche via le critère atom-domain F3
-/// (`fraktaler-3-3.1/src/hybrid.cc::hybrid_period`).
+/// (`Fraktaler-3.1 hybrid.cc::hybrid_period`).
 ///
 /// Itère `z_{n+1} = z_n² + c` et `dz_{n+1} = 2 z_n dz_n + 1` (dérivée par
 /// rapport à `c`). Retourne la première itération `n ≥ 4` où :
@@ -274,7 +274,7 @@ impl HybridSize {
     }
 }
 
-/// Port fidèle de `hybrid_size` (`fraktaler-3-3.1/src/hybrid.cc:544`)
+/// Port fidèle de `hybrid_size` (`Fraktaler-3.1 hybrid.cc:544`)
 /// spécialisé pour Mandelbrot z² + c (degré 2).
 ///
 /// Itère `period - 1` fois `Z := Z² + C` à partir de `Z = C`, en propageant

@@ -320,9 +320,8 @@ struct Cli {
     toml: Option<PathBuf>,
 
     /// Export the raw iterations as EXR in Fraktaler-3 format (channels
-    /// N=biased uint32 iterations (N0/N1 for wide counts), NF=float smooth fraction), for apples-to-apples
-    /// comparison via scripts/compare_f3.py. The --output PNG is still
-    /// written.
+    /// N=biased uint32 iterations (N0/N1 for wide counts), NF=float smooth fraction).
+    /// The --output PNG is still written.
     #[arg(long, value_name = "FILE.exr")]
     export_iterations: Option<PathBuf>,
 
@@ -418,13 +417,12 @@ struct TomlParams {
     escape_radius: Option<f64>,
     rotate: Option<f64>,
     /// G4 jalon 5e : séquence de phases hybride, format `--phases` CLI
-    /// (`"mandelbrot,burning_ship"`). Consommé par le harness (cas de parité
-    /// hybride vs F3 natif — compare_f3.py émet les blocs `[[formula]]`).
+    /// (`"mandelbrot,burning_ship"`).
     phases: Option<String>,
     /// G4 Op::Rot : formule opcodes agrégée depuis les blocs `[[formula]]`
     /// F3 natifs du TOML (structurés abs/neg/power compilés en mots, blocs
     /// `opcodes = "…"` repris tels quels), OU clé légère top-level
-    /// `opcodes = "…"` (format `--opcodes`, consommée par compare_f3.py).
+    /// `opcodes = "…"` (format `--opcodes`).
     /// `None` si aucun des deux.
     formula_opcodes: Option<String>,
 }
@@ -854,13 +852,9 @@ fn resolve_params(cli: &Cli) -> Result<Resolved, CliError> {
 
         if let Some(iters) = t.iterations {
             params.iteration_max = iters;
-            // F3 batch sets maximum_perturb_iterations / maximum_bla_steps to the user
-            // `iterations` field (see fraktaler-3-3.1/src/param.h:38 defaults + the F3
-            // wrapper we write in scripts/compare_f3.py). Fractall's defaults (1024) cap
-            // pixel iteration way below iter_max for deep zooms, collapsing every pixel
-            // onto a single iter count (e.g. e1000 stopped at 1028 while F3 reached
-            // 16616+). Mirror F3's semantics here so a TOML in toml/ produces the same
-            // effective caps on both engines.
+            // The default caps (1024) stop pixel iteration way below iter_max for deep
+            // zooms, collapsing every pixel onto a single iter count (e1000 stopped at
+            // 1028 instead of 16616+): the caps follow the TOML's `iterations`.
             params.perturbation.max_perturb_iterations = iters;
             params.perturbation.max_bla_steps = iters;
             source_has_iterations = true;

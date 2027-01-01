@@ -1,9 +1,10 @@
 # TODO — Roadmap fractall vers l'excellence
 
 > **Mission** : le meilleur renderer de fractales **deep-zoom open-source en Rust**.
-> **Référence algorithmique** : **Fraktaler-3.1** (`fraktaler-3-3.1/src/`,
-> `docs/fraktaler-3-analysis.md`). Quand fractall diverge de F3, c'est fractall
-> qu'on corrige — sauf preuve que F3 est dégénéré sur le cas.
+> **Juge de correction** : le GMP à précision doublée jusqu'à l'accord.
+> Fraktaler-3.1 n'est plus la référence ; ses sources et les mesures qui s'y comparaient
+> sont retirées (2027-01-01). Les notes datées qui citent `compare_f3.py` ou
+> `fraktaler-3-3.1/` sont de l'histoire : voir git avant cette date.
 > **Différenciation assumée** : superset de F3 côté *features* (27 palettes,
 > 15 modes de coloring, 7 plane transforms, fractales non-escape-time, GUI
 > interactive, drag-drop PNG). Voir [§Ne pas régresser](#-ne-pas-régresser).
@@ -778,7 +779,7 @@ Fractall sera « excellent » quand les 5 piliers sont atteints :
    au-delà de 1e308 ; golden tests déterministes **verts en CI**.
 4. **UX & différenciation** — features hors-F3 sans régression ; GUI fluide
    (progressif + recolorisation async + AA).
-5. **Maintenabilité** — aucun fichier > **~800 lignes** ; paths perturbation
+5. **Maintenabilité** — aucun fichier > **~2000 lignes** ; paths perturbation
    *legacy* retirés ; un seul moteur (bytecode).
 
 ---
@@ -2346,7 +2347,7 @@ le câblage params/render, + la BLA par phase + le nucleus phase-aware + l'UI.
     pixel n'est plus résolvable en f64. Leurs renderers MPC lisent désormais
     centre et spans HP directement ; les modes densité projettent aussi les
     trajectoires en pixels avant toute conversion f64.
-- [ ] **Découper les gros fichiers** (< ~800 lignes chacun) :
+- [ ] **Découper les gros fichiers** (< ~2000 lignes chacun) :
   `gui/app.rs` (~2.9k) → menu Type / drag-drop / HQ render / raccourcis ;
   `perturbation/mod.rs` (~1.5k) → dispatch CPU/GMP ; `gpu/mod.rs` (~1.8k) →
   pipelines standard / perturbation / bytecode.
