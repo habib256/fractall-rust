@@ -10,6 +10,20 @@
 
 ---
 
+## 🧭 Session du 2027-01-01 — sauts d'ordre 5
+
+- ✅ 1080p, huit vues lourdes de 1e50 à 1e230 : 57,7 → 36,7 s, mêmes comptes.
+- ✅ Sauts d'ordre 5 en f64 et double-double sous 1e280 (détail et pièges dans
+  `CLAUDE.md`).
+- ✅ `test_harness_guard.py` échouait à partir du 2027-01-01 (date « future » en dur).
+- Ouvert : quelques vues où les rayons grandissent peu (mitosis, x, nr_fail) perdent 1 à
+  4 % : un saut y coûte plus cher, surtout en attente mémoire.
+- Ouvert : au-delà de 1e280, l'ordre 5 ne paierait qu'avec un saut à exposant étendu
+  moins cher.
+- ❌ Ordre 6 : même vitesse que l'ordre 5. Grandes pages : 15,8 contre 15,6 s. Boucle
+  vectorielle dans sa propre fonction : aucun gain. Démarrer la carte graphique pendant
+  les étages du processeur : 0 à 3 % sur cinq bords, dans le bruit.
+
 ## 🧭 Session du 2026-12-27 — vitesse et qualité des générateurs
 
 - ✅ Orbite de référence 2 à 3 fois plus rapide, noyaux GMP du processeur, étage dd en

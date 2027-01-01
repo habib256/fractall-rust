@@ -114,7 +114,12 @@ impl Px {
         if n > c.max || m >= c.z.plain.len() || !(self.err * 2.0 <= node.r) {
             return false;
         }
-        let (next, moved) = node.apply_dd(self.d, self.dc);
+        let (next, moved, slope) = if c.table.high {
+            node.apply_high(self.d, self.dc, self.err)
+        } else {
+            let (next, moved) = node.apply_dd(self.d, self.dc);
+            (next, moved, node.slope)
+        };
         // Saut qui peut passer par-dessus l'évasion : pas direct.
         let w = c.z.plain[m];
         if !((w[0] * w[0] + w[2] * w[2]).sqrt() * (1.0 + 1e-15) + moved.to_f64() < c.bailout * (1.0 - BAND)) {
@@ -122,7 +127,7 @@ impl Px {
         }
         if c.track {
             let local = moved * (c.table.epsilon * node.l as f64 + 2.0 * GAMMA_DD);
-            self.err = self.err * FloatExp::new(node.slope, node.a.e) + local;
+            self.err = self.err * FloatExp::new(slope, node.a.e) + local;
         }
         (self.n, self.m, self.d) = (n, m, next);
         true

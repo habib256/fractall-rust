@@ -36,7 +36,7 @@ fn check<N: Coef>(from: impl Fn(ComplexQd) -> N + Sync, to: impl Fn(N) -> Comple
                     let turn = Complex64::from_polar(1.0, (j * 7 + k) as f64);
                     let size = (0.99 * node.r / t.up).min(1e-3);
                     let (d, dc) = (turn * size, turn * turn * (0.99 * c_max));
-                    let (p, q) = node.bend(d * t.up, dc * t.up);
+                    let (p, q, _) = node.bend_high(d * t.up, dc * t.up, size * t.up, 0.0);
                     let (a, b) = (to(node.a).add(qd(p)).mul(qd(d)), to(node.b).add(qd(q)).mul(qd(dc)));
                     let got = a.add(b);
                     let mut want = qd(d);
@@ -80,6 +80,21 @@ fn radii_exceed_the_linear_ones() {
     let t = QuadTable::build(z.len(), |i| z[i].hi() * 2.0, 1e-40, 2f64.powi(-53)).unwrap();
     let wide = t.steps.levels[0].iter().filter(|n| n.r / t.up > 1e-11).count();
     assert!(wide * 3 > t.steps.levels[0].len(), "{wide} / {}", t.steps.levels[0].len());
+}
+
+/// Les degrés 3 à 5 élargissent les rayons du second ordre, sans en réduire.
+#[test]
+fn higher_orders_widen_the_radii() {
+    let z = orbit((-0.743643887, 0.131825904), 2500);
+    let table = |high| QuadTable::build_to(z.len(), |i| z[i].hi() * 2.0, 1e-40, 2f64.powi(-53), high).unwrap();
+    let (low, high) = (table(false), table(true));
+    let radii = |t: &QuadTable<Complex64>, k: usize| -> Vec<f64> { t.steps.levels[k].iter().map(|n| n.r).collect() };
+    for k in 0..4 {
+        let (a, b) = (radii(&low, k), radii(&high, k));
+        assert!(a.iter().zip(&b).all(|(a, b)| b >= a), "niveau {k}");
+        let wide = a.iter().zip(&b).filter(|(a, b)| **b > 30.0 * **a).count();
+        assert!(wide * 2 > a.len(), "niveau {k} : {wide} / {}", a.len());
+    }
 }
 
 /// Coefficients à exposant étendu (f64 et dd) contre les pas exacts en GMP : même
@@ -148,7 +163,12 @@ fn extended_jumps_match_direct_steps_within_the_tracked_error() {
                     }
                     if let Some(node) = t.lookup(m, size) {
                         let wide = |x: Cx| CxDd { re: Dd::from_f64(x.m.re), im: Dd::from_f64(x.m.im), e: x.e };
-                        let (next, moved) = node.apply_dd(wide(d), wide(dc));
+                        let (next, moved) = if t.high {
+                            let (next, moved, _) = node.apply_high(wide(d), wide(dc), FloatExp::zero());
+                            (next, moved)
+                        } else {
+                            node.apply_dd(wide(d), wide(dc))
+                        };
                         let size = Float::with_val(P, moved.mantissa) << moved.exponent;
                         check(1, m, node.l, &big(d), &big(dc), big_dd(next), size, node.l as f64 * t.epsilon + 2.0 * GAMMA_DD);
                     }

@@ -757,6 +757,15 @@ impl F64LanesFrame {
             return None;
         }
         let reference = lanes::LaneReference::new(ref_orbit, entry.lane_jumps())?;
+        if crate::fractal::perturbation::perf_enabled() {
+            let (sx, sy) = crate::fractal::perturbation::effective_spans_fexp(params);
+            let (sx, sy) = (sx.to_f64(), sy.to_f64());
+            let n = (0..64).fold(crate::fractal::bytecode::reliability::StepCount::default(), |n, k| {
+                let at = |k: usize, s: f64| ((k as f64 + 0.5) / 8.0 - 0.5) * s;
+                n.plus(lanes::count_steps(&reference, entry.lane_jumps(), Complex64::new(at(k % 8, sx), at(k / 8, sy)), limits))
+            });
+            eprintln!("[LANES] per pixel: direct={} jumps={} reference={}", n.direct / 64, n.jumps / 64, ref_orbit.z_ref_f64.len());
+        }
         Some(Self { reference, entry: Arc::clone(&entry), limits })
     }
 
@@ -857,10 +866,20 @@ impl BlaUnifiedCacheEntry {
     }
 }
 
-/// `FRACTALL_BLA_ORDER=1` : sauts linéaires partout (A/B).
+/// `FRACTALL_BLA_ORDER` : `1` sauts linéaires partout, `2` du second ordre au plus
+/// (A/B).
+fn bla_order() -> u8 {
+    static ORDER: OnceLock<u8> = OnceLock::new();
+    *ORDER.get_or_init(|| std::env::var("FRACTALL_BLA_ORDER").ok().and_then(|v| v.parse().ok()).unwrap_or(u8::MAX))
+}
+
 pub(crate) fn quad_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("FRACTALL_BLA_ORDER").as_deref() != Ok("1"))
+    bla_order() != 1
+}
+
+/// Sauts au-delà du second ordre ?
+pub(crate) fn high_order_enabled() -> bool {
+    bla_order() > 2
 }
 
 /// `FRACTALL_F64_LANES=0` : boucle mono-pixel (mêmes bits).

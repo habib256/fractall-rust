@@ -196,25 +196,25 @@ impl Px {
     /// dans le rayon.
     #[inline(always)]
     fn quad_jump(&mut self, c: &Ctx, table: &QuadTable<Complex64>) -> bool {
-        let (d_sqr, spread) = (self.d_sqr, 4.0 * self.track.err * self.track.err);
-        let Some(node) = table.lookup(self.m, |n| d_sqr < n.r2) else { return false };
-        let (n, m, len) = (self.n + node.l, self.m + node.l as usize, c.r.at.len());
+        let (size, err) = (bla_quad::abs(self.delta) * table.up, self.track.err * table.up);
+        let Some((node, l)) = table.longest(self.m, size) else { return false };
+        let (n, m, len) = (self.n + l as u32, self.m + l, c.r.at.len());
+        // Lu avant le nœud : les deux attentes se recouvrent.
+        let Some(&z) = c.r.at.get(m) else { return false };
         // Borne emballée : le pixel sera refait, sa valeur se mène comme elle peut.
-        let near = spread <= node.r2 || !(self.track.err < 1e30);
+        let near = 2.0 * err <= node.r || !(self.track.err < 1e30);
         if n > c.max || m >= len || (c.r.atom_truncated && m + 1 >= len) || !near {
             return false;
         }
         let (d, dc) = (self.delta, self.dc);
-        let (p, q) = node.bend(d * table.up, dc * table.up);
+        let (p, q, slope) = node.bend_high(d * table.up, dc * table.up, size, err);
         let (ad, bd) = ((node.a + p) * d, (node.b + q) * dc);
         let cand = ad + bd;
-        let z = c.r.at[m];
         let z_sqr = (Complex64::new(z[0], z[1]) + cand).norm_sqr();
         if z_sqr >= c.bailout_sqr {
             return false;
         }
-        let c_err = bla_quad::abs(node.c) * (self.track.err * table.up);
-        self.track.quad(bla_quad::abs(node.a) * (1.0 + 8e-6), c_err, ad, bd, node.l);
+        self.track.quad(slope, ad, bd, l as u32);
         (self.n, self.m, self.delta) = (n, m, cand);
         self.z_sqr = if cand.is_finite() { z_sqr } else { f64::NAN };
         self.d_sqr = cand.norm_sqr();

@@ -86,6 +86,7 @@ pub(crate) struct FineQd {
 
 impl Fine for FineQd {
     const FIRST: usize = 3;
+    type High = [Complex64; 0];
     type Point = CxQd;
     fn exp(z: CxQd) -> Cx {
         z.hi()
