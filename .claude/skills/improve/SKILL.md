@@ -156,7 +156,7 @@ re-litiger un cas tranché.
 ## Étape 5 — Vérifier (obligatoire, dans cet ordre)
 
 ```bash
-cargo test --release --lib                        # ~490 unit (cible lib, PAS --bin)
+cargo test --release --lib                        # cible lib, PAS --bin
 cargo test --release --test golden_images
 cargo test --release --test deep_navigation       # si types spéciaux / dispatcher touchés
 cargo run --release --bin fractall-quality -- suite
@@ -200,7 +200,7 @@ python3 scripts/harness.py score --tier quick
   révélé un nouveau gap, l'ajouter au bon goal.
 - Si l'amélioration établit un nouveau niveau de référence :
   `python3 scripts/harness.py baseline` et committer le nouveau
-  `harness/baseline.json` (jamais implicite). Un changement du FORMAT du
+  `harness/baselines/<machine>.json` (jamais implicite). Un changement du FORMAT du
   scorecard se rejoue sans re-mesurer : `harness.py render`.
 - Hypothèse infirmée ? Revert complet + noter l'impasse dans TODO.md (les
   fausses pistes documentées valent de l'or, cf. G3).
