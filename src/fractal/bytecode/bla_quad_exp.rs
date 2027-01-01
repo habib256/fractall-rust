@@ -3,7 +3,8 @@
 
 use num_complex::Complex64;
 
-use super::bla_quad::{Pyramid, WIDEST};
+use super::bla_quad::{steepness, High, Node, Pyramid, HIGH_THETA, WIDEST};
+use super::bla_series::{Joint, Limits, Side};
 use crate::fractal::perturbation::dd::{ComplexDDExp, DoubleDouble as Dd};
 use crate::fractal::perturbation::types::{pow2i, ComplexExp, FloatExp};
 
@@ -168,6 +169,8 @@ impl CxDd {
 pub(crate) trait Fine: Copy + Send + Sync {
     /// Plus court saut gardé : `2^FIRST` pas (cf. `bla_quad::Coef::FIRST`).
     const FIRST: usize;
+    /// Termes d'ordre supérieur (cf. `bla_quad::Coef::High`).
+    type High: High;
     /// Point de la référence.
     type Point: Copy + Sync;
     fn exp(z: Self::Point) -> Cx;
@@ -175,8 +178,15 @@ pub(crate) trait Fine: Copy + Send + Sync {
     fn merge(x: &Self, y: &Self) -> Self;
 }
 
+/// Ordre des sauts double-double, et le `|c|` sous lequel on s'en tient au second :
+/// là un saut coûte plus (exposants à part) qu'un rayon plus large n'épargne, mesuré
+/// sur 21 vues au-delà de 1e280.
+const ORDER: usize = 5;
+const HIGH_LEAST: f64 = 1e-283;
+
 impl Fine for () {
     const FIRST: usize = 5;
+    type High = [Complex64; 0];
     type Point = ComplexExp;
     #[inline(always)]
     fn exp(z: ComplexExp) -> Cx {
@@ -186,25 +196,29 @@ impl Fine for () {
     fn merge(_: &(), _: &()) {}
 }
 
-/// `A` et `B` en double-double.
+/// `A`, `B` et `C` en double-double.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FineDd {
     a: CxDd,
     b: CxDd,
+    c: CxDd,
 }
 
 impl Fine for FineDd {
     const FIRST: usize = 5;
+    type High = [Complex64; ORDER - 1];
     type Point = ComplexDDExp;
     fn exp(z: ComplexDDExp) -> Cx {
         CxDd::from_exp(z).hi()
     }
     fn single(z: ComplexDDExp) -> Self {
         let z = CxDd::from_exp(z);
-        FineDd { a: CxDd { e: z.e + 1, ..z }, b: CxDd { re: Dd::from_f64(1.0), im: Dd::ZERO, e: 0 } }
+        let one = CxDd { re: Dd::from_f64(1.0), im: Dd::ZERO, e: 0 };
+        FineDd { a: CxDd { e: z.e + 1, ..z }, b: one, c: one }
     }
     fn merge(x: &Self, y: &Self) -> Self {
-        FineDd { a: y.a.mul(x.a), b: y.a.mul(x.b).add(y.b) }
+        let c = y.a.mul(x.c).add(y.c.mul(x.a).mul(x.a));
+        FineDd { a: y.a.mul(x.a), b: y.a.mul(x.b).add(y.b), c }
     }
 }
 
@@ -218,10 +232,22 @@ pub(crate) struct StepExp<F: Fine = ()> {
     pub e: Cx,
     pub r: FloatExp,
     pub r2: FloatExp,
-    /// `|A|`, majoré de la part quadratique, sur `2^a.e`.
+    /// `|A|`, majoré de la part quadratique, sur `2^a.e` (ordre 2 seulement).
     pub slope: f64,
     pub l: u32,
+    high: F::High,
+    /// Pente des termes au-delà du degré 2, sur `2^a.e` (cf. `bla_quad::steepness`).
+    rest: f64,
     fine: F,
+}
+
+impl<F: Fine> Node for StepExp<F> {
+    type Radius = FloatExp;
+    const NEVER: FloatExp = FloatExp { mantissa: 0.0, exponent: 0 };
+    #[inline(always)]
+    fn radius(&self) -> FloatExp {
+        self.r2
+    }
 }
 
 impl StepExp<FineDd> {
@@ -244,12 +270,57 @@ impl StepExp<FineDd> {
         let moved = u.0.hi.abs() + u.1.hi.abs() + v.0.hi.abs() + v.1.hi.abs();
         (CxDd::new(u.0.add(v.0), u.1.add(v.1), e), FloatExp::new(moved, e))
     }
+
+    /// [`Self::apply_dd`] à l'ordre du nœud, et la pente ([`Self::curve`]).
+    #[inline(always)]
+    pub fn apply_high(&self, d: CxDd, dc: CxDd, err: FloatExp) -> (CxDd, FloatExp, f64) {
+        let cm = dc.hi().m;
+        let (a, b) = (&self.fine.a, &self.fine.b);
+        let (bow, tilt, slope) = self.curve(d.hi(), dc.hi(), err);
+        let lean = self.e.m * cm * pow2i(self.e.e + dc.e - b.e);
+        let plus = |x: &CxDd, y: Complex64| (x.re.add(Dd::from_f64(y.re)), x.im.add(Dd::from_f64(y.im)));
+        let mul = |(x, y): (Dd, Dd), o: CxDd, f: f64| {
+            (scale(x.mul(o.re).sub(y.mul(o.im)), f), scale(x.mul(o.im).add(y.mul(o.re)), f))
+        };
+        let c = &self.fine.c;
+        let square = mul((c.re, c.im), d, pow2i(c.e + d.e - a.e));
+        let p = plus(a, bow + tilt);
+        let p = (p.0.add(square.0), p.1.add(square.1));
+        let (ea, eb) = (a.e + d.e, b.e + dc.e);
+        let e = ea.max(eb);
+        let u = mul(p, d, pow2i(ea - e));
+        let v = mul(plus(b, lean), dc, pow2i(eb - e));
+        let moved = u.0.hi.abs() + u.1.hi.abs() + v.0.hi.abs() + v.1.hi.abs();
+        (CxDd::new(u.0.add(v.0), u.1.add(v.1), e), FloatExp::new(moved, e), slope)
+    }
 }
 
 impl<F: Fine> StepExp<F> {
     #[inline(always)]
     pub fn fine(&self) -> &F {
         &self.fine
+    }
+
+    /// Ce que `A` gagne par les degrés ≥ 3 en `δ` et par `D·c`, et un majorant de
+    /// `|∂δ'/∂δ|` à moins de `err` (au plus un demi-rayon) de `δ` ; sur `2^a.e`.
+    /// Dans le rayon ces termes sont petits devant `A` : leur sous-débordement ne
+    /// compte pas.
+    #[inline(always)]
+    fn curve(&self, d: Cx, dc: Cx, err: FloatExp) -> (Complex64, Complex64, f64) {
+        let t = d.m * (pow2i(d.e - self.r.exponent) / self.r.mantissa);
+        // (Un zéro n'a pas d'exposant utile : il donnerait 0·∞.)
+        let on = |e: i32| if err.mantissa == 0.0 { 0.0 } else { err.mantissa * pow2i(err.exponent + e) };
+        let spread = on(-self.r.exponent) / self.r.mantissa;
+        let mut bow = Complex64::new(0.0, 0.0);
+        for h in self.high.terms().iter().skip(1).rev() {
+            bow = bow * t + h;
+        }
+        let tilt = self.d.m * dc.m * pow2i(self.d.e + dc.e - self.a.e);
+        let bent = self.c.m * d.m * pow2i(self.c.e + d.e - self.a.e);
+        let far = t.norm_sqr().sqrt() + spread;
+        let wide = self.c.m.norm_sqr().sqrt() * on(self.c.e - self.a.e);
+        let slope = (self.a.m + bent * 2.0 + tilt).norm_sqr().sqrt() + wide + self.rest * far * far;
+        (self.a.m * (bow * (t * t)), tilt, slope * (1.0 + 1e-14))
     }
 
     /// `(A·δ + C·δ² + D·δc, B·c + E·c²)` dans le cadre `2^e`, et `e`.
@@ -272,8 +343,12 @@ struct Rule {
     epsilon: FloatExp,
     /// Plus grande part des termes quadratiques.
     theta: FloatExp,
+    /// Celle des termes en `c`, tenus en f64.
+    tilt: f64,
     /// Plus grand `|c|`.
     g: FloatExp,
+    /// Degrés au-delà du second.
+    high: bool,
 }
 
 fn real(x: f64) -> FloatExp {
@@ -299,8 +374,13 @@ impl Rule {
         let two_z = F::exp(z);
         let two_z = Cx { m: two_z.m, e: two_z.e + 1 };
         let one = Cx::from_f64(Complex64::new(1.0, 0.0));
-        let n = StepExp { a: two_z, b: one, c: one, d: Cx::ZERO, e: Cx::ZERO, r: FloatExp::zero(), r2: FloatExp::zero(), slope: 0.0, l: 1, fine: F::single(z) };
-        self.close(n, self.theta * two_z.abs())
+        let n = StepExp { a: two_z, b: one, c: one, d: Cx::ZERO, e: Cx::ZERO, r: FloatExp::zero(), r2: FloatExp::zero(), slope: 0.0, l: 1, high: F::High::ZERO, rest: 0.0, fine: F::single(z) };
+        let mut n = self.close(n, self.theta * two_z.abs());
+        if let Some(h) = n.high.terms_mut().first_mut().filter(|_| n.r.mantissa > 0.0) {
+            // `C·r/A` = θ, tourné de `1/A`.
+            *h = (Complex64::new(1.0, 0.0) / two_z.m) * (n.r.mantissa * pow2i(n.r.exponent - two_z.e));
+        }
+        n
     }
 
     /// Cf. `bla_quad::Rule::merge`.
@@ -317,12 +397,17 @@ impl Rule {
             r2: FloatExp::zero(),
             slope: 0.0,
             l: x.l + y.l,
+            high: F::High::ZERO,
+            rest: 0.0,
             fine: F::merge(&x.fine, &y.fine),
         };
         let (nax, nbx, nay) = (x.a.abs(), x.b.abs(), y.a.abs());
         let (na, nb) = (n.a.abs(), n.b.abs());
         if [nax, nay, na, nb, x.r, y.r].iter().any(|v| v.mantissa == 0.0) {
             return n;
+        }
+        if self.high {
+            return self.merge_high(n, x, y);
         }
         let (cx, dx, ex) = (x.c.abs(), x.d.abs(), x.e.abs());
         let g = self.g;
@@ -340,12 +425,47 @@ impl Rule {
         let r = x.r.min(inside).min(exact).min(self.bent(&n));
         self.close(n, r)
     }
+
+    /// Cf. `bla_quad::Rule::merge_high`.
+    fn merge_high<F: Fine>(&self, mut n: StepExp<F>, x: &StepExp<F>, y: &StepExp<F>) -> StepExp<F> {
+        let g = self.g;
+        let (nax, nbx, nay) = (x.a.abs(), x.b.abs(), y.a.abs());
+        let (na, nb) = (n.a.abs(), n.b.abs());
+        let r = x.r.min((y.r * (real(1.0) - self.theta) - nbx * g).div(nax));
+        if !(r.mantissa > 0.0) {
+            return n;
+        }
+        let part = |p: FloatExp, q: FloatExp| if q.mantissa == 0.0 { 0.0 } else { p.div(q).to_f64() };
+        let (mut high, turn, mut f) = (x.high, part(r, x.r), 1.0);
+        for h in high.terms_mut() {
+            f *= turn;
+            *h *= f;
+        }
+        let share = r.div(y.r);
+        let joint = Joint {
+            x: Side { h: high.terms(), dl: part(x.d.abs() * g, nax) },
+            y: Side { h: y.high.terms(), dl: part(y.d.abs() * g, nay) },
+            ex: part(x.e.abs() * g, nbx),
+            lambda: x.a.m * (share.mantissa * pow2i((x.a.e + share.exponent).min(1000))),
+            drift: part(nbx * g, y.r),
+            dl: part(n.d.abs() * g, na),
+            el: part(n.e.abs() * g, nb),
+            b: part(nb * g, nay * y.r),
+        };
+        let limits = Limits { epsilon: self.epsilon.to_f64(), theta: self.theta.to_f64(), tilt: self.tilt };
+        let Some((high, t)) = <F::High as High>::compose(joint, limits) else { return n };
+        n.high = high;
+        n.rest = steepness(high.terms()) * n.a.m.norm();
+        self.close(n, r * t)
+    }
 }
 
 /// Table du second ordre à exposant étendu.
 pub(crate) struct QuadTableExp<F: Fine = ()> {
     steps: Pyramid<StepExp<F>>,
     pub epsilon: f64,
+    /// Degrés au-delà du second : `apply_high` au lieu d'`apply_dd`.
+    pub high: bool,
 }
 
 impl<F: Fine> QuadTableExp<F> {
@@ -357,8 +477,15 @@ impl<F: Fine> QuadTableExp<F> {
     /// [`Self::build`], point par point.
     pub fn build_with(len: usize, z: impl Fn(usize) -> F::Point + Sync, c_max: FloatExp, epsilon: f64) -> Self {
         let theta = (epsilon / (8.0 * f64::EPSILON)).clamp(4.0 * epsilon, WIDEST);
-        let rule = Rule { epsilon: real(epsilon), theta: real(theta), g: c_max };
-        QuadTableExp { steps: Pyramid::build(len, F::FIRST, |i| rule.single(z(i)), |x, y| rule.merge(x, y)), epsilon }
+        // Ordre supérieur : `C` a la précision de `A` ; les degrés suivants, `D` et `E`
+        // celle du f64, d'où leur part `tilt`.
+        let tilt = theta;
+        let high = !F::High::ZERO.terms().is_empty() 
+            && c_max.to_f64() > HIGH_LEAST
+            && crate::fractal::perturbation::delta::high_order_enabled();
+        let theta = if high { (epsilon / (8.0 * f64::EPSILON)).sqrt().min(HIGH_THETA) } else { theta };
+        let rule = Rule { epsilon: real(epsilon), theta: real(theta), tilt, g: c_max, high };
+        QuadTableExp { steps: Pyramid::build(len, F::FIRST, |i| rule.single(z(i)), |x, y| rule.merge(x, y)), epsilon, high }
     }
 
     #[inline(always)]
@@ -368,7 +495,7 @@ impl<F: Fine> QuadTableExp<F> {
 
     #[inline(always)]
     pub fn lookup(&self, m: usize, d_sqr: FloatExp) -> Option<&StepExp<F>> {
-        self.steps.lookup(m, |n| d_sqr < n.r2)
+        self.steps.lookup(m, |r2| d_sqr < r2)
     }
 
     /// Écart (en log2) entre deux indices d'où part un saut.

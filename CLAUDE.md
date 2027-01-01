@@ -225,6 +225,7 @@ src/
 │   │   ├── pixel_loop_qd.rs # tier quad-double ~212b : pixels au-delà du dd, avant le GMP
 │   │   ├── bla_dd.rs       # table BLA à coefficients dd (skip sans perte 106b)
 │   │   ├── bla_quad.rs     # sauts du SECOND ORDRE (f64, dd, td, qd), défaut
+│   │   ├── bla_series.rs   # composition de deux sauts à l'ordre 5, termes abandonnés majorés
 │   │   ├── bla_quad_exp.rs # idem, coefficients à exposant étendu (> 1e280)
 │   │   ├── interior.rs     # preuve par blocs qu'un pavé de pixels est intérieur
 │   │   ├── pixel_loop_lanes{,_exp}.rs # perturbation Mandelbrot f64 : 8 pixels de front
@@ -1717,6 +1718,21 @@ Verrous `jumps_match_direct_steps_within_the_tracked_error`,
   structurées seulement, GMP à deux précisions). ⚠️ Une chasse sur des vues
   uniformes ne prouve rien : la première version en jugeait 9 sur 10.
 
+**Sauts d'ordre 5 (`bla_series.rs`, 2027-01-01)** — sous 1e280, les tables f64 et
+double-double gardent les puissances de `δ` jusqu'au degré 5 (`c`, des dizaines
+d'ordres de grandeur plus petit, reste au second) : le rayon croît en `ε^(1/5)` au lieu
+de `ε^(1/2)`, à erreur comptée égale. Tout est relatif au rayon du nœud (pas de
+débordement) et CHAQUE terme abandonné est majoré. e50 : 2 801 → 659 pas directs et
+139 → 46 sauts par pixel, temps ÷2 ; comptes identiques sur le corpus. ⚠️ (1) la pente
+du traqueur se calcule au point (`bend_high`) : la majorer par `θ` la gonflerait sur
+des centaines de sauts ; (2) en double-double, `h₃…h₅`, `D` et `E` sont en f64 : leur
+part est bornée À PART (`Limits::tilt`), rien ne lie `h₃` à `h₂²` ; (3) au-delà de
+1e280, second ordre : un saut à exposant étendu coûte plus que le rayon n'épargne
+(+10 à +38 % mesuré, `HIGH_LEAST`) ; (4) l'ordre 6 n'apporte rien ; (5) triple et
+quad-double restent au second ordre. Les rayons se lisent dans un tableau rangé par
+indice (`Pyramid::reach`), et la longueur du saut sans attendre le nœud (`longest`).
+Verrous `higher_orders_widen_the_radii`, `jumps_match_direct_steps_within_the_tracked_error`.
+
 ### Interrupteurs d'environnement (A/B et diagnostic)
 
 Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
@@ -1753,6 +1769,7 @@ Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
 | `FRACTALL_QD=0` | pas de tier quad-double : les pixels au-delà du dd vont droit au GMP |
 | `FRACTALL_QD_MAX_FRACTION=f` | part de pixels admise d'office au td / qd (défaut 0,01 ; plancher 16 pixels) ; au-delà, budget de travail |
 | `FRACTALL_BLA_ORDER=1` | sauts du premier ordre partout, et boucle mono-pixel au-delà de 1e280 |
+| `FRACTALL_BLA_ORDER=2` | sauts du second ordre au plus |
 | `FRACTALL_F64_LANES=0` | perturbation Mandelbrot f64 et exp : boucle mono-pixel |
 | `FRACTALL_INTERIOR_PROOF=0` | chaque pixel intérieur est itéré au lieu d'être prouvé par blocs |
 | `FRACTALL_GPU_FIXED=0\|all` | virgule fixe sur la carte graphique : coupée, ou forcée |

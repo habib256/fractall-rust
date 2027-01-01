@@ -215,7 +215,7 @@ fn drive<N: PertNum>(st: &Stage, queue: &AtomicUsize) -> Vec<(usize, LaneResult)
                 let w = Complex64::new(dr.hi().0[l] * f, di.hi().0[l] * f);
                 let g = Complex64::new(cr.hi().0[l] * f, ci.hi().0[l] * f);
                 let (size, spread) = (bla_quad::abs(w), 2.0 * err[l] * f);
-                let Some(node) = table.lookup(m[l], |n| size < n.r) else { continue };
+                let Some(node) = table.lookup(m[l], size) else { continue };
                 if !(spread <= node.r) || n[l].saturating_add(node.l) > iteration_max || m[l] + node.l as usize >= ref_len {
                     continue;
                 }

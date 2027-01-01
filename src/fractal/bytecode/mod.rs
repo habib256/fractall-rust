@@ -16,6 +16,7 @@ pub mod bla_dd;
 pub mod bla_dual;
 pub mod bla_dual_exp;
 pub(crate) mod bla_quad;
+mod bla_series;
 pub(crate) mod bla_quad_exp;
 pub mod compile;
 pub mod delta_form;
