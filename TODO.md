@@ -28,7 +28,7 @@
 
 - ✅ Orbite de référence 2 à 3 fois plus rapide, noyaux GMP du processeur, étage dd en
   AVX2 à toute profondeur, qd au-delà de 1e250, pixel central, `--find-nucleus`,
-  Barnsley par sauts, noyaux WGSL, densité : détail et pièges dans `CLAUDE.md`.
+  Barnsley par sauts, noyaux WGSL, densité : détail et pièges dans `docs/fiabilite.md`.
 - ✅ Hybrides au-delà de 1e280 (donnés « non suivis » ci-dessous) : aucune vue fausse
   jusqu'à 1e327 à la chasse aléatoire (`scripts/hunt_edges.py`).
 - Ouvert : les noyaux GMP ne sont installés que sous Linux x86-64 ; Windows (MinGW)
@@ -48,7 +48,7 @@
 
 - ✅ Sauts du second ordre (f64, dd, td, qd, exposant étendu), boucles en voies
   jusqu'au-delà de 1e280, preuves d'intérieur par blocs, virgule fixe sur la carte
-  graphique, rejeu des canaux en voies : détail et pièges dans `CLAUDE.md`.
+  graphique, rejeu des canaux en voies : détail et pièges dans `docs/fiabilite.md`.
 - ✅ Pixel central des images impaires au-delà de 1e280 : plus de GMP inutile.
 - ✅ Pixels au-delà du dd : garantis dans le budget (lethal_weapon, super_dense).
 - ✅ La boucle f64 de perturbation en voies, donnée perdante ci-dessous, a été
@@ -136,7 +136,7 @@ goldens (natif ET baseline x86-64), verrous du harness verts ; micro
   densités (2026-12-02) derrière un scorecard « aucun gap » : corrigé.
 - **Prix de la justesse** : AUCUN gain de vitesse livré. Ventilation mesurée
   (éléphants 1e7 720p : 32 s dont dd 8,7 / qd 15 / GMP 5,4) et un levier
-  réfuté (descente de précision le long de l'orbite, cf. CLAUDE.md).
+  réfuté (descente de précision le long de l'orbite, cf. `docs/fiabilite.md`).
 - **CHAOS** : juge par pixel — 11 CHAOS → 8 FAIL connus + 2 WARN + 1 PASS.
 
 **Fermé le 2026-12-26** : les bords chaotiques sont EXACTS (accueils et bords à
@@ -169,7 +169,7 @@ sagesse).** Scorecard micro `d2f0f54` : **gaps 6 → 1** ; axe `types`
 24 PASS ; wisdom 16 PASS ; 629 tests lib, goldens, navigation profonde verts.
 Deux relectures indépendantes du diff (aucun défaut dans la première moitié ;
 deux défauts corrigés + un défaut ANCIEN trouvé dans la seconde). Détail des
-mécanismes et des pièges : CLAUDE.md (paragraphes datés 2026-11-19).
+mécanismes et des pièges : `docs/fiabilite.md` (paragraphes datés 2026-11-19).
 
 **Second lot (matin du 20, scorecard micro `c25f508`) : AUCUN gap.** 660
 tests lib, goldens, navigation profonde verts.
@@ -433,7 +433,7 @@ Pipeline vidéo rejoué de bout en bout (54 keyframes vers 1e16, 1621 frames).
 
 **✅ Chantier de correction n° 1 — TRAITÉ le 2026-11-18** (traqueur dans le
 noyau par lots + recalcul des seuls pixels signalés, piste (2) ci-dessous ;
-`render/std_reliability.rs`, CLAUDE.md §fiabilité). Mesure par l'axe `truth`
+`render/std_reliability.rs`, `docs/fiabilite.md`). Mesure par l'axe `truth`
 (volet `std:*`, `scripts/harnesslib/axes_stdtruth.py`, production Auto vs
 GMP pur, 256×160) — pixels ≠ GMP avant → après :
 | lieu (zoom, it.) | avant | après |
