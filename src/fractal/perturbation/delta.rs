@@ -2689,7 +2689,15 @@ pub(crate) fn central_bound(
         let s = &shapes[m % shapes.len()];
         let d = s.degree as f64 * s.scale;
         // `e.to_f64()` nul : absorbé par `|Z|` ou, à `Z = 0`, compté ci-dessous.
-        let slope = d * (z[m].norm() + e.to_f64() + f64::MIN_POSITIVE).powi(s.degree as i32 - 1);
+        let size = z[m].norm();
+        let slope = if size > 1e-250 {
+            FloatExp::from_f64(d * (size + e.to_f64()).powi(s.degree as i32 - 1))
+        } else {
+            // Retour près de 0, sous le f64 : un plancher y gonflerait l'erreur de
+            // centaines de bits.
+            let size = ref_orbit.z_ref.get(m).map_or(FloatExp::from_f64(size + f64::MIN_POSITIVE), |z| z.re.abs() + z.im.abs()) + e;
+            (1..s.degree).fold(FloatExp::from_f64(d), |p, _| p * size)
+        };
         e = e * slope + u * (z[m + 1].norm() + c.norm());
         if !(e.to_f64() < 1e30) {
             return f32::INFINITY;

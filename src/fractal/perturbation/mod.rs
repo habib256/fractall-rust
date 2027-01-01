@@ -878,16 +878,27 @@ fn correct_pixels_dd(
     // s'emballe ENCORE (sensibilité > 106 b) est rendu « encore glitché » →
     // l'appelant le recalcule en qd / GMP.
     let (t_bla, t2);
+    let null = |dc: &ComplexDDExp| dc.re.mantissa.hi == 0.0 && dc.im.mantissa.hi == 0.0;
+    let mut central = None;
     let results: Vec<(u32, Complex64, f32, bool)> = if pdd::lanes::supported(orbit, &dcs, &limits, deep) {
         let build = |eps| pdd::lanes::DdTable::for_view(&orbit.z_ref_dd, c_max, eps, delta::quad_enabled());
         let z_ref = pdd::lanes::plain_orbit(&orbit.z_ref_dd);
         let z = pdd::lanes::DdOrbit { plain: &z_ref, exact: &orbit.z_ref_dd };
         let table = build(DD_BLA_EPSILON);
         (t_bla, t2) = (t1.elapsed(), Instant::now());
-        pdd::lanes::iterate(z, Some(&table), || Arc::new(build(DD_FINE_EPSILON)), &dcs, &limits, true, track_dd)
-            .into_iter()
-            .map(|(it, z, b)| (it, z, b, false))
-            .collect()
+        let got: Vec<_> =
+            pdd::lanes::iterate(z, Some(&table), || Arc::new(build(DD_FINE_EPSILON)), &dcs, &limits, true, track_dd)
+                .into_iter()
+                .map(|(it, z, b)| (it, z, b, false))
+                .collect();
+        // Pixel central au-delà de la référence : il en suit l'erreur.
+        if track_dd && central::enabled() {
+            central = (0..dcs.len())
+                .find(|&k| null(&dcs[k]))
+                .filter(|&k| !(delta::dd_central_bound(params, &base.orbit, &dcs[k], got[k].0, got[k].1) < runaway))
+                .map(|_| central::settle(&base.orbit, compute_perturbation_precision_bits(params), z, &table, &limits));
+        }
+        got
     } else {
         let dd_table = BlaTableDd::build_mandelbrot(&orbit.z_ref_dd, delta::bla_c_norm(&dd_params), DD_BLA_EPSILON);
         (t_bla, t2) = (t1.elapsed(), Instant::now());
@@ -914,6 +925,13 @@ fn correct_pixels_dd(
             .iter()
             .zip(results.iter().zip(&dcs))
             .map(|(&idx, (&(iteration, z_final, bound, ref_exhausted), dc))| {
+                match central {
+                    Some(central::Central::Done(n, z)) if null(dc) => return (idx, n, z, DdFix::Ok),
+                    Some(central::Central::BeyondReference) if null(dc) => {
+                        return (idx, iteration, z_final, DdFix::BeyondReference)
+                    }
+                    _ => {}
+                }
                 let bound = if track_dd {
                     bound.max(delta::dd_central_bound(params, &base.orbit, dc, iteration, z_final))
                 } else {
@@ -935,7 +953,7 @@ fn correct_pixels_dd(
             eprintln!(
                 "[RELIABILITY-DD] px={} dd_runaway={} track={} orbit={:.3}s bla={:.3}s pixels={:.3}s",
                 indices.len(),
-                res.iter().filter(|r| r.3 == DdFix::Unreliable).count(),
+                res.iter().filter(|r| matches!(r.3, DdFix::Unreliable | DdFix::BeyondReference)).count(),
                 track_dd,
                 t_orbit.as_secs_f64(),
                 t_bla.as_secs_f64(),
@@ -956,6 +974,9 @@ enum DdFix {
     /// permet, cf. `reliability::gmp_escalation_allowed`). Valeur NON
     /// exploitable (pixel arrêté à l'emballement).
     Unreliable,
+    /// Pixel central que l'erreur de la référence suffit à perdre : l'étage
+    /// quad-double, qui relit la même, n'y peut rien.
+    BeyondReference,
 }
 
 /// Recalcule des pixels isolés sur le CPU (perturbation f64, même boucle que
@@ -1159,6 +1180,7 @@ pub mod nucleus;
 pub mod orbit;
 mod orbit_par;
 mod orbit_descent;
+mod central;
 mod lone_pixel;
 mod interior_blocks;
 pub(crate) mod bounded;
@@ -1408,6 +1430,7 @@ pub fn render_perturbation_with_cache(
     // Check if we need full GMP perturbation (very deep zooms >10^15)
     let use_full_gmp = should_use_full_gmp_perturbation(params);
 
+    let ahead = if orbit_cache.is_none() && !use_full_gmp { lone_pixel::Ahead::start(params) } else { None };
     // Use cached orbit/BLA or compute fresh
     // `effective_cap` : plafond que l'auto-ajustement de la série donne à un
     // rendu FRAIS de cette vue, décidé aussi quand l'orbite vient du cache
@@ -1420,6 +1443,9 @@ pub fn render_perturbation_with_cache(
         true, // G10.2 : chemin CPU FloatExp → réutilisation off-center autorisée (offset dc propagé plus bas)
     )?;
     let t_orbit = t_orbit_start.elapsed();
+    if let Some(ahead) = &ahead {
+        ahead.reference_done(cache.orbit.z_ref_f64.len());
+    }
     // Ref + BLA + series complétés en bloc dans compute_reference_orbit_cached.
     progress.r#ref.store(100, Ordering::Relaxed);
     progress.bla.store(100, Ordering::Relaxed);
@@ -2305,6 +2331,7 @@ pub fn render_perturbation_with_cache(
         // Pixels au-delà de la précision du tier dd (borne dd emballée) :
         // GMP par pixel SOUS PLAFOND seulement (cf. plus bas).
         let mut dd_unreliable: Vec<usize> = Vec::new();
+        let mut beyond_reference: Option<usize> = None;
         // Pixels envoyés DROIT au GMP pur (`iterate_point_mpc`), cf. plus bas.
         let mut pure_first: Vec<usize> = Vec::new();
         // Familles sans tier dd : ce que les étages directs n'ont pas garanti.
@@ -2457,6 +2484,7 @@ pub fn render_perturbation_with_cache(
                             }
                             DdFix::RefExhausted => to_correct.push(idx),
                             DdFix::Unreliable => dd_unreliable.push(idx),
+                            DdFix::BeyondReference => beyond_reference = Some(idx),
                         }
                     }
                 }
@@ -2523,8 +2551,18 @@ pub fn render_perturbation_with_cache(
                 }
             }
         }
-        if !dd_unreliable.is_empty() {
-            dd_unreliable = qd_stage(params, &cache, cancel.as_ref(), dd_unreliable, width * height, &mut iterations, &mut zs)?;
+        if !dd_unreliable.is_empty() || beyond_reference.is_some() {
+            dd_unreliable = qd_stage(
+                params,
+                &cache,
+                cancel.as_ref(),
+                dd_unreliable,
+                beyond_reference,
+                ahead,
+                width * height,
+                &mut iterations,
+                &mut zs,
+            )?;
         }
         if !dd_unreliable.is_empty() {
             let frame_pixels = width * height;
