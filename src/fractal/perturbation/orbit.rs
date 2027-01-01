@@ -388,6 +388,10 @@ pub struct ReferenceOrbit {
 /// ([`OrbitTailKey`] + `cref_gmp`), ce que la reprise vérifie elle-même.
 #[derive(Clone, Debug)]
 pub struct OrbitTail {
+    /// Indice du point `z` : le dernier, ou le début du dernier tronçon en virgule
+    /// fixe (le reprendre ailleurs n'y ferait pas les mêmes arrondis).
+    at: usize,
+    steps: super::orbit_steps::Steps,
     z: Complex,
     growth: super::orbit_descent::Growth,
     atom_dz: super::orbit_descent::AtomPeriod,
@@ -2309,26 +2313,27 @@ fn compute_reference_orbit_phase(
     let (resume_from, resumed_truncated) = match resume {
         Some((p, t)) => {
             // Dans les tampons déjà réservés au plafond courant.
-            z_ref.extend_from_slice(&p.z_ref);
-            z_ref_f64.extend_from_slice(&p.z_ref_f64);
-            z_ref_dd.extend_from_slice(&p.z_ref_dd);
-            z_ref_lo.extend_from_slice(&p.z_ref_lo);
+            let keep = t.at + 1;
+            z_ref.extend_from_slice(&p.z_ref[..keep]);
+            z_ref_f64.extend_from_slice(&p.z_ref_f64[..keep]);
+            z_ref_dd.extend(p.z_ref_dd.iter().take(keep));
+            z_ref_lo.extend(p.z_ref_lo.iter().take(keep));
             // (Même clef de reprise, donc capture présente des deux côtés.)
-            z_ref_qd = z_ref_qd.and(p.z_ref_qd.as_deref().cloned());
-            high_precision_data.extend_from_slice(&p.high_precision_data);
+            z_ref_qd = z_ref_qd.and(p.z_ref_qd.as_deref().map(|q| q.prefix(keep)));
+            high_precision_data.extend(p.high_precision_data.iter().take(t.at / LO_CHECKPOINT_INTERVAL + 1).cloned());
             z = t.z.clone();
             growth = t.growth;
-            growth_at.extend_from_slice(&p.growth);
+            growth_at.extend(p.growth.iter().take(t.at / LO_CHECKPOINT_INTERVAL + 1));
             if crate::fractal::perturbation::perf_enabled() {
                 eprintln!(
                     "[ORBIT RESUME] {} -> {} iters ({}b){}",
-                    p.z_ref_f64.len() - 1,
+                    t.at,
                     params.iteration_max,
                     prec,
                     if p.atom_truncated { " (atom-truncated, reused as is)" } else { "" },
                 );
             }
-            (p.z_ref_f64.len() as u32 - 1, p.atom_truncated)
+            (t.at as u32, p.atom_truncated)
         }
         None => {
             // Store high-precision, f64, and full GMP versions (cf. `z_ref_complexexp`).
@@ -2528,8 +2533,22 @@ fn compute_reference_orbit_phase(
         .as_ref()
         .and_then(|_| super::orbit_par::ParSqr::new(prec));
 
+    // Tronçons en virgule fixe, à la chaîne sur plusieurs cœurs (cf. `orbit_steps`).
+    let mut steps = match resume {
+        Some((_, t)) => t.steps,
+        None => super::orbit_steps::Steps::default(),
+    };
+    let mut fixed = (descent && lazy_lo && !store_dense_gmp && compressor.is_none())
+        .then(|| super::orbit_steps::Engine::new(&cref, prec, params.seed.im == 0.0))
+        .flatten();
+    let mut tail = None;
+    let save = |at: usize, z: &Complex, growth, atom_dz, steps| {
+        resumable.then(|| OrbitTail { at, steps, z: z.clone(), growth, atom_dz, key: tail_key.clone() })
+    };
+
     let loop_end = if resumed_truncated { resume_from } else { params.iteration_max };
-    for i in resume_from..loop_end {
+    let mut i = resume_from;
+    while i < loop_end {
         if let Some(cancel) = cancel {
             if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
                 return None;
@@ -2597,7 +2616,35 @@ fn compute_reference_orbit_phase(
             }
         }
 
-        if let Some((t1, t2)) = fast_sqr_scratch.as_mut() {
+        if let Some(engine) = fixed.as_mut().filter(|e| e.ready(&steps, i, &growth, z_ref[z_ref.len() - 1])) {
+            tail = save(i as usize, &z, growth, atom_dz, steps);
+            let limit = (loop_end - i).min(LO_CHECKPOINT_INTERVAL as u32 - i % LO_CHECKPOINT_INTERVAL as u32);
+            let mut out = super::orbit_steps::Out {
+                z_ref: &mut z_ref,
+                z_ref_f64: &mut z_ref_f64,
+                z_ref_lo: build_lo.then_some(&mut z_ref_lo),
+                z_ref_qd: z_ref_qd.as_mut(),
+                growth: &mut growth,
+                atom: atom_period_enabled.then_some(&mut atom_dz),
+                atom_hit: false,
+            };
+            let (done, stored) = engine.run(&mut steps, &mut z, i, limit, &mut out);
+            atom_truncated = out.atom_hit;
+            i += done;
+            if stored {
+                if lazy_lo && i as usize % LO_CHECKPOINT_INTERVAL == 0 {
+                    high_precision_data.push(z.clone());
+                    growth_at.push(growth);
+                }
+                if atom_truncated {
+                    break;
+                }
+                continue;
+            }
+            // Dernier point trop petit pour être lu en passant : rangé ci-dessous.
+            i -= 1;
+        } else if let Some((t1, t2)) = fast_sqr_scratch.as_mut() {
+            tail = None;
             if descent {
                 growth.prepare(&mut z, z_ref[z_ref.len() - 1], prec, t1, t2);
             }
@@ -2740,14 +2787,12 @@ fn compute_reference_orbit_phase(
                 }
             }
         }
+        i += 1;
     }
     // État de fin pour une prolongation ultérieure (cf. `OrbitTail`).
-    let tail = resumable.then(|| OrbitTail {
-        z: z.clone(),
-        growth,
-        atom_dz,
-        key: tail_key.clone(),
-    });
+    if atom_truncated || tail.is_none() {
+        tail = save(z_ref.len() - 1, &z, growth, atom_dz, steps);
+    }
     if atom_truncated && crate::fractal::perturbation::perf_enabled() {
         let z_end = z_ref_f64[z_ref_f64.len() - 1];
         eprintln!(

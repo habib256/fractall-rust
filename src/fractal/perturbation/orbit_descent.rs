@@ -99,6 +99,15 @@ impl Growth {
         (((need + 63) >> 6 << 6) as u32).min(prec)
     }
 
+    /// Bits du pas qui quitte `z`, et l'état d'après.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(super) fn after(mut self, z: ComplexExp, prec: u32) -> (Self, i64) {
+        self.advance(z);
+        let lost = (exponent(self.g) + self.e) >> 1;
+        (self, (prec as i64 - lost + GUARD).max(FLOOR).min(prec as i64))
+    }
+
     /// Prépare le pas depuis `z` (`at` = `z` arrondi) : précision de `z` et des
     /// tampons.
     #[inline]
