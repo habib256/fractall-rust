@@ -96,14 +96,14 @@ def run():
         with guard.CRASH_JOURNAL.open("a") as f:
             f.write(json.dumps({"case": "e22522", "phase": "speed",
                                 "outcome": "killed_oom",
-                                "detected_utc": "2027-01-01T00:00:00+00:00"}) + "\n")
+                                "detected_utc": "9999-01-01T00:00:00+00:00"}) + "\n")
         readded4 = guard.reconcile_quarantine_from_journal()
         _check("e22522" in readded4,
                "nouvel incident postérieur au tombstone → re-quarantainé")
 
         # 5. add périme le tombstone résolu
         guard.save_quarantine({})
-        guard.save_resolved({"hog": "2027-06-01T00:00:00+00:00"})
+        guard.save_resolved({"hog": "9999-06-01T00:00:00+00:00"})
         guard.add_quarantine("hog", "manuel")
         _check("hog" not in guard.load_resolved(),
                "add quarantine périme le tombstone résolu")
