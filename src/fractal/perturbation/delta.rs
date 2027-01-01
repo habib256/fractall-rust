@@ -776,10 +776,11 @@ impl F64LanesFrame {
         params: &FractalParams,
         ref_orbit: &ReferenceOrbit,
         dcs: &[Complex64],
+        blocks: &[crate::fractal::bytecode::trunk::Block<Complex64>],
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Option<Vec<(u32, Complex64, f32, bool)>> {
         let (table, eps) = (self.entry.lane_jumps(), F64_BLA_EPSILON_PIXEL);
-        let all = crate::fractal::bytecode::pixel_loop_lanes::iterate(&self.reference, table, dcs, self.limits, eps, cancel)?;
+        let all = crate::fractal::bytecode::pixel_loop_lanes::iterate(&self.reference, table, dcs, self.limits, eps, blocks, cancel)?;
         let judge = |(r, dc): (crate::fractal::bytecode::pixel_loop_lanes::LanePixel, &Complex64)| {
             let mut bound = exit_undetermined(r.bound, r.z, ref_orbit.cref + dc, params.bailout, PhaseShape::SQUARE);
             if dc.re == 0.0 && dc.im == 0.0 {
@@ -833,9 +834,10 @@ impl ExpLanesFrame {
         params: &FractalParams,
         ref_orbit: &ReferenceOrbit,
         dcs: &[ComplexExp],
+        blocks: &[crate::fractal::bytecode::trunk::Block<ComplexExp>],
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Option<Vec<(u32, Complex64, f32, bool)>> {
-        let all = crate::fractal::bytecode::pixel_loop_lanes::exp::iterate(&self.reference, dcs, self.limits, cancel)?;
+        let all = crate::fractal::bytecode::pixel_loop_lanes::exp::iterate(&self.reference, dcs, self.limits, blocks, cancel)?;
         let judge = |(r, dc): (crate::fractal::bytecode::pixel_loop_lanes::LanePixel, &ComplexExp)| {
             let c = ref_orbit.cref + dc.to_complex64_approx();
             let mut bound = exit_undetermined(r.bound, r.z, c, params.bailout, PhaseShape::SQUARE);
@@ -886,6 +888,12 @@ pub(crate) fn high_order_enabled() -> bool {
 fn f64_lanes_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !matches!(std::env::var("FRACTALL_F64_LANES").as_deref(), Ok("0") | Ok("off")))
+}
+
+/// `FRACTALL_TRUNK=0` : chaque pixel suit seul toute son orbite (mêmes comptes).
+pub(crate) fn trunk_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("FRACTALL_TRUNK").as_deref(), Ok("0") | Ok("off")))
 }
 
 /// Tier dd : [`central_bound`] pour un `dc` nul, 0 sinon.

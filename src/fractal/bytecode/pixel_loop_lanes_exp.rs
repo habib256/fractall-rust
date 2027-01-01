@@ -6,10 +6,11 @@
 //! (< 2⁻⁹³⁰) et les sous-débordements (2⁻¹⁰⁷⁴) y sont négligés, bien en dessous de
 //! l'arrondi que la borne compte à chaque pas (≥ 2⁻⁵¹·|δ|² ≥ 2⁻⁸¹¹).
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use num_complex::Complex64;
 
+use super::trunk::{self, Block, Hop, Path, Start};
 use super::{dispatch, reach_by_index, Lane, LanePixel, Lanes};
 use crate::fractal::bytecode::bla_quad_exp::{Cx, QuadTableExp};
 use crate::fractal::bytecode::pixel_loop::PixelLoopLimits;
@@ -175,6 +176,13 @@ impl Lane for Px {
         Px { idx, n: 0, m: 0, delta: Cx::ZERO, dc, dc_l1: dc.l1(), err, lost: false, z: zero, d_sqr: 0.0 }
     }
 
+    fn resume(c: &Ctx, dc: ComplexExp, s: &Start) -> Self {
+        let mut p = <Px as Lane>::new(s.idx, c, dc);
+        (p.n, p.m, p.delta, p.err) = (s.n, s.m, Cx::new(s.delta, s.e), FloatExp::new(s.err, s.e));
+        p.refresh(c);
+        p
+    }
+
     fn idle(c: &Ctx) -> Self {
         <Px as Lane>::new(usize::MAX, c, ComplexExp::zero())
     }
@@ -238,12 +246,51 @@ impl Lane for Px {
     }
 }
 
-/// Pixels `dcs` sur le fil appelant. `None` : annulé.
+impl Path for Ctx<'_> {
+    fn len(&self) -> usize {
+        self.r.at.len()
+    }
+    #[inline(always)]
+    fn z(&self, m: usize) -> Cx {
+        Cx::from_exp(self.r.z[m])
+    }
+    /// Toute référence s'y reprend à sa fin (cf. [`Px::step`]).
+    fn atom_truncated(&self) -> bool {
+        true
+    }
+    fn max(&self) -> u32 {
+        self.max
+    }
+    fn bailout(&self) -> f64 {
+        self.bailout
+    }
+    fn epsilon(&self) -> f64 {
+        self.r.table.epsilon
+    }
+    #[inline(always)]
+    fn hop(&self, m: usize, room: usize, cap: u32, need: FloatExp) -> Option<(Hop, u32)> {
+        let need = need.sqr();
+        let (n, k) = self.r.table.steps.below(m, room, cap, |r2| need < r2)?;
+        let high = [Complex64::new(0.0, 0.0); 4];
+        Some((Hop { a: n.a, b: n.b, c: n.c, d: n.d, e: n.e, r: n.r, high, l: n.l }, k))
+    }
+}
+
+/// Pixels `dcs`, ensemble au début s'ils ont leurs pavés, sur le fil appelant. `None` : annulé.
 pub(crate) fn iterate(
     r: &ExpReference,
     dcs: &[ComplexExp],
     limits: PixelLoopLimits,
+    blocks: &[Block<ComplexExp>],
     cancel: &AtomicBool,
 ) -> Option<Vec<LanePixel>> {
-    dispatch::<Px>(&Ctx { r, max: limits.iteration_max, bailout: limits.bailout }, dcs, cancel)
+    let c = Ctx { r, max: limits.iteration_max, bailout: limits.bailout };
+    let mut starts = Vec::new();
+    for b in blocks {
+        let all: Vec<Cx> = b.dcs.iter().map(|&z| Cx::from_exp(z)).collect();
+        let e = all.iter().map(|z| z.e).max().unwrap_or(0);
+        let at: Vec<_> = all.iter().map(|z| z.m * pow2i(z.e - e)).collect();
+        trunk::starts(&c, &at, e, &b.wanted, &mut starts, || cancel.load(Ordering::Relaxed))?;
+    }
+    dispatch::<Px>(&c, dcs, &starts, cancel)
 }

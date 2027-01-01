@@ -236,11 +236,18 @@ fn exp_lanes_keep_the_counts() {
     use crate::fractal::bytecode::pixel_loop_lanes::exp::{iterate, ExpReference};
     let eps = 1.0 / (1u64 << 53) as f64;
     let mut refused = 0;
-    for (stem, step) in [("e401", 6), ("olbaid2", 5), ("e1298", 6), ("e1000", 8)] {
+    // `share` : tronc commun aux pixels voisins.
+    for (stem, step, share) in [
+        ("e401", 6, false), ("olbaid2", 5, false), ("e1298", 6, false), ("e1000", 8, false),
+        ("e401", 6, true), ("olbaid2", 5, true), ("e1298", 6, true), ("e1000", 8, true),
+    ] {
         let g = grid_setup(stem, 256, step);
         let c_max = g.dcs.iter().fold(FloatExp::zero(), |a, d| a.max(d.re.abs() + d.im.abs()));
         let r = ExpReference::new(&g.orbit, c_max, eps).expect("référence");
-        let got = iterate(&r, &g.dcs, g.limits, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        let wanted = (0..g.dcs.len() as u32).map(|k| (k, k)).collect();
+        let near = crate::fractal::bytecode::trunk::Block { dcs: g.dcs.clone(), wanted };
+        let near: Vec<_> = share.then_some(near).into_iter().collect();
+        let got = iterate(&r, &g.dcs, g.limits, &near, &std::sync::atomic::AtomicBool::new(false)).unwrap();
         let ok = |bound: f32, z: Complex64| {
             let shape = crate::fractal::bytecode::interp_batch::PhaseShape::SQUARE;
             crate::fractal::perturbation::delta::exit_undetermined(bound, z, g.orbit.cref, g.limits.bailout, shape)
