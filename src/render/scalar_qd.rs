@@ -159,7 +159,8 @@ impl LaneZ<9> for Cqd {
 /// `dd_stage_escape_test_covers_f64_norm_rounding`).
 #[inline(always)]
 pub(crate) fn step_ok(n: f64, bailout: f64, e: f64) -> bool {
-    n.is_finite() && (n - bailout).abs() > e + NORM_REL * n && e < E_MAX_NL
+    // Sans court-circuit : évalué sur des voies. (n infini ou NaN : faux.)
+    (n < f64::INFINITY) & ((n - bailout).abs() > e + NORM_REL * n) & (e < E_MAX_NL)
 }
 
 /// `LANES` pixels de front, chaque voie rechargée dès qu'elle finit. Chaque
@@ -608,7 +609,7 @@ const QD_LANES: usize = 4;
 
 /// Étage quad-double sur `points` (point exact de chaque pixel, arrondi en
 /// qd). `None` pour un type sans étage qd.
-pub fn qd_stage(params: &FractalParams, points: &[Cqd]) -> Option<Vec<(u32, Complex64, bool)>> {
+pub fn qd_stage(params: &FractalParams, points: &[Cqd], lost: &[u32]) -> Option<Vec<(u32, Complex64, bool)>> {
     let (n, r) = (params.iteration_max, params.bailout);
     let seed = Cqd { re: Qd::from_f64(params.seed.re), im: Qd::from_f64(params.seed.im) };
     macro_rules! go {
@@ -621,11 +622,11 @@ pub fn qd_stage(params: &FractalParams, points: &[Cqd]) -> Option<Vec<(u32, Comp
         _ if crate::render::scalar_lanes::enabled() && crate::render::scalar_lanes::kind_for(params).is_some() =>
         {
             use crate::fractal::bytecode::direct_simd::{QdV, TP_FMA};
-            use crate::render::scalar_lanes::{kind_for, lanes_par};
+            use crate::render::scalar_lanes::{kind_for, lanes_settled};
             let (kind, julia, other) = kind_for(params)?;
             let other = (Qd::from_f64(other.re), Qd::from_f64(other.im));
             let pts: Vec<(Qd, Qd)> = points.iter().map(|p| (p.re, p.im)).collect();
-            Some(lanes_par::<QdV<4>, QdV<4, TP_FMA>, 4>(kind, &pts, other, julia, n, r))
+            Some(lanes_settled::<QdV<4>, QdV<4, TP_FMA>, 4>(params, kind, &pts, other, julia, lost))
         }
         FractalType::BarnsleyJulia => go!(true, seed, move |z: Cqd, e: f64, _: Cqd| barnsley_qd_step(z, e, seed, 0.0)),
         FractalType::BarnsleyMandelbrot => {

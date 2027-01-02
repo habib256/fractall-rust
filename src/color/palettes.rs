@@ -1348,6 +1348,108 @@ pub fn color_for_pixel_with_lut(
     (r, g, b)
 }
 
+/// Mode Smooth, pixels évadés d'une ligne, table présente : mêmes octets que
+/// [`color_for_pixel_with_lut`], sans ses deux logarithmes de bibliothèque.
+///
+/// La position dans le dégradé est calculée par un polynôme à ~1e-12 près. Chaque
+/// composante est un segment de la table tronqué à l'entier : si elle est plus loin
+/// d'un entier que l'erreur majorée, la valeur exacte donne le même octet. Le reste
+/// (~0,1 % des pixels) passe par `exact`.
+pub fn smooth_row(
+    iterations: &[u32],
+    zs: &[Complex64],
+    iter_max: u32,
+    color_repeat: u32,
+    color_offset: f64,
+    lut: &PaletteLut,
+    out: &mut [u8],
+    exact: impl Fn(u32, Complex64) -> (u8, u8, u8),
+) {
+    const N: usize = 32;
+    const SIZE: f64 = PALETTE_LUT_SIZE as f64;
+    let (repeat, max) = (color_repeat.max(1) as f64, iter_max as f64);
+    let scale = repeat / max;
+    for ((its, zs), out) in iterations.chunks(N).zip(zs.chunks(N)).zip(out.chunks_mut(3 * N)) {
+        let (mut nu, mut n2) = ([0.0f64; N], [0.0f64; N]);
+        for (n2, z) in n2.iter_mut().zip(zs) {
+            *n2 = z.re * z.re + z.im * z.im;
+        }
+        for k in 0..N {
+            nu[k] = log2_approx(0.5 * log2_approx(n2[k]));
+        }
+        let mut its_f = [0.0f64; N];
+        for (f, &i) in its_f.iter_mut().zip(its) {
+            *f = i as f64;
+        }
+        // Case de la table, position dans la case, erreur sur celle-ci ; `sure` :
+        // hors de ces bornes, `smooth_iteration` ou `lookup` change de formule.
+        let (mut cell, mut frac, mut slack, mut sure) = ([0.0f64; N], [0.0f64; N], [0.0f64; N], [false; N]);
+        for k in 0..N {
+            let pos = (its_f[k] + 1.0 - nu[k]) * scale + color_offset;
+            let cycle = pos.floor();
+            let t = pos - cycle;
+            let odd = cycle != 2.0 * (0.5 * cycle).floor();
+            let at = (if odd { 1.0 - t } else { t }) * SIZE;
+            cell[k] = at.floor();
+            frac[k] = at - cell[k];
+            slack[k] = (1e-9 * scale + 1e-13 * (1.0 + pos.abs())) * SIZE + 1e-12;
+            sure[k] = (n2[k] > 4.001)
+                & (n2[k] < 1e300)
+                & (nu[k] < its_f[k] + 0.999)
+                & (its_f[k] + 1.0 < max)
+                & (t > 1e-5)
+                & (t < 1.0 - 1e-5)
+                & (frac[k] > 0.001 + slack[k])
+                & (frac[k] < 1.0 - slack[k])
+                & (cell[k] + 1.0 < SIZE);
+        }
+        for (k, rgb) in out.chunks_exact_mut(3).enumerate() {
+            let (iter, z) = (its[k], zs[k]);
+            if iter >= iter_max {
+                rgb.fill(0);
+                continue;
+            }
+            if sure[k] {
+                let i = cell[k] as usize;
+                let (a, b) = (lut.entries[i], lut.entries[i + 1]);
+                let mix = |a: u8, b: u8| {
+                    let (a, d) = (a as i32, b as i32 - a as i32);
+                    let v = a as f64 + d as f64 * frac[k];
+                    let floor = v as i32;
+                    let (up, margin) = (v - floor as f64, 256.0 * slack[k]);
+                    (floor as u8, (d == 0) | ((up > margin) & (up < 1.0 - margin)))
+                };
+                let (r, g, b) = (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2));
+                if r.1 & g.1 & b.1 {
+                    rgb.copy_from_slice(&[r.0, g.0, b.0]);
+                    continue;
+                }
+            }
+            let c = exact(iter, z);
+            rgb.copy_from_slice(&[c.0, c.1, c.2]);
+        }
+    }
+}
+
+/// `log2 x` à moins de 1e-12 près en valeur absolue, pour `x` normal positif
+/// (sinon n'importe quoi). Sans branchement : la boucle appelante se vectorise.
+#[inline(always)]
+fn log2_approx(x: f64) -> f64 {
+    const SQRT_HALF_BITS: u64 = 0x3FE6_A09E_667F_3BCD;
+    // x = m·2^e, m dans [√½, √2).
+    let shifted = x.to_bits().wrapping_sub(SQRT_HALF_BITS);
+    // Exposant entier en f64 par les bits d'un grand nombre (pas de conversion i64).
+    let e = f64::from_bits((shifted >> 52) ^ 0x800 | 0x4330_0000_0000_0000) - 4_503_599_627_372_544.0;
+    let m = f64::from_bits((shifted & 0x000F_FFFF_FFFF_FFFF).wrapping_add(SQRT_HALF_BITS));
+    let s = (m - 1.0) / (m + 1.0);
+    let u = s * s;
+    let mut p = 1.0 / 21.0;
+    for k in [19.0, 17.0, 15.0, 13.0, 11.0, 9.0, 7.0, 5.0, 3.0, 1.0] {
+        p = p * u + 1.0 / k;
+    }
+    e + 2.0 * std::f64::consts::LOG2_E * s * p
+}
+
 /// Décode la couleur RGB pour Nebulabrot (encodée dans iterations et zs).
 ///
 /// Le format d'encodage est:
@@ -1410,6 +1512,57 @@ mod tests {
 
     /// Verrou bug 2026-08-23 : `--enable-interior-detection` ne doit JAMAIS
     /// noircir un pixel échappé (le flag n'est encodé qu'à iter == max).
+    /// Le chemin rapide rend les octets du chemin de référence : z et comptes
+    /// balayant toutes les branches, offsets et répétitions compris.
+    #[test]
+    fn smooth_row_matches_the_reference_byte_for_byte() {
+        let mut seed = 7u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for (palette, space) in [(6u8, ColorSpace::Rgb), (2, ColorSpace::Hsb), (9, ColorSpace::Lch), (25, ColorSpace::Rgb)] {
+            let lut = PaletteLut::new(palette, space);
+            for (max, repeat, offset) in [(2500u32, 40u32, 0.0), (1, 1, 0.0), (37, 3, -7.3), (5_000_000, 120, 0.21), (2, 0, 1e6)] {
+                let its: Vec<u32> = (0..20_011).map(|k| if k % 7 == 0 { k % 5 } else { (rnd() * (max as f64 + 1.0)) as u32 }).collect();
+                let zs: Vec<Complex64> = (0..its.len())
+                    .map(|k| match k % 97 {
+                        0 => Complex64::new(f64::NAN, 1.0),
+                        1 => Complex64::new(0.0, f64::INFINITY),
+                        2 => Complex64::new(0.0, 0.0),
+                        3 => Complex64::new(2.0, 0.0),
+                        4 => Complex64::new(1e200, -1e200),
+                        _ => Complex64::from_polar(10f64.powf(rnd() * if k % 3 == 0 { 40.0 } else { 3.0 } - 0.5), rnd() * 7.0),
+                    })
+                    .collect();
+                let reference = |iter, z| {
+                    color_for_pixel_with_lut(
+                        iter, z, max, palette, repeat, offset, OutColoringMode::Smooth, space, None, None, false, Some(&lut),
+                    )
+                };
+                let mut out = vec![1u8; its.len() * 3];
+                let refused = std::cell::Cell::new(0);
+                smooth_row(&its, &zs, max, repeat, offset, &lut, &mut out, |i, z| {
+                    refused.set(refused.get() + 1);
+                    reference(i, z)
+                });
+                for (k, (&i, &z)) in its.iter().zip(&zs).enumerate() {
+                    let c = reference(i, z);
+                    assert_eq!(out[3 * k..3 * k + 3], [c.0, c.1, c.2], "iter {i}/{max} z {z}");
+                }
+                assert!(max < 100 || refused.get() * 2 < its.len(), "{} exact", refused.get());
+            }
+        }
+    }
+
+    #[test]
+    fn log2_approx_is_within_its_bound() {
+        for k in 0..200_000 {
+            let x = 10f64.powf(k as f64 * 0.0029 - 290.0) * (1.0 + k as f64 * 1e-7);
+            assert!((log2_approx(x) - x.log2()).abs() < 1e-12, "{x}");
+        }
+    }
+
     #[test]
     fn interior_flag_never_blackens_escaped_pixels() {
         let z = Complex64::new(30.0, -30.0); // échappé, im < 0

@@ -1366,6 +1366,7 @@ fn run_density(
 fn main() {
     fractal::gmp_kernels::tune();
     let cli = Cli::parse();
+    io::declare_single_run();
     // La sonde d'itérations s'en sert déjà.
     gpu::fixed::allow(!cli.no_gpu);
 

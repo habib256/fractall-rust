@@ -36,6 +36,8 @@ where
     }
     /// Composantes de la voie `l` (dd : `[hi, lo, 0, 0]`).
     fn words(&self, l: usize) -> [f64; 4];
+    /// Nombre de la voie `l`.
+    fn lane(&self, l: usize) -> Self::Scalar;
     fn tables() -> &'static SinTables<Self::Scalar>;
     fn scalar_zero() -> Self::Scalar;
     /// Composantes d'un nombre (dd : 2, td : 3, qd : 4).
@@ -92,6 +94,10 @@ impl<const L: usize, const M: u8> SinNum<L> for DdV<L, M> {
         [self.hi().0[l], self.lo().0[l], 0.0, 0.0]
     }
     #[inline(always)]
+    fn lane(&self, l: usize) -> Dd {
+        Dd { hi: self.hi().0[l], lo: self.lo().0[l] }
+    }
+    #[inline(always)]
     fn select(m: &[bool; L], a: Self, b: Self) -> Self {
         DdV::from_parts(vselect(m, a.hi(), b.hi()), vselect(m, a.lo(), b.lo()))
     }
@@ -131,6 +137,10 @@ impl<const L: usize, const M: u8> SinNum<L> for TdV<L, M> {
         [self.0[0].0[l], self.0[1].0[l], self.0[2].0[l], 0.0]
     }
     #[inline(always)]
+    fn lane(&self, l: usize) -> Td {
+        Td(std::array::from_fn(|k| self.0[k].0[l]))
+    }
+    #[inline(always)]
     fn select(m: &[bool; L], a: Self, b: Self) -> Self {
         TdV(std::array::from_fn(|i| vselect(m, a.0[i], b.0[i])))
     }
@@ -166,6 +176,10 @@ impl<const L: usize, const M: u8> SinNum<L> for QdV<L, M> {
     #[inline(always)]
     fn words(&self, l: usize) -> [f64; 4] {
         [self.0[0].0[l], self.0[1].0[l], self.0[2].0[l], self.0[3].0[l]]
+    }
+    #[inline(always)]
+    fn lane(&self, l: usize) -> Qd {
+        Qd(std::array::from_fn(|k| self.0[k].0[l]))
     }
     #[inline(always)]
     fn select(m: &[bool; L], a: Self, b: Self) -> Self {

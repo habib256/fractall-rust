@@ -180,7 +180,11 @@ fn lanes_par_is_independent_of_threads_and_neighbours() {
     let run = |threads: usize, kind: LaneKind, seed: f64, pts: &[(Td, Td)]| {
         let julia = matches!(kind, LaneKind::Barnsley | LaneKind::Newton);
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
-        pool.install(|| lanes_par::<TdV<8>, TdV<8, TP_FMA>, 8>(kind, pts, (Td::from_f64(seed), Td::ZERO), julia, 1500, 4.0))
+        let mut out = vec![(0u32, Complex64::new(0.0, 0.0), false); pts.len()];
+        let work = Orbits { points: pts, mids: &[], until: &[], pause: false };
+        let other = (Td::from_f64(seed), Td::ZERO);
+        pool.install(|| lanes_par::<TdV<8>, TdV<8, TP_FMA>, 8>(kind, work, other, julia, 1500, 4.0, &mut out));
+        out
     };
     for kind in ALL {
         let (seed, pts) = edge_scene(kind, 300);
@@ -227,10 +231,11 @@ fn avx2_scalar_lanes_match_baseline_lanes() {
                     let p: Vec<_> = pts.iter().map(|p| ($of(p.0 + dx), $of(p.1 + dy))).collect();
                     let k = ($of(seed), $of(0.1 * seed));
                     let q = AtomicUsize::new(0);
-                    let a = sorted(kind_lanes::<$n, $l>(kind, &p, &q, k, julia, 800, 50.0));
+                    let work = Orbits { points: &p, mids: &[], until: &[], pause: false };
+                    let a = sorted(kind_lanes::<$n, $l>(kind, work, &q, k, julia, 800, 50.0).0);
                     let q = AtomicUsize::new(0);
                     // SAFETY : `avx2` et `fma` détectés ci-dessus.
-                    let b = sorted(unsafe { kind_lanes_avx2::<$nf, $l>(kind, &p, &q, k, julia, 800, 50.0) });
+                    let b = sorted(unsafe { kind_lanes_avx2::<$nf, $l>(kind, work, &q, k, julia, 800, 50.0) }.0);
                     assert!(same(&a, &b), "{kind:?} julia={julia} {}", stringify!($n));
                     assert!(a.iter().any(|r| r.0 > 3), "{kind:?} julia={julia} : scène vide");
                 }

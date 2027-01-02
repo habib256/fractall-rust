@@ -553,6 +553,8 @@ fn render_escape_time_f64_cancellable_with_reuse(
             None => crate::render::scalar_batch::iterate(params, &points, errors),
         }
     };
+    // Un pixel signalé sera refait : inutile de le mener au bout en f64.
+    let stop_flagged = scalar_track == Some(true) && crate::render::scalar_reliability::restarts_from_scratch(params);
     let corrected_directly = scalar_track == Some(true)
         || matches!(tracking, Some((crate::render::std_reliability::StdCorrection::GmpCapped, true)));
     let sink = tiles.and_then(|t| t.sink);
@@ -682,7 +684,7 @@ fn render_escape_time_f64_cancellable_with_reuse(
                 }
             }
             if scalar_batch {
-                let res = crate::render::scalar_batch::iterate(params, &batch_points, &batch_err);
+                let res = crate::render::scalar_batch::iterate_until_flagged(params, &batch_points, &batch_err, stop_flagged);
                 for (&(dj, di), (it, z, unreliable)) in batch_cells.iter().zip(res) {
                     it_rows[dj as usize][di as usize] = it;
                     z_rows[dj as usize][di as usize] = z;
@@ -756,6 +758,9 @@ fn render_escape_time_f64_cancellable_with_reuse(
                     &mut iterations,
                     &mut zs,
                     coarse.is_some().then_some(&mut left_out),
+                    stop_flagged.then_some(&|px: &[usize]| {
+                        iterate_cells(&px.iter().map(|&i| (i % width, i / width)).collect::<Vec<_>>())
+                    }),
                 )?;
             } else if perf_enabled() {
                 eprintln!(
