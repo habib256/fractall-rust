@@ -6,7 +6,7 @@
 //! mis à l'échelle 2^s par décalage exact, puis arrondi en qd. Orbite qd
 //! rejouée depuis les points de contrôle GMP (`orbit_qd`).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 use num_complex::Complex64;
@@ -235,12 +235,15 @@ pub(super) fn correct_pixels_qd(
 /// (second essai sans BLA compris). Si le tier qd est actif (`FRACTALL_QD`), les
 /// pixels qu'il rend fiables dans le budget de travail (sans budget sous le
 /// plafond qd en pixels) reçoivent leur valeur ; renvoie les pixels RESTANTS (pour
-/// la politique GMP). `None` = annulation.
+/// la politique GMP). `None` = annulation. `beyond_reference` : pixel que cet étage
+/// ne peut garantir, mené tout droit aux suivants.
 pub(super) fn qd_stage(
     params: &FractalParams,
     cache: &ReferenceOrbitCache,
     cancel: &AtomicBool,
-    unreliable: Vec<usize>,
+    mut unreliable: Vec<usize>,
+    beyond_reference: Option<usize>,
+    ahead: Option<super::lone_pixel::Ahead>,
     frame_pixels: usize,
     iterations: &mut [u32],
     zs: &mut [Complex64],
@@ -248,11 +251,11 @@ pub(super) fn qd_stage(
     use crate::fractal::bytecode::pixel_loop_qd as q;
     // Graine Mandelbrot non nulle (z₀ ≠ 0, métadonnées éditées à la main) :
     // l'orbite qd de repli et le rebase de la boucle supposent Z[0] = 0.
-    if unreliable.is_empty()
-        || params.seed.re != 0.0
+    if params.seed.re != 0.0
         || params.seed.im != 0.0
         || !q::qd_enabled()
     {
+        unreliable.extend(beyond_reference);
         return Some(unreliable);
     }
     let free = q::qd_escalation_allowed(unreliable.len(), frame_pixels, q::qd_max_fraction())
@@ -263,7 +266,12 @@ pub(super) fn qd_stage(
     let direct_ns =
         map.map_or(f64::INFINITY, |map| super::long_stages::first_width_cost(params, map, &unreliable, cancel));
     let mut rest = Vec::new();
-    match correct_pixels_qd(params, cache, cancel, &unreliable, &mut budget, direct_ns) {
+    let fixed = if unreliable.is_empty() {
+        Some(Vec::new())
+    } else {
+        correct_pixels_qd(params, cache, cancel, &unreliable, &mut budget, direct_ns)
+    };
+    match fixed {
         Some(fixed) => {
             for (idx, it, z, ok) in fixed {
                 if ok {
@@ -279,13 +287,33 @@ pub(super) fn qd_stage(
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    // Un pixel ou trois : une orbite chacun, sur plusieurs cœurs.
+    rest.extend(beyond_reference);
     let plain = params.fractal_type == crate::fractal::FractalType::Mandelbrot && !params.is_hybrid_formula();
+    // Le pixel central a pu être mené pendant l'orbite de référence.
+    let mut central = None;
+    if let Some(ahead) = ahead.filter(|a| a.iteration_max == params.iteration_max && rest.contains(&a.idx)) {
+        let (idx, t) = (ahead.idx, Instant::now());
+        let found = ahead.join(cancel).ok()?;
+        if perf_enabled() {
+            eprintln!("[RELIABILITY-LONE] ahead: done={} waited={:.3}s", found.is_some(), t.elapsed().as_secs_f64());
+        }
+        if let Some((it, z)) = found {
+            (iterations[idx], zs[idx]) = (it, z);
+            rest.retain(|&i| i != idx);
+        }
+        central = Some(idx);
+    }
+    // Un pixel ou trois : une orbite chacun, sur plusieurs cœurs.
     if plain && !rest.is_empty() && rest.len() <= super::lone_pixel::MAX_PIXELS {
         let t = Instant::now();
         let mut over = 0;
+        let length = AtomicU32::new(cache.orbit.z_ref_f64.len().max(1) as u32);
         for &idx in &rest {
-            match super::lone_pixel::exact(params, idx, cancel) {
+            if central == Some(idx) {
+                over += 1;
+                continue;
+            }
+            match super::lone_pixel::exact(params, idx, &length, cancel) {
                 Ok(Some((it, z))) => (iterations[idx], zs[idx]) = (it, z),
                 Ok(None) => over += 1,
                 Err(()) => return None,

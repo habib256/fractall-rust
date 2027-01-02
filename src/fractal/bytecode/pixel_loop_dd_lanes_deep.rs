@@ -106,13 +106,14 @@ impl Px {
         CxDd::new(Dd { hi: z[0], lo: z[1] }, Dd { hi: z[2], lo: z[3] }, 0)
     }
 
+    /// Saut, et sa pente ; `None` : aucun ne convient.
     #[inline(always)]
-    fn jump(&mut self, c: &Ctx) -> bool {
+    fn jump(&mut self, c: &Ctx) -> Option<FloatExp> {
         let h = self.d.hi();
-        let Some(node) = c.table.lookup(self.m, FloatExp::new(h.m.norm_sqr(), 2 * h.e)) else { return false };
+        let node = c.table.lookup(self.m, FloatExp::new(h.m.norm_sqr(), 2 * h.e))?;
         let (n, m) = (self.n + node.l, self.m + node.l as usize);
         if n > c.max || m >= c.z.plain.len() || !(self.err * 2.0 <= node.r) {
-            return false;
+            return None;
         }
         let (next, moved, slope) = if c.table.high {
             node.apply_high(self.d, self.dc, self.err)
@@ -123,14 +124,15 @@ impl Px {
         // Saut qui peut passer par-dessus l'évasion : pas direct.
         let w = c.z.plain[m];
         if !((w[0] * w[0] + w[2] * w[2]).sqrt() * (1.0 + 1e-15) + moved.to_f64() < c.bailout * (1.0 - BAND)) {
-            return false;
+            return None;
         }
+        let slope = FloatExp::new(slope, node.a.e);
         if c.track {
             let local = moved * (c.table.epsilon * node.l as f64 + 2.0 * GAMMA_DD);
-            self.err = self.err * FloatExp::new(slope, node.a.e) + local;
+            self.err = self.err * slope + local;
         }
         (self.n, self.m, self.d) = (n, m, next);
-        true
+        Some(slope)
     }
 
     fn step(&mut self, c: &Ctx) {
@@ -149,7 +151,7 @@ impl Px {
     #[inline(always)]
     fn settle(&mut self, c: &Ctx) -> Option<LaneResult> {
         loop {
-            if !(c.table.aligned(self.m) && self.jump(c)) {
+            if !(c.table.aligned(self.m) && self.jump(c).is_some()) {
                 if self.d.e >= ORDINARY {
                     return None;
                 }
@@ -159,6 +161,53 @@ impl Px {
                 return Some(r);
             }
         }
+    }
+}
+
+/// Mène seul le pixel central depuis la fin de la référence ([`super::central`]).
+pub(super) fn central(
+    z: DdOrbit,
+    table: &QuadTableExp<FineDd>,
+    limits: &PixelLoopLimits,
+    start: &super::Start,
+) -> Result<(u32, Complex64), bool> {
+    let stop = FloatExp::from_f64(reliability_runaway());
+    let c = Ctx { z, table, reach: &[], max: limits.iteration_max, bailout: limits.bailout, track: true, stop };
+    let last = z.exact.len() - 1;
+    let mut p = Px::new(0, CxDd::ZERO);
+    (p.n, p.d) = (last as u32, c.exact(last));
+    p.err = start.err + p.d.hi().l1() * U_DD;
+    // Part de la borne due à l'erreur de départ : ce qu'un étage plus précis, qui lit
+    // la même référence, aurait au moins.
+    let mut from_ref = start.err;
+    loop {
+        let (near, size) = (c.exact(p.m).add(p.d).hi().abs().to_f64(), p.err.to_f64());
+        if size > 1e-3 && from_ref.to_f64() > 0.9 * size {
+            return Err(true);
+        }
+        // Dans la bande d'erreur du cercle, l'évasion n'est pas déterminée.
+        if (near - c.bailout).abs() <= size + 1e-12 * c.bailout {
+            return Err(false);
+        }
+        if let Some((n, w, bound)) = p.arrive(&c) {
+            let sure = bound.is_finite() && (n >= c.max || size < 0.01 * w.norm());
+            return if sure { Ok((n, w)) } else { Err(false) };
+        }
+        let (before, m) = (p.err, p.m);
+        let full = c.exact(m).add(p.d).hi().abs();
+        // Un saut ne quitte pas le voisinage de la référence : sa pente vaut celle de
+        // `marks` à un facteur bien moindre que 4 près.
+        let jumped = if c.table.aligned(m) { p.jump(&c) } else { None };
+        let (slope, added) = match jumped {
+            Some(slope) => (slope, start.marks[(p.m - 1) >> 5] * 4.0),
+            None => {
+                p.step(&c);
+                let w = &c.z.plain[p.m];
+                (full * 2.0 + before, start.unit * (w[0].abs() + w[2].abs() + start.c_abs))
+            }
+        };
+        from_ref = from_ref * slope;
+        p.err = p.err + added;
     }
 }
 
