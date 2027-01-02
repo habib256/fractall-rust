@@ -15,15 +15,21 @@
 //! La production saute par la table du second ordre ([`QuadTable`]), qui laisse 4 à
 //! 10 fois moins de pas directs ; la table linéaire de la boucle mono-pixel sert
 //! le verrou bit à bit.
+//!
+//! Les pixels voisins font d'abord leur chemin commun d'un bloc ([`trunk`]) ; une voie
+//! reprend chacun là où il s'en sépare.
 
 use num_complex::Complex64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::bla_dual::{BlaTableUnified, BLA_SKIP_LEVELS};
 use super::bla_quad::{self, QuadTable};
+use super::bla_quad_exp::Cx;
 use super::pixel_loop::PixelLoopLimits;
+use super::trunk::{self, Block, Hop, Path, Start};
 use super::reliability::{ShadowTracker, StepCount, StepObserver, GAMMA, U};
 use crate::fractal::perturbation::orbit::ReferenceOrbit;
+use crate::fractal::perturbation::types::{pow2i, FloatExp};
 
 const L: usize = 8;
 
@@ -248,6 +254,8 @@ trait Lane: Copy {
     type Point: Copy;
     type Ctx<'a>;
     fn new(idx: usize, c: &Self::Ctx<'_>, dc: Self::Point) -> Self;
+    /// Pixel repris là où son tronc commun s'arrête.
+    fn resume(c: &Self::Ctx<'_>, dc: Self::Point, s: &Start) -> Self;
     fn idle(c: &Self::Ctx<'_>) -> Self;
     fn settle(&mut self, c: &Self::Ctx<'_>) -> bool;
     fn result(&self, c: &Self::Ctx<'_>) -> LanePixel;
@@ -265,6 +273,14 @@ impl Lane for Px {
     #[inline(always)]
     fn new(idx: usize, c: &Ctx, dc: Complex64) -> Self {
         Px::new(idx, dc, c.epsilon)
+    }
+    #[inline(always)]
+    fn resume(c: &Ctx, dc: Complex64, s: &Start) -> Self {
+        let mut p = Px::new(s.idx, dc, c.epsilon);
+        let f = pow2i(s.e);
+        (p.n, p.m, p.delta, p.track.err) = (s.n, s.m, s.delta * f, s.err * f);
+        (p.z_sqr, p.d_sqr) = ((p.z_ref(c) + p.delta).norm_sqr(), p.delta.norm_sqr());
+        p
     }
     fn idle(c: &Ctx) -> Self {
         Px::new(usize::MAX, Complex64::new(0.0, 0.0), c.epsilon)
@@ -454,17 +470,86 @@ impl Round for Avx2 {
     }
 }
 
-/// Itère les pixels `dcs`. `None` si `cancel`.
+/// Référence et sauts d'ordre 5, lus par le tronc commun.
+struct Shared<'a, 'b> {
+    c: &'a Ctx<'b>,
+    table: &'a QuadTable<Complex64>,
+    /// Exposant de `1/s`.
+    up: i32,
+}
+
+impl Path for Shared<'_, '_> {
+    fn len(&self) -> usize {
+        self.c.r.at.len()
+    }
+    #[inline(always)]
+    fn z(&self, m: usize) -> Cx {
+        let a = &self.c.r.at[m];
+        Cx::from_f64(Complex64::new(a[0], a[1]))
+    }
+    fn atom_truncated(&self) -> bool {
+        self.c.r.atom_truncated
+    }
+    fn max(&self) -> u32 {
+        self.c.max
+    }
+    fn bailout(&self) -> f64 {
+        self.c.bailout_sqr.sqrt()
+    }
+    fn epsilon(&self) -> f64 {
+        self.c.epsilon
+    }
+    #[inline(always)]
+    fn hop(&self, m: usize, room: usize, cap: u32, need: FloatExp) -> Option<(Hop, u32)> {
+        let steps = &self.table.steps;
+        if !steps.aligned(m) {
+            return None;
+        }
+        let need = need.mantissa * pow2i((need.exponent + self.up).min(1000));
+        let (n, k) = steps.below(m, room, cap, |r| need < r)?;
+        let x = |z| Cx::new(z, self.up);
+        let (a, b) = (Cx::from_f64(n.a), Cx::from_f64(n.b));
+        let r = FloatExp::new(n.r, -self.up);
+        Some((Hop { a, b, c: x(n.c), d: x(n.d), e: x(n.e), r, high: n.high, l: n.l }, k))
+    }
+}
+
+/// Départ de chaque pixel demandé, au bout de son tronc commun.
+fn shared_starts(
+    c: &Ctx,
+    table: &QuadTable<Complex64>,
+    blocks: &[Block<Complex64>],
+    cancel: &AtomicBool,
+) -> Option<Vec<Start>> {
+    let exponent = |x: f64| Cx::from_f64(Complex64::new(x, 0.0)).e;
+    let path = Shared { c, table, up: exponent(table.up) };
+    let mut out = Vec::new();
+    for b in blocks {
+        let e = exponent(b.dcs.iter().fold(0.0, |t, z| z.re.abs().max(z.im.abs()).max(t))).max(-1000);
+        let down = pow2i(-e);
+        let at: Vec<_> = b.dcs.iter().map(|z| z * down).collect();
+        trunk::starts(&path, &at, e, &b.wanted, &mut out, || cancel.load(Ordering::Relaxed))?;
+    }
+    Some(out)
+}
+
+/// Itère les pixels `dcs`, ensemble au début s'ils ont leurs pavés ([`trunk`]). `None`
+/// si `cancel`.
 pub(crate) fn iterate(
     r: &LaneReference,
     bla: Jumps,
     dcs: &[Complex64],
     limits: PixelLoopLimits,
     epsilon: f64,
+    blocks: &[Block<Complex64>],
     cancel: &AtomicBool,
 ) -> Option<Vec<LanePixel>> {
     let c = Ctx { r, bla, max: limits.iteration_max, bailout_sqr: limits.bailout * limits.bailout, epsilon };
-    dispatch::<Px>(&c, dcs, cancel)
+    let starts = match bla {
+        Jumps::Quad(table) if !blocks.is_empty() => shared_starts(&c, table, blocks, cancel)?,
+        _ => Vec::new(),
+    };
+    dispatch::<Px>(&c, dcs, &starts, cancel)
 }
 
 /// Pas d'un pixel par ces sauts (essai qui choisit entre eux et Harmonic LA).
@@ -490,23 +575,23 @@ pub(crate) fn limits_supported(l: &PixelLoopLimits) -> bool {
 }
 
 /// [`run`] sur le meilleur jeu d'instructions du CPU.
-fn dispatch<P: Lane>(c: &P::Ctx<'_>, dcs: &[P::Point], cancel: &AtomicBool) -> Option<Vec<LanePixel>> {
+fn dispatch<P: Lane>(c: &P::Ctx<'_>, dcs: &[P::Point], starts: &[Start], cancel: &AtomicBool) -> Option<Vec<LanePixel>> {
     #[cfg(target_arch = "x86_64")]
     if cfg!(all(target_feature = "avx2", target_feature = "fma")) || crate::fractal::eft::avx2_fma_dispatch() {
         // SAFETY : `avx2` et `fma` à la compilation, ou détectés.
-        return unsafe { run_avx2::<P>(c, dcs, cancel) };
+        return unsafe { run_avx2::<P>(c, dcs, starts, cancel) };
     }
-    run::<Portable, P>(c, dcs, cancel)
+    run::<Portable, P>(c, dcs, starts, cancel)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-fn run_avx2<P: Lane>(c: &P::Ctx<'_>, dcs: &[P::Point], cancel: &AtomicBool) -> Option<Vec<LanePixel>> {
-    run::<Avx2, P>(c, dcs, cancel)
+fn run_avx2<P: Lane>(c: &P::Ctx<'_>, dcs: &[P::Point], starts: &[Start], cancel: &AtomicBool) -> Option<Vec<LanePixel>> {
+    run::<Avx2, P>(c, dcs, starts, cancel)
 }
 
 #[inline(always)]
-fn run<R: Round, P: Lane>(c: &P::Ctx<'_>, dcs: &[P::Point], cancel: &AtomicBool) -> Option<Vec<LanePixel>> {
+fn run<R: Round, P: Lane>(c: &P::Ctx<'_>, dcs: &[P::Point], starts: &[Start], cancel: &AtomicBool) -> Option<Vec<LanePixel>> {
     const FREE: usize = usize::MAX;
     let (at, max, bailout_sqr) = P::frame(c);
     let mut out = vec![LanePixel::default(); dcs.len()];
@@ -546,7 +631,10 @@ fn run<R: Round, P: Lane>(c: &P::Ctx<'_>, dcs: &[P::Point], cancel: &AtomicBool)
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
-                *p = P::new(next, c, dcs[next]);
+                *p = match starts.get(next) {
+                    Some(s) => P::resume(c, dcs[s.idx], s),
+                    None => P::new(next, c, dcs[next]),
+                };
                 (next, live) = (next + 1, live + 1);
             }
             p.put(&mut v, l, c);

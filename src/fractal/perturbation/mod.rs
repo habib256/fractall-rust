@@ -88,6 +88,7 @@ use std::time::Instant;
 use num_complex::Complex64;
 use rayon::prelude::*;
 
+use crate::fractal::bytecode::trunk;
 use crate::fractal::bytecode::compile_formula;
 use crate::fractal::bytecode::pixel_loop_gmp::iterate_pixel_gmp;
 use crate::fractal::gmp::{complex_from_xy, complex_to_complex64, iterate_point_mpc, MpcParams};
@@ -1913,12 +1914,18 @@ pub fn render_perturbation_with_cache(
                 let run = |cells: &[(usize, usize)]| {
                     let dcs = cells.iter().map(|&(di, dj)| dc_at(x0 + di, y0 + dj));
                     let orbit = &cache_ref.orbit;
+                    // Pavés voisins suivis d'un bloc (`bytecode::trunk`).
+                    let all = || cells.iter().map(|&(di, dj)| (x0 + di, y0 + dj)).filter(|_| delta::trunk_enabled());
                     let out = match (&f64_lanes, &exp_lanes) {
                         (Some(frame), _) => {
                             let dcs: Vec<_> = dcs.map(|dc| dc.to_complex64_approx()).collect();
-                            frame.iterate(params, orbit, &dcs, cancel)
+                            let near = trunk::blocks(all(), (width, height), |i, j| dc_at(i, j).to_complex64_approx());
+                            frame.iterate(params, orbit, &dcs, &near, cancel)
                         }
-                        (_, Some(frame)) => frame.iterate(params, orbit, &dcs.collect::<Vec<_>>(), cancel),
+                        (_, Some(frame)) => {
+                            let near = trunk::blocks(all(), (width, height), dc_at);
+                            frame.iterate(params, orbit, &dcs.collect::<Vec<_>>(), &near, cancel)
+                        }
                         _ => None,
                     };
                     cancelled.fetch_or(out.is_none(), Ordering::Relaxed);
