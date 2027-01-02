@@ -270,8 +270,17 @@ pub(super) struct Plan {
 }
 
 /// Accès partagé d'un étage à ses voisins (cf. `orbit_pipe`).
+pub(super) struct Shared(*const Plan, [Buffers; MAX_STAGES]);
+
+// Les descripteurs des étages restent immuables pendant le tronçon. Seules
+// les zones de données pointées sont modifiées, chacune par son étage.
 #[derive(Clone, Copy)]
-pub(super) struct Shared(*mut Plan);
+struct Buffers {
+    hist: *mut f64,
+    msg: *mut f64,
+    work: *mut f64,
+}
+
 // SAFETY : chaque étage n'écrit que ses propres tampons ; les lectures croisées
 // sont ordonnées par les compteurs d'`orbit_pipe`.
 unsafe impl Send for Shared {}
@@ -417,7 +426,12 @@ impl Plan {
     }
 
     pub fn shared(&mut self) -> Shared {
-        Shared(self)
+        let null = std::ptr::null_mut();
+        let mut buffers = [Buffers { hist: null, msg: null, work: null }; MAX_STAGES];
+        for (b, st) in buffers.iter_mut().zip(&mut self.stages) {
+            *b = Buffers { hist: st.hist.as_mut_ptr(), msg: st.msg.as_mut_ptr(), work: st.work.as_mut_ptr() };
+        }
+        Shared(self, buffers)
     }
 
     /// Point porté par la somme des premiers blocs.
@@ -446,7 +460,7 @@ impl Shared {
     /// # Safety
     /// Étages du plan en vie ; `i` est l'étage de l'appelant.
     #[inline]
-    pub unsafe fn prefetch(self, i: usize, k: usize, read: bool, write: bool) {
+    pub unsafe fn prefetch(&self, i: usize, k: usize, read: bool, write: bool) {
         use std::arch::x86_64::{_mm_prefetch, _MM_HINT_ET0, _MM_HINT_T0};
         let (n, count) = ((*self.0).n, (*self.0).stages.len());
         let stages = (*self.0).stages.as_ptr();
@@ -478,24 +492,25 @@ impl Shared {
     /// pendant l'appel ; personne d'autre n'exécute l'étage `i` ni ne lit sa case
     /// `k` de message ou sa case `k + 1` d'historique.
     #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn step(self, i: usize, k: usize, last: bool, out: Option<&mut Point>) -> bool {
+    pub unsafe fn step(&self, i: usize, k: usize, last: bool, out: Option<&mut Point>) -> bool {
         use std::slice::{from_raw_parts, from_raw_parts_mut};
         let plan = self.0;
         let n = (*plan).n;
-        let stages = (*plan).stages.as_mut_ptr();
-        let st = &mut *stages.add(i);
+        let stages = (*plan).stages.as_ptr();
+        let st = &*stages.add(i);
         let (s, e, t) = (st.s, st.e, st.t);
         let (len, block) = (e - s + 1, round4(e - s + 1));
-        let hist = st.hist.as_mut_ptr();
+        let hist = self.1[i].hist;
         let (x, y) = (from_raw_parts(hist.add(st.at(k, 0)), block), from_raw_parts(hist.add(st.at(k, 1)), block));
         let next = (from_raw_parts_mut(hist.add(st.at(k + 1, 0)), block), from_raw_parts_mut(hist.add(st.at(k + 1, 1)), block));
         let (nx, ny) = next;
         let (rn, zn) = st.parts(n);
         let msg = st.message(n);
-        let msg = from_raw_parts_mut(st.msg.as_mut_ptr().add((k % RING) * msg), msg);
+        let msg = from_raw_parts_mut(self.1[i].msg.add((k % RING) * msg), msg);
         let (rests, sums) = msg.split_at_mut(2 * rn);
         let (zx, zy) = sums.split_at_mut(zn);
-        let mut bufs = st.work.chunks_exact_mut(wide(n));
+        let work = from_raw_parts_mut(self.1[i].work, st.work.len());
+        let mut bufs = work.chunks_exact_mut(wide(n));
         let mut buf = || &mut bufs.next().unwrap()[PAD..];
         let (ax, ay, f2) = (buf(), buf(), buf());
         let (count, guard) = ((*plan).stages.len(), (*plan).guard);

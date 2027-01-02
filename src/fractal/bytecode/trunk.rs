@@ -530,7 +530,13 @@ fn cover(c: &[C], who: &[u32], e: i32) -> Place {
         lo = C::new(lo.re.min(p.re), lo.im.min(p.im));
         hi = C::new(hi.re.max(p.re), hi.im.max(p.im));
     }
-    let at = (lo + hi) * 0.5;
+    // La coupe utilise « > ». Entre deux flottants consécutifs, un milieu
+    // arrondi au plus grand renverrait tout le groupe dans le même quart.
+    let mid = |a: f64, b: f64| {
+        let m = (a + b) * 0.5;
+        if m >= b { a } else { m }
+    };
+    let at = C::new(mid(lo.re, hi.re), mid(lo.im, hi.im));
     let size = who.iter().fold(0.0f64, |s, &k| s.max((c[k as usize] - at).norm()));
     Place { at, size: size * (1.0 + 1e-12), e }
 }
@@ -648,6 +654,17 @@ fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_coordinates_can_still_split() {
+        let lo = 1.0 + f64::EPSILON;
+        let hi = lo + f64::EPSILON;
+        assert_eq!((lo + hi) * 0.5, hi);
+        let c = [C::new(lo, -hi), C::new(hi, -lo)];
+        let place = cover(&c, &[0, 1], 0);
+        assert!(lo <= place.at.re && place.at.re < hi);
+        assert!(-hi <= place.at.im && place.at.im < -lo);
+    }
 
     fn sample(seed: u64, deg: usize) -> Poly {
         let mut x = seed;

@@ -19,6 +19,7 @@ fn gap(a: &Complex, b: &Complex) -> i64 {
 /// points lus sont les arrondis du vrai `z`.
 #[test]
 fn fixed_steps_stay_within_the_stated_error() {
+    if !super::super::orbit_fixed::supported() { return; }
     for n in (7..=40).chain([53, 64, 90, 108, 150, 260, 420]) {
         let wide = 49 * n as u32 * 2 + 300;
         for (k, (re, im)) in [("-0.7436438870371587", "0.1318259042053119"), ("-1.9999999", "1e-40"), ("0.2", "-0.02"), ("-0.1", "-0.75")].iter().enumerate() {
@@ -61,6 +62,7 @@ fn fixed_steps_stay_within_the_stated_error() {
 /// une orbite à précision double.
 #[test]
 fn pipeline_matches_one_thread_and_the_exact_orbit() {
+    if !super::super::orbit_fixed::supported() { return; }
     for (n, re, im, steps) in [
         (19usize, "-0.743643887037158704752191506114774", "0.131825904205311970493132056385139", 3000usize),
         (55, "-1.9", "0", 400),
@@ -116,6 +118,7 @@ fn pipeline_matches_one_thread_and_the_exact_orbit() {
 /// Fils endormis puis rappelés, moteur lâché à tout moment : pas de blocage.
 #[test]
 fn sleeping_helpers_come_back() {
+    if !super::super::orbit_fixed::supported() { return; }
     let c = Complex::with_val(4000, (-0.1, 0.65));
     for round in 0..20 {
         let mut pipe = Pipe::new(&c, false, 8, MAX_STAGES);
@@ -133,6 +136,7 @@ fn sleeping_helpers_come_back() {
 #[test]
 #[ignore]
 fn bench_pipeline() {
+    if !super::super::orbit_fixed::supported() { return; }
     for n in [7usize, 19, 27, 39, 51, 63, 79, 111, 151, 259, 369] {
         let bits = 49 * n as u32;
         let c = Complex::with_val(bits, (Float::parse("-0.1010963684562123123213218768761").unwrap(), Float::parse("0.6562865108914").unwrap())) / 1.0000001f64;
@@ -155,4 +159,41 @@ fn bench_pipeline() {
             println!("n={n:4} guard={guard} fils×pas 1×1024 4×1024 8×1024 8×160 8×40 :{line} | {:?}", super::super::orbit_fixed::cuts(n, guard, MAX_STAGES));
         }
     }
+}
+
+/// Un fil sans travail sur le tronçon court peut être rappelé dès le suivant.
+#[test]
+fn changing_stage_counts_match_one_thread() {
+    if !super::super::orbit_fixed::supported() {
+        return;
+    }
+    let c = Complex::with_val(6000, (-0.1, 0.2));
+    let mut serial = Pipe::new(&c, false, 1, MAX_STAGES);
+    let mut parallel = Pipe::new(&c, false, MAX_STAGES + 1, MAX_STAGES);
+    parallel.start();
+    let mut a = Complex::new(6000);
+    let mut b = a.clone();
+    for n in [19, 111, 39, 79].into_iter().cycle().take(400) {
+        let run = |pipe: &mut Pipe, z: &mut Complex| {
+            pipe.run(z, n, 1, 49 * n as u32, 4, false, |_, _| Next::Go)
+        };
+        assert_eq!(run(&mut serial, &mut a), run(&mut parallel, &mut b));
+        assert_eq!(a, b);
+    }
+}
+
+#[test]
+#[cfg(panic = "unwind")]
+fn reader_panic_stops_helpers_before_releasing_plan() {
+    if !super::super::orbit_fixed::supported() {
+        return;
+    }
+    let c = Complex::with_val(4000, (-0.1, 0.2));
+    let mut pipe = Pipe::new(&c, false, 8, MAX_STAGES);
+    let mut z = Complex::new(4000);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pipe.run(&mut z, 79, 1, 4000, 2000, false, |_, _| panic!("reader"));
+    }));
+    assert!(result.is_err());
+    assert!(pipe.helpers.is_empty());
 }

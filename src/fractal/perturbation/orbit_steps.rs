@@ -81,7 +81,7 @@ impl Engine {
     /// fixe dépasserait celle d'un pas MPFR.
     pub(super) fn new(c: &Complex, prec: u32, real_start: bool) -> Option<Self> {
         let size = |v: &Float| v.get_exp().map_or(i64::MIN, |e| e as i64);
-        let small = 1 - size(c.real()).max(size(c.imag()));
+        let small = 1i64.saturating_sub(size(c.real()).max(size(c.imag())));
         if !enabled() || small > 64 || small < -2 {
             return None;
         }

@@ -108,7 +108,7 @@ impl State {
         let mut wait = Wait(0);
         while self.done[who].0.load(Ordering::Acquire) + slack <= k + ahead {
             let stop = self.stop.0.load(Ordering::Acquire);
-            if stop < k {
+            if stop < k || self.quit.load(Ordering::Relaxed) {
                 return false;
             }
             ahead = BATCH.min(stop - k);
@@ -262,16 +262,31 @@ impl Pipe {
         // Un seul étage : aucun fil à réveiller.
         let alone = self.helpers.is_empty() || stages == 1;
         if !alone {
-            *st.job.lock().unwrap() = Some(Arc::clone(&job));
+            // Publier le numéro et le travail sous le même verrou. Un fil
+            // inutilisé au tour précédent peut encore être en train de le lire.
+            let mut slot = st.job.lock().unwrap();
+            *slot = Some(Arc::clone(&job));
             let used = self.helpers.len().min(stages);
             st.busy.0.store(used, Ordering::Relaxed);
             st.round.0.fetch_add(1, Ordering::SeqCst);
+            drop(slot);
             for (h, asleep) in self.helpers.iter().zip(&st.asleep).take(used) {
                 if asleep.load(Ordering::SeqCst) {
                     h.thread().unpark();
                 }
             }
         }
+        // Si le lecteur panique, arrêter les fils AVANT de libérer le plan
+        // dont ils ont les pointeurs. En temps normal, busy suffit.
+        struct Running<'a>(&'a State, &'a mut Vec<JoinHandle<()>>);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    quit(self.0, self.1);
+                }
+            }
+        }
+        let running = Running(st, &mut self.helpers);
         let mut last_read = false;
         let mut k = 0;
         loop {
@@ -282,6 +297,9 @@ impl Pipe {
             } else {
                 let mut wait = Wait(0);
                 while st.done[stages - 1].0.load(Ordering::Acquire) <= k && !st.stopped(k) {
+                    if st.quit.load(Ordering::Relaxed) {
+                        panic!("orbit pipeline: helper failed");
+                    }
                     wait.once();
                 }
                 if st.stopped(k) {
@@ -307,12 +325,13 @@ impl Pipe {
         if !alone {
             let mut wait = Wait(0);
             while st.busy.0.load(Ordering::Acquire) != 0 {
-                if self.helpers.iter().any(|h| h.is_finished()) {
+                if running.1.iter().any(|h| h.is_finished()) {
                     panic!("orbit pipeline: a helper thread stopped in the middle of a run");
                 }
                 wait.once();
             }
         }
+        drop(running);
         let end = st.stop.0.load(Ordering::Acquire);
         plan.store(end, z, prec);
         self.plans.push_front(plan);
@@ -335,6 +354,15 @@ impl Drop for Pipe {
 }
 
 fn helper(st: &State, w: usize, threads: usize) {
+    struct Failure<'a>(&'a State);
+    impl Drop for Failure<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.quit.store(true, Ordering::Release);
+            }
+        }
+    }
+    let _failure = Failure(st);
     let mut seen = 0;
     let mut wait = Wait(0);
     loop {
@@ -353,8 +381,11 @@ fn helper(st: &State, w: usize, threads: usize) {
             }
             continue;
         }
-        seen = round;
-        let job = st.job.lock().unwrap().clone();
+        let job = {
+            let slot = st.job.lock().unwrap();
+            seen = st.round.0.load(Ordering::Relaxed);
+            slot.clone()
+        };
         if let Some(job) = job {
             let threads = threads.min(job.stages);
             if w < threads {
