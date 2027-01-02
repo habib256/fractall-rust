@@ -520,7 +520,7 @@ pub fn save_png_rgb_with_metadata_aa(
     let idat = super::png_idat::encode_rgb(buffer, width as usize, height as usize);
 
     // Écrire le PNG avec métadonnées via le crate png
-    super::atomic::write_atomic_if(output, super::atomic::worth_syncing(), |file| {
+    super::atomic::write_atomic(output, |file| {
         let mut writer = BufWriter::new(file);
         let mut encoder = Encoder::new(&mut writer, width, height);
         encoder.set_color(png::ColorType::Rgb);

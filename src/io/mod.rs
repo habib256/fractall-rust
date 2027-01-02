@@ -1,5 +1,4 @@
 pub(crate) mod atomic;
-pub use atomic::declare_single_run;
 pub mod png;
 mod png_idat;
 pub mod exr;
