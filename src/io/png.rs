@@ -151,6 +151,24 @@ pub fn colorize_buffers(
         });
     }
 
+    // Mode par défaut : lignes entières, mêmes octets (`smooth_row`).
+    if let Some(lut) = lut.as_deref().filter(|_| {
+        params.color.out_coloring_mode == crate::fractal::OutColoringMode::Smooth
+            && iterations.len() >= w * h
+            && zs.len() >= w * h
+            && w * h > 0
+    }) {
+        let mut out = vec![0u8; w * h * 3];
+        out.par_chunks_mut(w * 3).zip(iterations.par_chunks(w)).zip(zs.par_chunks(w)).for_each(|((row, its), zs)| {
+            let color = &params.color;
+            crate::color::smooth_row(
+                its, zs, params.iteration_max, color.color_repeat, color.color_offset, lut, row,
+                |iter, z| palette_color(params, Some(lut), iter, z, None, None),
+            );
+        });
+        return out;
+    }
+
     let relief = params.color.out_coloring_mode == crate::fractal::OutColoringMode::Distance3D
         && distances.len() == w * h;
     let distances_in_view = view_scale(params);
@@ -499,20 +517,14 @@ pub fn save_png_rgb_with_metadata_aa(
     // Sérialiser en JSON
     let metadata_json = serde_json::to_string(&params_to_save)?;
 
+    let idat = super::png_idat::encode_rgb(buffer, width as usize, height as usize);
+
     // Écrire le PNG avec métadonnées via le crate png
     super::atomic::write_atomic(output, |file| {
         let mut writer = BufWriter::new(file);
         let mut encoder = Encoder::new(&mut writer, width, height);
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
-        // Encodage rapide (fdeflate ultra-fast) au lieu du défaut `Balanced`
-        // (zlib niveau 6). La sauvegarde dominait le wall-clock des rendus rapides
-        // (gt5 1024² : rendu 130 ms mais sauvegarde 280 ms) — F3 en batch Linux ne
-        // sauve rien (EXR no-op), d'où un ratio speed trompeur. Fast rend le PNG
-        // ~5× plus vite pour ~1.5× la taille : bon compromis pour un renderer qui
-        // sauve chaque frame (PNG reste lossless → pixels identiques, goldens OK).
-        encoder.set_compression(png::Compression::Fast);
-
         // Ajouter le chunk tEXt avec les métadonnées
         encoder.add_text_chunk(METADATA_KEY.to_string(), metadata_json)?;
         encoder.add_itxt_chunk(
@@ -521,7 +533,10 @@ pub fn save_png_rgb_with_metadata_aa(
         )?;
 
         let mut png_writer = encoder.write_header()?;
-        png_writer.write_image_data(buffer)?;
+        // Encodeur maison sur tous les cœurs (`png_idat`) : sans perte, comme tout PNG.
+        for part in &idat {
+            png_writer.write_chunk(png::chunk::IDAT, part)?;
+        }
         png_writer.finish()?;
 
         writer.flush()?;

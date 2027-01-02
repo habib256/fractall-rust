@@ -10,6 +10,23 @@ technique vit dans `TODO.md`, `CLAUDE.md`, `SCORECARD.md` et l'historique git.
 
 ## [Non publié]
 
+### Performance
+- Zooms profonds de Mandelbrot sur les processeurs x86-64 avec AVX2 et FMA.
+  Plusieurs cœurs calculent ensemble l’orbite de référence en virgule fixe.
+  Le moteur revient à MPFR quand la précision ou la largeur l’exige.
+- Les pixels voisins partagent le début de leur trajectoire, y compris au-delà
+  du zoom 1e280. Sur les images de dimensions impaires, le calcul du pixel
+  central peut commencer pendant celui de la référence.
+- Le GPU traite les calculs en virgule fixe par tuiles et regroupe plusieurs
+  itérations de Barnsley. Le processeur reprend les cas incertains.
+- Coloration vectorisée et compression PNG sans perte en parallèle.
+  L’écriture atomique conserve la synchronisation sur disque pour tous les rendus.
+
+### Corrigé
+- Le moteur peut désormais garantir le compte du pixel central de `wfs2`,
+  `wfs4`, `wfs_extended` et `infinity`. Les limites de travail restent en place
+  et le moteur signale les pixels qui les dépassent.
+
 ### Retiré
 - Sources de Fraktaler-3 et mesures qui s'y comparaient : axe `parity` et ratio
   de vitesse du harness, `harness.py adjudicate`, `compare_f3.py`,

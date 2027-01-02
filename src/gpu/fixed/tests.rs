@@ -18,8 +18,11 @@ fn kernels_are_valid_wgsl() {
     let maps = phases.iter().map(|p| Map::Phases(p)).chain([Map::Barnsley, Map::HalfPower(2), Map::HalfPower(4)]);
     for map in maps {
         assert!(wgsl::supported(map));
-        for n in [5, 9, 13, 36] {
-            let source = wgsl::shader(map, n).unwrap();
+        for n in [5, 9, 13, 36, 119, 250] {
+            if n > UNROLLED && !tiled(map, n) {
+                continue;
+            }
+            let source = source(map, n).unwrap();
             let module = naga::front::wgsl::parse_str(&source)
                 .unwrap_or_else(|e| panic!("{n} : {}", e.emit_to_string(&source)));
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
@@ -65,7 +68,7 @@ fn counts_match_the_processor() {
     let cancel = AtomicBool::new(false);
     for (name, map, (cx, cy)) in maps {
         let root = matches!(map, Map::HalfPower(_));
-        for (width, julia) in [(9, false), (22, false), (if root { 13 } else { 36 }, true)] {
+        for (width, julia) in [(9, false), (22, false), (if root { 13 } else { 36 }, true), (if root { 9 } else { 83 }, false), (if root { 13 } else { 143 }, false)] {
             let bailout = if root { 4.0 } else { 25.0 };
             let of = |v: f64| fx::digits_of(&rug::Float::with_val(64, v), width).unwrap();
             let len = 1500;
@@ -93,26 +96,39 @@ fn counts_match_the_processor() {
     }
 }
 
+/// Vitesse d'un noyau, largeur par largeur, sans descente (WIDTHS, LEN, ITS, BARNSLEY).
 #[test]
 #[ignore]
-fn bench_compile() {
+fn bench_kernels() {
+    allow(true);
     let phases = compile_formula(Buffalo, 2.0).unwrap().phases;
+    let list = std::env::var("WIDTHS").unwrap_or("36,66,144".into());
+    let barnsley = std::env::var("BARNSLEY").is_ok();
+    let map = if barnsley { Map::Barnsley } else { Map::Phases(&phases) };
+    let (cx, cy) = if barnsley { (-0.49, -1.225) } else { (-1.0, 0.0) };
     let engine = start().expect("carte");
-    for n in [22, 98, 118, 144, 172] {
+    let engine = Mutex::new(engine);
+    for width in list.split(',').map(|v| v.parse::<usize>().unwrap()) {
+        let of = |v: f64| fx::digits_of(&rug::Float::with_val(64, v), width).unwrap();
+        let len = std::env::var("LEN").map_or(65536, |v| v.parse().unwrap()).min(batch(map, width, MAX_BYTES));
+        let xs: Vec<_> = (0..len).map(|k| Some(of(cx + 1e-3 * k as f64 / len as f64))).collect();
+        let ys: Vec<_> = (0..len).map(|k| Some(of(cy + 1e-3 * k as f64 / len as f64))).collect();
+        let at: Vec<_> = (0..len as u32).map(|k| (k, k)).collect();
+        let nil = of(0.0);
+        // Assez peu de pas pour que l'erreur n'atteigne pas le palier suivant.
+        let job = Job { map, width, points: Points { xs: &xs, ys: &ys, at: &at }, other: (&nil, &nil), julia: false, iteration_max: std::env::var("ITS").map_or(2000, |v| v.parse().unwrap()), bailout: 25.0 };
+        let mut e = engine.lock().unwrap();
         let t = Instant::now();
-        let source = wgsl::shader(Map::Phases(&phases), n).unwrap();
-        let (text, len) = (t.elapsed(), source.len());
-        let t = Instant::now();
-        let m = naga::front::wgsl::parse_str(&source).unwrap();
-        let parse = t.elapsed();
-        let t = Instant::now();
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&m).unwrap();
-        let valid = t.elapsed();
-        let t = Instant::now();
-        let module = engine.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(source.into()) });
-        let made = t.elapsed();
-        let t = Instant::now();
-        let _p = engine.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: None, layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
-        println!("{n} : {len} o, texte {text:?} parse {parse:?} valid {valid:?} module {made:?} pipeline {:?}", t.elapsed());
+        e.compile(map, &[width]).unwrap();
+        let compiled = t.elapsed();
+        let mut best = (f64::MAX, 0u64);
+        for _ in 0..2 {
+            let t = Instant::now();
+            let out = e.run(&job, &[width], 0..len, &AtomicBool::new(false)).unwrap();
+            let its: u64 = out.iter().flatten().map(|r| r.iteration as u64).sum();
+            best = (best.0.min(t.elapsed().as_secs_f64()), its);
+        }
+        let products = best.1 as f64 * 0.75 * (width * width) as f64 * if barnsley { 2.0 } else { 1.0 };
+        println!("{width} : compile {compiled:.2?}, {len} px, {} it, {:.3} s, {:.2} ns/it, {:.2e} produits/s", best.1, best.0, best.0 * 1e9 / best.1 as f64, products / best.0);
     }
 }

@@ -418,6 +418,18 @@ impl<S: Node> Pyramid<S> {
         Some((self.levels[k].get(j >> k)?, 1 << (k + self.first)))
     }
 
+    /// Plus long saut de l'indice `m`, d'au plus `room` pas et de niveau inférieur à
+    /// `cap`, et son niveau.
+    pub fn below(&self, m: usize, room: usize, cap: u32, fits: impl Fn(S::Radius) -> bool) -> Option<(&S, u32)> {
+        if !self.aligned(m) {
+            return None;
+        }
+        let j = (m - 1) >> self.first;
+        let most = (usize::BITS - (room >> self.first).leading_zeros()).min(cap) as usize;
+        let k = self.radii(j).iter().take(most).take_while(|r| fits(**r)).count().checked_sub(1)?;
+        Some((self.levels[k].get(j >> k)?, k as u32))
+    }
+
     /// `f(indice, nœud)` pour chaque nœud.
     pub fn for_each(&self, mut f: impl FnMut(usize, &S)) {
         for (k, nodes) in self.levels.iter().enumerate() {
@@ -428,7 +440,7 @@ impl<S: Node> Pyramid<S> {
 
 /// Table du second ordre, coefficients linéaires `N`.
 pub(crate) struct QuadTable<N: Coef> {
-    steps: Pyramid<Step<N>>,
+    pub(super) steps: Pyramid<Step<N>>,
     pub epsilon: f64,
     /// `1/s`.
     pub up: f64,

@@ -14,6 +14,7 @@
 //! Rien n'est allumé sans [`allow`] : les binaires le font (sauf `--no-gpu`),
 //! les tests et les juges restent sur le processeur.
 
+mod blocks;
 mod wgsl;
 
 use std::collections::HashMap;
@@ -25,19 +26,19 @@ use bytemuck::{Pod, Zeroable};
 use num_complex::Complex64;
 
 use crate::fractal::bytecode::direct_dd::{DirectDdResult, E_MAX, NORM_REL};
-use crate::fractal::bytecode::{Op, Phase};
 use crate::fractal::bytecode::direct_fixed::{self as fx, Map};
 use crate::fractal::perturbation::perf_enabled;
 
 /// Pixels en dessous desquels une carte ordinaire n'est pas pleine.
 const FULL_LOAD: f64 = 2048.0;
-/// Largeurs qui ont un noyau. Au-delà, il déborde des registres : à 172 chiffres
-/// la carte ne va pas plus vite que le processeur.
-const LEVELS: [usize; 14] = [144, 118, 98, 80, 66, 54, 44, 36, 28, 22, 18, 13, 9, 5];
-/// Au-delà, un noyau met de 7 à 14 s à compiler la première fois sur une machine :
-/// il lui faut ce travail-là (ns·fil), et une carte à un seul carré par phase.
-const QUICK_WIDEST: usize = 98;
-const WORTH_WIDE: f64 = 5e11;
+/// Largeurs qui ont un noyau. Au-delà de [`UNROLLED`], le noyau déroulé déborde des
+/// registres et met des secondes à compiler : produit par tuiles (`blocks`), que les
+/// multiples de 12 moins un remplissent au mieux.
+const LEVELS: [usize; 17] = [250, 215, 191, 167, 143, 119, 98, 80, 66, 54, 44, 36, 28, 22, 18, 13, 9];
+const SHORTEST: usize = 5;
+const UNROLLED: usize = 98;
+/// Largeur à partir de laquelle Barnsley va par sauts (en dessous, aussi vite déroulé).
+const JUMPS_FROM: usize = 28;
 /// Noyau de la racine : une dizaine de produits par pas, trop long à compiler
 /// au-delà.
 const ROOT_WIDEST: usize = 28;
@@ -98,25 +99,30 @@ pub(crate) fn worth(map: Map, width: usize, pixels: usize, work: f64) -> bool {
         && !BROKEN.load(Ordering::Relaxed)
         && !SLOW.load(Ordering::Relaxed)
         && ((work >= start && pixels >= FEWEST) || mode() == "all")
-        && (width <= QUICK_WIDEST || work >= WORTH_WIDE || mode() == "all")
         && width <= widest(map)
         && wgsl::supported(map)
 }
 
 /// Plus grande largeur que la carte mène bien.
 fn widest(map: Map) -> usize {
-    let single = |p: &Phase| p.ops.iter().filter(|op| matches!(op, Op::Sqr | Op::Mul | Op::Rot { .. })).count() == 1;
     match map {
         Map::HalfPower(_) => ROOT_WIDEST,
-        Map::Phases(phases) if phases.len() <= 2 && phases.iter().all(single) => LEVELS[0],
-        _ => QUICK_WIDEST,
+        _ if blocks::supported(map) => LEVELS[0],
+        _ => UNROLLED,
     }
 }
 
-/// Pixels par envoi. Les plus grandes largeurs veulent des lots deux fois plus
-/// courts (144 chiffres : 10,4 s contre 6,9).
-fn batch(width: usize, max_bytes: usize) -> usize {
-    MAX_SLOTS.min(max_bytes / (8 * width)) / if width > 118 { 2 } else { 1 }
+/// Pixels par envoi. (Barnsley par sauts : les puissances de `c` prennent la place.)
+fn batch(map: Map, width: usize, max_bytes: usize) -> usize {
+    if jumps(map, width) {
+        return max_bytes / (8 * width * blocks::JUMP as usize);
+    }
+    MAX_SLOTS.min(max_bytes / (8 * width)) / if width > UNROLLED { 2 } else { 1 }
+}
+
+/// Barnsley par sauts à partir de `width` chiffres ?
+fn jumps(map: Map, width: usize) -> bool {
+    matches!(map, Map::Barnsley) && width >= JUMPS_FROM
 }
 
 /// La carte répond-elle ? (La démarre au premier appel.) Sans elle `worth` ne le
@@ -137,9 +143,18 @@ pub(crate) fn prepare(map: Map, widths: &[usize]) {
 }
 
 /// Pixels par envoi à `width` chiffres.
-pub(crate) fn slots(width: usize) -> usize {
+pub(crate) fn slots(map: Map, width: usize) -> usize {
     let most = ENGINE.get().and_then(|e| e.as_ref()?.try_lock().ok().map(|e| e.max_bytes)).unwrap_or(MAX_BYTES / 2);
-    batch(width, most)
+    batch(map, width, most)
+}
+
+/// Produit par tuiles ?
+fn tiled(map: Map, n: usize) -> bool {
+    (n > UNROLLED && blocks::supported(map)) || jumps(map, n)
+}
+
+fn source(map: Map, n: usize) -> Option<String> {
+    if tiled(map, n) { Some(blocks::shader(map, n)) } else { wgsl::shader(map, n) }
 }
 
 struct Engine {
@@ -167,7 +182,10 @@ struct Params {
     ys: u32,
     others: u32,
     first: u32,
-    pad: [u32; 3],
+    /// Pas au plus d'un saut, et puissances de `c` à calculer.
+    jump: u32,
+    build: u32,
+    pad: u32,
 }
 
 /// Points d'un étage : tables d'abscisses et d'ordonnées (une par colonne et par
@@ -208,6 +226,7 @@ fn start() -> Option<Engine> {
         required_limits: wgpu::Limits {
             max_storage_buffer_binding_size: max_bytes as _,
             max_buffer_size: max_bytes as u64,
+            max_compute_workgroup_storage_size: adapter.limits().max_compute_workgroup_storage_size,
             ..Default::default()
         },
         ..Default::default()
@@ -251,7 +270,7 @@ pub(crate) fn iterate_wide<'a>(
     let levels = levels(width);
     engine.compile(map, &levels)?;
     let compiled = t.elapsed();
-    let slots = batch(width, engine.max_bytes);
+    let slots = batch(map, width, engine.max_bytes);
     // L'échantillon de contrôle, pendant que la carte travaille.
     let checked: Vec<usize> = (0..len).step_by((len / CHECKED).max(1)).collect();
     let on_cpu = |picked: &[usize]| {
@@ -315,7 +334,7 @@ pub(crate) fn iterate_wide<'a>(
 /// Paliers à partir de `width` : chacun au moins 15 % plus court.
 fn levels(width: usize) -> Vec<usize> {
     let mut all = vec![width];
-    for w in LEVELS {
+    for w in LEVELS.into_iter().chain([SHORTEST]) {
         if 100 * w <= 85 * all[all.len() - 1] {
             all.push(w);
         }
@@ -407,7 +426,7 @@ impl Engine {
         let key = wgsl::key(map);
         let missing: Vec<usize> =
             levels.iter().copied().filter(|&n| !self.pipelines.contains_key(&(key.clone(), n))).collect();
-        let sources: Vec<String> = missing.iter().map(|&n| wgsl::shader(map, n)).collect::<Option<_>>()?;
+        let sources: Vec<String> = missing.iter().map(|&n| source(map, n)).collect::<Option<_>>()?;
         let device = &self.device;
         // Fils à part : un fil rayon volerait un pixel qui demande la carte.
         let built: Vec<_> = std::thread::scope(|s| {
@@ -424,7 +443,7 @@ impl Engine {
                             layout: None,
                             module: &module,
                             entry_point: Some("main"),
-                            compilation_options: Default::default(),
+                            compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() },
                             cache: None,
                         })
                     })
@@ -482,6 +501,8 @@ impl Engine {
         let words = 1 + wgsl::DETAIL;
         let report = buffer(4 * words * len, U::STORAGE | U::COPY_SRC);
         let back = buffer(4 * words * len, U::MAP_READ | U::COPY_DST);
+        // Puissances de `c` (Barnsley par sauts).
+        let pw = buffer(if jumps(job.map, w) { 8 * w * len * blocks::JUMP as usize } else { 0 }, U::STORAGE);
         // Premier envoi d'une salve, puis les suivants.
         let uniforms = [0; 2].map(|_| buffer(std::mem::size_of::<Params>(), U::UNIFORM | U::COPY_DST));
 
@@ -495,8 +516,8 @@ impl Engine {
             .map(|&n| {
                 let pipeline = self.pipelines.get(&(key.clone(), n))?.clone();
                 let groups = uniforms.each_ref().map(|uniform| {
-                    let all = [uniform, &zs, &cs, &list, &state, &report, &at];
-                    let entries: Vec<_> = all
+                    let all = [uniform, &zs, &cs, &list, &state, &report, &at, &pw];
+                    let entries: Vec<_> = all[..if jumps(job.map, n) { 8 } else { 7 }]
                         .iter()
                         .enumerate()
                         .map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() })
@@ -507,7 +528,7 @@ impl Engine {
                         entries: &entries,
                     })
                 });
-                Some((pipeline, groups))
+                Some((pipeline, groups, if tiled(job.map, n) { blocks::pixels(job.map, n) } else { wgsl::GROUP }))
             })
             .collect::<Option<_>>()?;
 
@@ -518,6 +539,7 @@ impl Engine {
         // Vitesse inconnue : un envoi minuscule d'abord, seul.
         let mut steps = vec![2u32; levels.len()];
         let near = (job.bailout - 2.0 * E_MAX).max(0.0);
+        let mut build = jumps(job.map, w);
         let (mut busy, mut sent) = (Duration::ZERO, 0u32);
         // Le palier le plus chargé d'abord : la carte veut des milliers d'orbites.
         while let Some(l) = (0..levels.len()).filter(|&l| !pending[l].is_empty()).max_by_key(|&l| (pending[l].len(), levels.len() - l)) {
@@ -540,10 +562,12 @@ impl Engine {
                 ys: (w * nx) as u32,
                 others: (w * (nx + ny)) as u32,
                 first: 1,
-                pad: [0; 3],
+                jump: blocks::JUMP,
+                build: std::mem::take(&mut build) as u32,
+                pad: 0,
             };
             self.queue.write_buffer(&uniforms[0], 0, bytemuck::bytes_of(&params));
-            self.queue.write_buffer(&uniforms[1], 0, bytemuck::bytes_of(&Params { first: 0, ..params }));
+            self.queue.write_buffer(&uniforms[1], 0, bytemuck::bytes_of(&Params { first: 0, build: 0, ..params }));
             // Assez de pas entre deux lectures pour qu'elles ne pèsent rien, assez
             // peu pour que les orbites finies ne tiennent pas la place.
             let burst = if steps[l] <= 2 { 1 } else { (ROUND / steps[l]).clamp(1, 16) };
@@ -553,7 +577,7 @@ impl Engine {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&stages[l].0);
                 pass.set_bind_group(0, &stages[l].1[(k > 0) as usize], &[]);
-                pass.dispatch_workgroups(now.len().div_ceil(wgsl::GROUP) as u32, 1, 1);
+                pass.dispatch_workgroups(now.len().div_ceil(stages[l].2) as u32, 1, 1);
             }
             let bytes = (4 * words * now.len()) as u64;
             encoder.copy_buffer_to_buffer(&report, 0, &back, 0, bytes);

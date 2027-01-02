@@ -104,17 +104,52 @@ trait Kernel<const L: usize>: Copy {
     fn scalar(&self, c: Complex64, extra: f64) -> (u32, Complex64, bool);
 }
 
-/// Itère `points` par `k`. `out` reçoit `(itérations, z, non_fiable)`.
+/// Orbite à reprendre : `z` après `it` pas, à `e` près, du pixel `point` (à
+/// l'arrondi d'un pixel près).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Resume {
+    pub point: Complex64,
+    pub it: u32,
+    pub z: Complex64,
+    pub e: f64,
+}
+
+/// Les points d'un lot.
+#[derive(Clone, Copy)]
+enum Points<'a> {
+    /// Depuis le début : pixel, erreur au-delà de l'arrondi (vide : aucune).
+    Fresh(&'a [Complex64], &'a [f64]),
+    Mid(&'a [Resume]),
+}
+
+impl Points<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Points::Fresh(p, _) => p.len(),
+            Points::Mid(m) => m.len(),
+        }
+    }
+    #[inline(always)]
+    fn get(&self, i: usize) -> (Complex64, f64) {
+        match self {
+            Points::Fresh(p, extra) => (p[i], extra.get(i).copied().unwrap_or(0.0)),
+            Points::Mid(m) => (m[i].point, 0.0),
+        }
+    }
+}
+
+/// Itère `points` par `k`. `stop_bad` : un pixel signalé sort au relevé
+/// suivant (32 pas au plus : rien à tester à chaque pas), son compte et son `z` sont ceux
+/// de ce pas. `out` reçoit `(itérations, z, non_fiable)`.
 #[cfg_attr(
     all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))),
     inline(always)
 )]
 fn drive<K: Kernel<L>, const L: usize>(
     k: K,
-    points: &[Complex64],
-    extra: &[f64],
+    points: Points<'_>,
     iteration_max: u32,
-    b2: f64,
+    (b2, stop_bad): (f64, bool),
     out: &mut [(u32, Complex64, bool)],
 ) {
     const FREE: usize = usize::MAX;
@@ -142,34 +177,40 @@ fn drive<K: Kernel<L>, const L: usize>(
     let mut live = M::<L>::NONE;
     let mut it = [0u32; L];
     let mut ck_at = [0u32; L];
+    let mut cke = [0.0f64; L];
     let mut ck_next = [NEVER; L];
     let mut next = 0usize;
     loop {
         for l in 0..L {
             while idx[l] == FREE && next < points.len() {
-                let c = points[next];
+                let (c, extra) = points.get(next);
                 s.yr.0[l] = 0.0;
                 s.yi.0[l] = 0.0;
                 for v in s.x.iter_mut() {
                     v.0[l] = 0.0;
                 }
                 s.bad.0[l] = 0;
-                k.load(&mut s, l, c, extra.get(next).copied().unwrap_or(0.0));
+                k.load(&mut s, l, c, extra);
+                it[l] = 0;
+                if let Points::Mid(m) = points {
+                    let m = &m[next];
+                    (s.zr.0[l], s.zi.0[l], s.n2.0[l]) = (m.z.re, m.z.im, m.z.norm_sqr());
+                    (s.e.0[l], s.bad.0[l], it[l]) = (m.e, 0, m.it);
+                }
                 if iteration_max == 0 || (K::TESTS_START && !(s.n2.0[l] < b2)) {
                     let (i, bad) = k.finish(&s, l, 0);
                     out[next] = (i, Complex64::new(s.zr.0[l], s.zi.0[l]), bad);
                 } else {
                     idx[l] = next;
                     live.0[l] = !0;
-                    it[l] = 0;
-                    ck_next[l] = first_ck;
+                    ck_next[l] = first_ck.max((it[l] / 8 + 1) * 8);
                     ckr.0[l] = never;
                 }
                 next += 1;
             }
         }
         // Pas à faire avant la prochaine échéance (plafond, relevé de cycle).
-        let mut budget = u32::MAX;
+        let mut budget = if stop_bad { 32 } else { u32::MAX };
         for l in 0..L {
             if idx[l] != FREE {
                 budget = budget.min(iteration_max.min(ck_next[l]) - it[l]);
@@ -203,10 +244,16 @@ fn drive<K: Kernel<L>, const L: usize>(
             let z = Complex64::new(s.zr.0[l], s.zi.0[l]);
             let mut leave = None;
             if special.0[l] != 0 {
-                leave = Some(k.scalar(points[idx[l]], extra.get(idx[l]).copied().unwrap_or(0.0)));
+                let (c, extra) = points.get(idx[l]);
+                leave = Some(match points {
+                    Points::Fresh(..) => k.scalar(c, extra),
+                    Points::Mid(_) => (it[l], z, true),
+                });
             } else if stop.0[l] != 0 {
                 let (i, bad) = k.finish(&s, l, it[l] - (!K::COUNTS_EXIT) as u32);
                 leave = Some((i, z, bad));
+            } else if stop_bad && s.bad.0[l] != 0 {
+                leave = Some((k.finish(&s, l, it[l]).0, z, true));
             } else {
                 // `CycleCut::check` au bit près.
                 let bits = |a: f64, b: f64| a.to_bits() == b.to_bits();
@@ -214,16 +261,18 @@ fn drive<K: Kernel<L>, const L: usize>(
                     && bits(z.im, cki.0[l])
                     && (!K::HAS_Y || (bits(s.yr.0[l], ckyr.0[l]) && bits(s.yi.0[l], ckyi.0[l])));
                 if same && (K::EACH || it[l] % 8 == 0) {
-                    if it[l] < iteration_max {
+                    // Orbite reprise : le cycle ne vaut que si sa borne se referme aussi.
+                    let closed = matches!(points, Points::Fresh(..)) || s.e.0[l] <= cke[l];
+                    if closed && it[l] < iteration_max {
                         let len = it[l] - ck_at[l];
                         it[l] += (iteration_max - 1 - it[l]) / len * len;
                     }
-                    ck_next[l] = NEVER;
+                    ck_next[l] = if closed { NEVER } else { it[l].saturating_mul(2) };
                     ckr.0[l] = never;
                 } else if it[l] >= ck_next[l] {
                     (ckr.0[l], cki.0[l]) = (z.re, z.im);
                     (ckyr.0[l], ckyi.0[l]) = (s.yr.0[l], s.yi.0[l]);
-                    ck_at[l] = it[l];
+                    (ck_at[l], cke[l]) = (it[l], s.e.0[l]);
                     ck_next[l] = it[l].saturating_mul(2);
                 }
                 if it[l] >= iteration_max {
@@ -246,23 +295,25 @@ fn drive<K: Kernel<L>, const L: usize>(
 #[target_feature(enable = "avx2,fma")]
 fn drive_avx2<K: Kernel<L>, const L: usize>(
     k: K,
-    points: &[Complex64],
-    extra: &[f64],
+    points: Points<'_>,
     iteration_max: u32,
-    b2: f64,
+    stop: (f64, bool),
     out: &mut [(u32, Complex64, bool)],
 ) {
-    drive::<K, L>(k, points, extra, iteration_max, b2, out)
+    drive::<K, L>(k, points, iteration_max, stop, out)
 }
 
-fn run<K: Kernel<LANES>>(k: K, (points, extra): (&[Complex64], &[f64]), p: &FractalParams, out: &mut [(u32, Complex64, bool)]) {
-    let b2 = p.bailout * p.bailout;
+/// Points, arrêt au signalement.
+type Lot<'a> = (Points<'a>, bool);
+
+fn run<K: Kernel<LANES>>(k: K, (points, stop_bad): Lot<'_>, p: &FractalParams, out: &mut [(u32, Complex64, bool)]) {
+    let stop = (p.bailout * p.bailout, stop_bad);
     #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
     if crate::fractal::eft::avx2_fma_dispatch() {
         // SAFETY : `avx2` et `fma` présents (détection `cpuid`, lue une fois).
-        return unsafe { drive_avx2::<K, LANES>(k, points, extra, p.iteration_max, b2, out) };
+        return unsafe { drive_avx2::<K, LANES>(k, points, p.iteration_max, stop, out) };
     }
-    drive::<K, LANES>(k, points, extra, p.iteration_max, b2, out)
+    drive::<K, LANES>(k, points, p.iteration_max, stop, out)
 }
 
 /// Ce rendu passe-t-il par les voies ? Mêmes conditions que la boucle
@@ -300,8 +351,46 @@ pub(crate) fn supported(params: &FractalParams) -> bool {
 /// `extra` (vide : aucune) : erreur de chaque point au-delà de l'arrondi du
 /// pixel.
 pub(crate) fn iterate(params: &FractalParams, points: &[Complex64], extra: &[f64]) -> Vec<(u32, Complex64, bool)> {
+    iterate_until_flagged(params, points, extra, false)
+}
+
+/// [`iterate`] ; `stop_bad` : un pixel non fiable s'arrête au relevé qui suit son signalement
+/// (compte et `z` provisoires — à refaire).
+pub(crate) fn iterate_until_flagged(
+    params: &FractalParams,
+    points: &[Complex64],
+    extra: &[f64],
+    stop_bad: bool,
+) -> Vec<(u32, Complex64, bool)> {
     let mut out = vec![(0u32, Complex64::new(0.0, 0.0), false); points.len()];
-    kernels::dispatch(params, (points, extra), &mut out);
+    kernels::dispatch(params, (Points::Fresh(points, extra), stop_bad), &mut out);
+    out
+}
+
+/// Le type peut-il reprendre une orbite en cours ([`resume`]) ? Son état est `z` et
+/// sa borne, et la sortie ne dépend que de `|z|`. (Alpha Mandelbrot et Mandelbulb le
+/// pourraient ; leur transitoire couvre presque toute l'orbite, ils n'y gagnent rien.)
+pub(crate) fn resumable(params: &FractalParams) -> bool {
+    use FractalType as T;
+    let kind = matches!(
+        params.fractal_type,
+        T::MandelbrotSin
+            | T::JuliaSin
+            | T::MagnetMandelbrot
+            | T::MagnetJulia
+            | T::Multibrot
+            | T::MultibrotJulia
+    );
+    kind && supported(params)
+}
+
+/// Mène `orbits` à leur fin, sur tous les fils ; une orbite signalée s'arrête.
+pub(crate) fn resume(params: &FractalParams, orbits: &[Resume]) -> Vec<(u32, Complex64, bool)> {
+    use rayon::prelude::*;
+    let mut out = vec![(0u32, Complex64::new(0.0, 0.0), false); orbits.len()];
+    out.par_chunks_mut(64).zip(orbits.par_chunks(64)).for_each(|(out, orbits)| {
+        kernels::dispatch(params, (Points::Mid(orbits), true), out);
+    });
     out
 }
 

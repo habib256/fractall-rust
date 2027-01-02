@@ -41,6 +41,12 @@ impl QdOrbit {
         QdOrbit { z: Vec::new(), prec, tiny: Vec::new() }
     }
 
+    /// Les `n` premiers points.
+    pub fn prefix(&self, n: usize) -> Self {
+        let tiny = self.tiny.iter().take_while(|t| t.0 < n).cloned().collect();
+        QdOrbit { z: self.z[..n.min(self.z.len())].to_vec(), prec: self.prec, tiny }
+    }
+
     /// Ajoute le point suivant.
     pub fn push(&mut self, z: &Complex) {
         let mut scratch = Float::new(self.prec);

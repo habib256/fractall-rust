@@ -24,9 +24,9 @@ pub(super) const START: u32 = 128;
 
 /// Erreur absolue au-delà de laquelle l'hôte tranche (`E_MAX` = 1e-3, un peu
 /// avant).
-const ABS_LIMIT: &str = "9.9e-4";
+pub(super) const ABS_LIMIT: &str = "9.9e-4";
 /// Compense les arrondis f32 d'une mise à jour de la borne.
-const UP: &str = "1.000001";
+pub(super) const UP: &str = "1.000001";
 
 /// La carte a-t-elle un noyau ?
 pub(super) fn supported(map: Map) -> bool {
@@ -56,8 +56,9 @@ struct Gen {
 }
 
 macro_rules! put {
-    ($g:expr, $($a:tt)*) => { let _ = writeln!($g.s, $($a)*); };
+    ($g:expr, $($a:tt)*) => {{ let _ = writeln!($g.s, $($a)*); }};
 }
+pub(super) use put;
 
 impl Gen {
     /// `out` ← Σ `a[i]·b[k−i]`, colonne `k`, chiffres déjà en 64 bits ; carré si
@@ -313,16 +314,10 @@ impl Gen {
     }
 }
 
-/// Texte du noyau de `map` à `n` chiffres. `None` : une constante de rotation
-/// ne tient pas dans la virgule fixe.
-pub(super) fn shader(map: Map, n: usize) -> Option<String> {
-    let mut g = Gen { s: String::with_capacity(64 * n * n + 8192), n };
-    let bits = fx::frac_bits(n);
-    let phases = if let Map::Phases(p) = map { p } else { &[] };
-    put!(
-        g,
-        "struct Params {{ slots: u32, lo: u32, steps: u32, itmax: u32, count: u32, limit: i32, drop: i32, near2: f32,
-  from_point: u32, julia: u32, ys: u32, others: u32, first: u32, pad0: u32, pad1: u32, pad2: u32 }}
+/// Début commun des noyaux à `n` chiffres : liaisons et constantes.
+pub(super) fn header(n: usize) -> String {
+    format!("struct Params {{ slots: u32, lo: u32, steps: u32, itmax: u32, count: u32, limit: i32, drop: i32, near2: f32,
+  from_point: u32, julia: u32, ys: u32, others: u32, first: u32, jump: u32, build: u32, pad: u32 }}
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read_write> zs: array<i32>;
 @group(0) @binding(2) var<storage, read> cs: array<i32>;
@@ -337,7 +332,54 @@ fn p2(k: i32) -> f32 {{
 }}",
         1.0 / (1u64 << 28) as f64,
         4.0 * n as f64
-    );
+    ) + "\n"
+}
+
+/// Entrée commune : état du pixel `slot`.
+fn entry(n: usize) -> String {
+    let bits = fx::frac_bits(n);
+    format!("@compute @workgroup_size({GROUP}) fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+if (id.x >= P.count) {{ return; }}
+let slot = list[id.x]; let S = P.slots; let lo = P.lo; let top = lo + {n}u;
+let was = state[slot];
+// Plusieurs envois se suivent sans l'hôte : seul le premier reprend un arrêté.
+if (P.first == 0u && was.w != {RUNNING}u) {{ return; }}
+var em = bitcast<f32>(was.x); var ex = bitcast<i32>(was.y); var it = was.z; var st = {RUNNING}u;
+let pt = at[slot];
+var su = p2(ex - {bits}); var unit = p2(-ex);"
+    ) + "\n"
+}
+
+/// Fin commune d'une itération : mantisse de la borne ramenée, palier fini.
+fn rescale(bits: u32) -> String {
+    format!("if (em >= 1.0995116e12) {{
+em *= 9.094947e-13; ex += 40; su = p2(ex - {bits}); unit = p2(-ex);
+if (ex >= P.limit) {{ st = {DROP}u; break; }}
+}}
+}}"
+    ) + "\n"
+}
+
+/// Fin commune : état et compte rendu ; `digits` : trois chiffres de tête de x et y.
+pub(super) fn ending(digits: [[String; 3]; 2]) -> String {
+    let mut s = String::from("state[slot] = vec4<u32>(bitcast<u32>(em), bitcast<u32>(ex), it, st);\n");
+    // Les états d'abord, puis le détail (lu par l'hôte pour les seuls arrêtés).
+    let _ = writeln!(s, "report[id.x] = st; let out = P.count + id.x * {DETAIL}u;");
+    let values = ["it".to_string(), "bitcast<u32>(em)".into(), "bitcast<u32>(ex)".into()];
+    let digits = digits.into_iter().flatten().map(|d| format!("bitcast<u32>({d})"));
+    for (k, v) in values.into_iter().chain(digits).enumerate() {
+        let _ = writeln!(s, "report[out + {k}u] = {v};");
+    }
+    s + "}\n"
+}
+
+/// Texte du noyau de `map` à `n` chiffres. `None` : une constante de rotation
+/// ne tient pas dans la virgule fixe.
+pub(super) fn shader(map: Map, n: usize) -> Option<String> {
+    let mut g = Gen { s: String::with_capacity(64 * n * n + 8192), n };
+    let bits = fx::frac_bits(n);
+    let phases = if let Map::Phases(p) = map { p } else { &[] };
+    g.s.push_str(&header(n));
     for (k, phase) in phases.iter().enumerate() {
         for (j, op) in phase.ops.iter().enumerate() {
             if let Op::Rot { cos_theta, sin_theta } = op {
@@ -349,18 +391,7 @@ fn p2(k: i32) -> f32 {{
             }
         }
     }
-    put!(
-        g,
-        "@compute @workgroup_size({GROUP}) fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
-if (id.x >= P.count) {{ return; }}
-let slot = list[id.x]; let S = P.slots; let lo = P.lo; let top = lo + {n}u;
-let was = state[slot];
-// Plusieurs envois se suivent sans l'hôte : seul le premier reprend un arrêté.
-if (P.first == 0u && was.w != {RUNNING}u) {{ return; }}
-var em = bitcast<f32>(was.x); var ex = bitcast<i32>(was.y); var it = was.z; var st = {RUNNING}u;
-let pt = at[slot];
-var su = p2(ex - {bits}); var unit = p2(-ex);"
-    );
+    g.s.push_str(&entry(n));
     for i in 0..n {
         put!(g, "var x{i} = zs[(lo + {i}u) * S + slot]; var y{i} = zs[(top + lo + {i}u) * S + slot];");
         put!(g, "let px{i} = cs[pt.x * top + lo + {i}u]; let py{i} = cs[P.ys + pt.y * top + lo + {i}u];");
@@ -387,31 +418,13 @@ var su = p2(ex - {bits}); var unit = p2(-ex);"
         Map::Barnsley => g.barnsley(),
         Map::HalfPower(k) => g.half_power(k),
     }
-    put!(
-        g,
-        "if (em >= 1.0995116e12) {{
-em *= 9.094947e-13; ex += 40; su = p2(ex - {bits}); unit = p2(-ex);
-if (ex >= P.limit) {{ st = {DROP}u; break; }}
-}}
-}}"
-    );
+    g.s.push_str(&rescale(bits));
     // Au palier suivant : unités plus grandes, plus la troncature des chiffres.
     put!(g, "if (st == {DROP}u) {{ ex -= P.drop; em = (em + 2.0 * p2(-ex)) * {UP}; }}");
     for i in 0..n {
         put!(g, "zs[(lo + {i}u) * S + slot] = x{i}; zs[(top + lo + {i}u) * S + slot] = y{i};");
     }
-    let (a, b, c) = (n - 1, n - 2, n - 3);
-    put!(g, "state[slot] = vec4<u32>(bitcast<u32>(em), bitcast<u32>(ex), it, st);");
-    // Les états d'abord, puis le détail (lu par l'hôte pour les seuls arrêtés).
-    put!(g, "report[id.x] = st; let o = P.count + id.x * {DETAIL}u;");
-    for (k, v) in ["it".to_string(), "bitcast<u32>(em)".into(), "bitcast<u32>(ex)".into()]
-        .into_iter()
-        .chain([("x", a), ("x", b), ("x", c), ("y", a), ("y", b), ("y", c)].map(|(v, i)| format!("bitcast<u32>({v}{i})")))
-        .enumerate()
-    {
-        put!(g, "report[o + {k}u] = {v};");
-    }
-    put!(g, "}}");
+    g.s.push_str(&ending(["x", "y"].map(|v| [1, 2, 3].map(|b| format!("{v}{}", n - b)))));
     Some(g.s)
 }
 

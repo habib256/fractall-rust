@@ -49,33 +49,27 @@ where
     let (nxh, nyh) = (nx.hi(), ny.hi());
     *x = nx;
     *y = ny;
-    let mut norm = [0.0; L];
-    for l in 0..L {
-        let (zr, zi) = (xh.0[l], yh.0[l]);
-        let z2 = zr * zr + zi * zi;
-        let n_abs = (nrh.0[l] * nrh.0[l] + nih.0[l] * nih.0[l]).sqrt();
-        let s1a = (s1h.0[l] * s1h.0[l] + kyh.0[l] * kyh.0[l]).sqrt();
-        let s2a = (s2h.0[l] * s2h.0[l] + kyh.0[l] * kyh.0[l]).sqrt();
-        let q_abs = qqh.0[l].sqrt();
-        let (r0, r1) = (rrh.0[l], rih.0[l]);
-        let r_abs = (r0 * r0 + r1 * r1).sqrt();
-        let el = e[l];
-        let rho_n = u * (3.0 * z2 + n_abs + s1a) + e_k[l];
-        let rho_q = u * (2.0 * z2.sqrt() + q_abs + s2a) + e_k[l];
-        let den = q_abs - 2.0 * el - rho_q;
-        let (wr, wi) = (zr - r0, zi - r1);
-        let w = (wr * wr + wi * wi).sqrt();
-        let er = (el * (2.0 * w + el) + rho_n + r_abs * rho_q + 8.0 * u * r_abs * (2.0 * el + rho_q)) / den
-            + 8.0 * u * r_abs;
-        e[l] = if den > 1e-10 && qqh.0[l] >= 1e-20 {
-            er * (2.0 * r_abs + er) + 2.0 * u * r_abs * r_abs
-        } else {
-            f64::INFINITY
-        };
-        let (h, v) = (nxh.0[l], nyh.0[l]);
-        norm[l] = (h * h + v * v).sqrt();
-    }
-    norm
+    // Par vecteurs entiers : écrite voie par voie, cette borne coûtait autant que
+    // le pas (racines et divisions restaient scalaires).
+    let (el, ek) = (V(*e), V(*e_k));
+    let (k, root) = (V::splat, |v: V<L>| v.map(f64::sqrt));
+    let norm2 = |a: V<L>, b: V<L>| a * a + b * b;
+    let z2 = norm2(xh, yh);
+    let n_abs = root(norm2(nrh, nih));
+    let s1a = root(norm2(s1h, kyh));
+    let s2a = root(norm2(s2h, kyh));
+    let q_abs = root(qqh);
+    let r_abs = root(norm2(rrh, rih));
+    let rho_n = k(u) * (k(3.0) * z2 + n_abs + s1a) + ek;
+    let rho_q = k(u) * (k(2.0) * root(z2) + q_abs + s2a) + ek;
+    let den = q_abs - k(2.0) * el - rho_q;
+    let w = root(norm2(xh - rrh, yh - rih));
+    let num = el * (k(2.0) * w + el) + rho_n + r_abs * rho_q + k(8.0 * u) * r_abs * (k(2.0) * el + rho_q);
+    let er = num.zip(den, |a, b| a / b) + k(8.0 * u) * r_abs;
+    let en = er * (k(2.0) * r_abs + er) + k(2.0 * u) * r_abs * r_abs;
+    let apart: [bool; L] = std::array::from_fn(|l| (den.0[l] > 1e-10) & (qqh.0[l] >= 1e-20));
+    *e = super::vselect(&apart, en, k(f64::INFINITY)).0;
+    root(norm2(nxh, nyh)).0
 }
 
 /// `(x + iy)²`.

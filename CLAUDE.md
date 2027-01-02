@@ -1052,6 +1052,12 @@ Tous lus UNE fois (`OnceLock`). Défaut = comportement de production.
 | `FRACTALL_BLA_ORDER=1` | sauts du premier ordre partout, et boucle mono-pixel au-delà de 1e280 |
 | `FRACTALL_BLA_ORDER=2` | sauts du second ordre au plus |
 | `FRACTALL_F64_LANES=0` | perturbation Mandelbrot f64 et exp : boucle mono-pixel |
+| `FRACTALL_TRUNK=0` | les pixels voisins démarrent séparément, sans partager les premiers pas par pavés de 64 × 64 |
+| `FRACTALL_ORBIT_FIXED=0` | l’orbite de référence reste en MPFR, même sur x86-64 avec AVX2 et FMA |
+| `FRACTALL_CENTRAL_AHEAD=0` | désactive le calcul anticipé du pixel central pendant l’orbite de référence |
+| `FRACTALL_CENTRAL_DD=0` | désactive la reprise en double-double du pixel central au-delà de la référence |
+| `FRACTALL_SCALAR_SETTLE=0` | garde la précision de l’étage pour les orbites scalaires qui pourraient finir en f64 |
+| `FRACTALL_SCALAR_TD=0` | les pixels scalaires refusés en double-double passent directement au quad-double |
 | `FRACTALL_INTERIOR_PROOF=0` | chaque pixel intérieur est itéré au lieu d'être prouvé par blocs |
 | `FRACTALL_GPU_FIXED=0\|all` | virgule fixe sur la carte graphique : coupée, ou forcée |
 | `FRACTALL_DD_RETRY_NOBLA=0` | pas de second essai dd (table fine ε = 2⁻¹¹² en voies, sans BLA en mono-pixel) |

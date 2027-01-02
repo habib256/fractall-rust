@@ -479,6 +479,31 @@ pub(crate) fn iterate(
     out
 }
 
+/// Départ du pixel central à la fin de la référence (cf. `perturbation::central`).
+pub(crate) struct Start<'a> {
+    /// Erreur héritée du dernier point.
+    pub err: FloatExp,
+    /// Erreur de la référence aux points `1 + 32·k`.
+    pub marks: &'a [FloatExp],
+    /// Arrondi relatif d'un pas de la référence, et `|c|`.
+    pub unit: FloatExp,
+    pub c_abs: f64,
+}
+
+/// Compte et z du pixel central ; `Err(vrai)` : perdu par la seule erreur de la
+/// référence. `None` : table linéaire, non traitée.
+pub(crate) fn central(
+    z: DdOrbit,
+    table: &DdTable,
+    limits: &PixelLoopLimits,
+    start: &Start,
+) -> Option<Result<(u32, Complex64), bool>> {
+    match table {
+        DdTable::Quad(table, _) => Some(deep::central(z, table, limits, start)),
+        DdTable::Linear(_) => None,
+    }
+}
+
 #[path = "pixel_loop_dd_lanes_deep.rs"]
 mod deep;
 

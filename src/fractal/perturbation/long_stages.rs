@@ -30,9 +30,9 @@ use crate::fractal::{work, FractalParams, FractalType, PlaneTransform};
 
 /// Largeurs possibles, en chiffres de 28 bits. Les phases polynomiales ont déjà
 /// eu leur étage à 9 chiffres.
-const WIDTHS: [usize; 13] = [18, 22, 28, 36, 44, 54, 66, 80, 98, 118, 144, 172, fx::WIDEST];
+const WIDTHS: [usize; 13] = [18, 22, 28, 36, 44, 54, 66, 80, 98, 119, 143, 167, fx::WIDEST];
 /// Celles des cartes hors bytecode, juste après le double-double.
-const MAP_WIDTHS: [usize; 11] = [9, 13, 18, 24, 36, 54, 72, 80, 118, 172, fx::WIDEST];
+const MAP_WIDTHS: [usize; 13] = [9, 13, 18, 24, 36, 54, 71, 83, 95, 119, 167, 203, fx::WIDEST];
 /// Bits du premier passage au-delà de la plus grande largeur.
 const BIG_BITS: u32 = 10_240;
 /// Pixels itérés par paquet (la descente suspend leurs chiffres).
@@ -40,10 +40,9 @@ const CHUNK: usize = 32_768;
 /// Largeurs au plus dans une suite : au-delà le gain est nul, et le choix
 /// (toutes les suites possibles) coûterait plus que lui.
 const MAX_PASSES: u32 = 5;
-/// Travail des sauts de Barnsley (ns·fil) au-delà duquel la carte graphique les
-/// devance, à 1 024 bits. C'est la première compilation de ses noyaux (~1,5 s,
-/// en largeur^1,5) ; le pilote les garde ensuite sur disque.
-const JUMPS_LOSE: f64 = 1.6e10;
+/// Ce que le travail des sauts de Barnsley compte pour la carte graphique, qui les
+/// mène aussi : elle devance le processeur dès ~6e9 ns·fil, mise en route comprise.
+const JUMPS_PRICE: f64 = 2.0;
 /// Pixels de l'échantillon.
 const SAMPLE: usize = 256;
 /// Au moins autant, quoi qu'il en coûte.
@@ -191,7 +190,7 @@ fn run_width(ctx: &Job, w: usize, pixels: &[usize], cancel: &AtomicBool) -> Vec<
 fn run_width_on(on_gpu: bool, ctx: &Job, w: usize, pixels: &[usize], cancel: &AtomicBool) -> Vec<DirectDdResult> {
     let t = Instant::now();
     let mut out = Vec::with_capacity(pixels.len());
-    for chunk in pixels.chunks(if on_gpu { gpu::slots(w) } else { CHUNK }) {
+    for chunk in pixels.chunks(if on_gpu { gpu::slots(ctx.map, w).max(CHUNK) } else { CHUNK }) {
         out.extend(ctx.fixed(w, chunk, on_gpu, cancel));
     }
     if perf_enabled() {
@@ -302,10 +301,7 @@ pub(super) fn long_stages_within(
         matches!(map, Map::Barnsley)
             && barnsley_jumps::enabled()
             && !BY_WIDTH.get()
-            && !(barnsley_jumps::likely_work(params, pixels)
-                >= JUMPS_LOSE * (barnsley_jumps::widest_bits(params) / 1024.0).powf(1.5)
-                && gpu::worth(map, w, pixels, most_work(params, map, w, pixels))
-                && gpu::ready())
+            && !(gpu::worth(map, w, pixels, JUMPS_PRICE * barnsley_jumps::likely_work(params, pixels)) && gpu::ready())
     };
     if by_jumps(widths[0], flagged.len()) {
         return barnsley_jumps::correct(params, flagged, 0, cancel);
@@ -324,7 +320,18 @@ pub(super) fn long_stages_within(
     let mut done = std::collections::HashSet::new();
     // Bits par itération, mesurés sur les refus (la largeur y est épuisée).
     let (mut spent_bits, mut spent_its) = (0.0, 0.0);
-    for &w in &widths {
+    // Barnsley : les sauts donnent tous ces comptes pour le prix d'une largeur, et un
+    // pas y coûte `log₂|c|` bits.
+    let known = (matches!(map, Map::Barnsley) && barnsley_jumps::enabled() && !BY_WIDTH.get())
+        .then(|| barnsley_jumps::rate_bound(params) / 28.0);
+    if known.is_some() {
+        let (kept, next) = barnsley_jumps::correct(params, std::mem::take(&mut todo), 0, cancel);
+        done.extend(kept.iter().map(|f| f.0));
+        needs.extend(kept.iter().map(|f| (f.1 as f64, fx::WIDEST)));
+        fixed.extend(kept);
+        todo = next;
+    }
+    for &w in if known.is_some() { &[][..] } else { &widths[..] } {
         let cost = todo.len() as f64 * cap * step_cost(map, w as f64);
         if todo.is_empty() || cost > 0.3 * left || cancel.load(Ordering::Relaxed) {
             break;
@@ -346,11 +353,15 @@ pub(super) fn long_stages_within(
     if cancel.load(Ordering::Relaxed) {
         return (fixed, Vec::new());
     }
-    let rate = if spent_its > 0.0 { spent_bits / spent_its / 28.0 } else { 0.0 };
-    let digits = |n: f64| 2.0 + rate * n;
+    let rate = known.unwrap_or(if spent_its > 0.0 { spent_bits / spent_its / 28.0 } else { 0.0 });
+    // (Barnsley : au plus juste ; les rares pixels plus exigeants finissent par sauts.)
+    let digits = |n: f64| if known.is_some() { 1.0 } else { 2.0 } + rate * n;
     let mut needs: Vec<Need> = needs
         .into_iter()
         .map(|(n, w)| {
+            if known.is_some() {
+                return Need { n, digits: digits(n) };
+            }
             let floor = widths.iter().rev().find(|&&v| v < w).map_or(0.0, |&v| v as f64 + 1.0);
             Need { n, digits: digits(n).clamp(floor.min(w as f64), w as f64) }
         })
@@ -403,9 +414,10 @@ pub(super) fn long_stages_within(
         let there = (there as f64 * scale) as usize;
         gpu::worth(map, w, there, most_work(params, map, w, there))
     };
-    let ahead: Vec<usize> = plan.iter().copied().filter(on_gpu).collect();
-    if ahead.len() > 1 && !by_jumps(ahead[0], rest.len()) {
-        gpu::prepare(map, &ahead);
+    let ahead = || -> Vec<usize> { plan.iter().copied().filter(on_gpu).collect() };
+    // Dès qu'une largeur la vaut, la carte démarre : d'autres la valent alors aussi.
+    if ahead().first().is_some_and(|&w| !by_jumps(w, rest.len())) && gpu::ready() {
+        gpu::prepare(map, &ahead());
     }
     // Après la suite prévue, les largeurs au-dessus : l'échantillon ne voit pas
     // les rares pixels plus exigeants, qui seraient laissés (Barnsley) ou faits en
@@ -428,6 +440,9 @@ pub(super) fn long_stages_within(
             cost = cost.max(rest.len() as f64 * orbit_cost(map, cap, w as f64, w as f64));
         }
         cost *= price(w, rest.len());
+        if cost > left && known.is_some() {
+            break;
+        }
         if rest.is_empty() || cost > left || cancel.load(Ordering::Relaxed) {
             return (fixed, rest);
         }
@@ -461,6 +476,12 @@ pub(super) fn long_stages_within(
                 queue = with_spare(plan, last);
             }
         }
+    }
+    // Au-delà des largeurs ou du budget, Barnsley a encore ses sauts.
+    if known.is_some() && !rest.is_empty() && !cancel.load(Ordering::Relaxed) {
+        let (more, left) = barnsley_jumps::correct(params, rest, tried, cancel);
+        fixed.extend(more);
+        return (fixed, left);
     }
     let cost: f64 = rest.len() as f64 * big_cost(cap, digits(cap));
     // Part de chacun dans le budget restant : elle borne le doublement.

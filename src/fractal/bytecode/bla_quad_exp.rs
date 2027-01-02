@@ -462,7 +462,7 @@ impl Rule {
 
 /// Table du second ordre à exposant étendu.
 pub(crate) struct QuadTableExp<F: Fine = ()> {
-    steps: Pyramid<StepExp<F>>,
+    pub(super) steps: Pyramid<StepExp<F>>,
     pub epsilon: f64,
     /// Degrés au-delà du second : `apply_high` au lieu d'`apply_dd`.
     pub high: bool,
