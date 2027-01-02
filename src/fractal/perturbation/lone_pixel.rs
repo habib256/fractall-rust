@@ -601,7 +601,7 @@ mod tests {
         }
     }
 
-    /// Centres du corpus prouvés captifs ou menés au plafond : GMP pur (~1 min).
+    /// Centres du corpus prouvés captifs ou menés au plafond, comparés au GMP pur.
     #[test]
     #[ignore]
     fn corpus_centres_match_plain_gmp() {
@@ -609,12 +609,20 @@ mod tests {
         for (text, bits) in [
             (include_str!("../../../toml/wfs4.toml"), 12_000u32),
             (include_str!("../../../toml/wfs2.toml"), 12_000),
+            (include_str!("../../../toml/wfs_extended.toml"), 16_000),
             (include_str!("../../../toml/infinity.toml"), 9_000),
             (include_str!("../../../toml/glitch_test_7.toml"), 50_000),
         ] {
             let c = Complex::with_val(bits, (Float::parse(field(text, "real")).unwrap(), Float::parse(field(text, "imag")).unwrap()));
             let cap: u32 = field(text, "iterations").parse().unwrap();
-            println!("{cap} : {}", plain(&c, cap, 25.0));
+            let expected = plain(&c, cap, 25.0);
+            assert_eq!(expected, cap, "centre du corpus à {bits} bits");
+            let mut p = default_params_for_type(FractalType::Mandelbrot, 5, 5);
+            crate::fractal::ViewHp::from_center_and_zoom(
+                &field(text, "real"), &field(text, "imag"), &field(text, "zoom"), 5, 5, bits,
+            ).unwrap().write_to_params(&mut p);
+            p.iteration_max = cap;
+            assert_eq!(crate::render::render_escape_time(&p).iterations[12], expected);
         }
     }
 }
