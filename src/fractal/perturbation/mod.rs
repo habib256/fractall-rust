@@ -1158,6 +1158,14 @@ pub mod nonconformal;
 pub mod nucleus;
 pub mod orbit;
 mod orbit_par;
+#[cfg(target_arch = "x86_64")]
+mod orbit_fixed;
+#[cfg(target_arch = "x86_64")]
+mod orbit_kernel;
+#[cfg(target_arch = "x86_64")]
+mod orbit_pipe;
+#[cfg_attr(not(target_arch = "x86_64"), path = "orbit_steps_none.rs")]
+mod orbit_steps;
 mod orbit_descent;
 mod lone_pixel;
 mod interior_blocks;
