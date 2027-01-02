@@ -85,3 +85,41 @@ types used three samples with a 0.65 filter and 80 iterations (Koch 5,
 Dragon 11). The density cases used 10,003 proposals and seed 42. Each result
 matched the previous CLI's RGB and reproduced those pixels on reopening
 with the updated CLI.
+
+## Deep zooms on 2027-01-02
+
+On an Intel Core i7-10700F with 16 hardware threads, the sum of median
+render times fell from **8.007 s to 5.118 s** (36.1% less time) across
+the ten views below. These are selected Mandelbrot zooms. The result
+does not estimate the speedup across all fractal types or on a GPU.
+
+The comparison used the saved pre-optimization CLI and the release build
+at `c35d151`, both with native CPU instructions and fat LTO. For each
+scene in `toml/`, run the command below in the order old, new, new, old,
+old, new. Measure wall time from process launch through exit, including
+the synchronized PNG write. Report the median of three trials per binary.
+
+```sh
+"$cli" --type 3 --toml "toml/$scene.toml" --no-gpu --width 640 --height 360 --output "$png"
+```
+
+| Scene | Previous (s) | Updated (s) | Speedup |
+|---|---:|---:|---:|
+| layers | 0.961 | 0.389 | 2.47× |
+| uranium | 0.189 | 0.140 | 1.36× |
+| leaded_glass | 0.196 | 0.147 | 1.33× |
+| opus | 0.491 | 0.239 | 2.05× |
+| long | 0.347 | 0.135 | 2.58× |
+| e1298 | 0.790 | 0.408 | 1.94× |
+| e50 | 0.252 | 0.239 | 1.05× |
+| dragon | 2.731 | 2.198 | 1.24× |
+| wfs_mb | 1.898 | 1.178 | 1.61× |
+| e1000 | 0.153 | 0.044 | 3.45× |
+
+The last PNG pair for each scene had identical decoded RGB values.
+At 97 × 55, the exact center of some deep views needs more precision
+than neighboring pixels. The updated renderer matches direct GMP for
+the previously uncertain centers of `wfs2`, `wfs4`, `wfs_extended` and
+`infinity`. Both versions still warn about the center of `hard`, `e8000`,
+`dinosaur_fossils` and `glitch_test_6`, where the estimated cost exceeds
+the default work budget and the approximate counts differ.
